@@ -48,7 +48,8 @@ fn page_label(book: &Book, page: usize, private: bool) -> String {
     format!("{} / {}{}", page + 1, book.page_count, if private { " · 私密阅读" } else { "" })
 }
 struct ReaderChrome { // chrome rects shared by live controls and ghosts
-    top: Rect, dock: Rect, back: Rect, settings: Rect, chapters: Rect, title_clip: Rect,
+    top: Rect, top_right: Rect, dock: Rect, back: Rect, title_btn: Rect,
+    bookmark: Rect, layout: Rect, settings: Rect, chapters: Rect, title_clip: Rect,
     prev: Rect, next: Rect, badge: Rect, slider: Rect, }
 
 
@@ -1754,6 +1755,26 @@ impl ReaderApp {
     fn reader_canvas_color(&self) -> Color32 {
         let [r, g, b] = self.reader_bg.rgb();
         Color32::from_rgb(r, g, b)
+    }
+    // Settings belong to a work; marks belong to the visible chapter/page.
+    // Use the source identity so streaming -> downloaded keeps the same mark.
+    fn bookmark_target(&self, id: &str) -> (String, usize) {
+        let segments = self.strip_segments();
+        let (id, page) = if self.vertical {
+            Self::locate(&segments, self.vertical_reader.page).unwrap_or((id, self.page))
+        } else { (id, self.page) };
+        let identity = self.reading_metadata(id).map(|m|
+            crate::sources::identity_id(&m.source_id, &m.manga_id, &m.chapter_id));
+        (format!("bookmark:{}", identity.as_deref().unwrap_or(id)), page)
+    }
+    fn page_bookmarked(&self, id: &str) -> bool {
+        let (key, page) = self.bookmark_target(id);
+        self.reader_prefs.get(&key).is_some_and(|prefs| prefs.is_bookmarked(page))
+    }
+    fn toggle_reader_bookmark(&mut self, id: &str) {
+        let (key, page) = self.bookmark_target(id);
+        self.reader_prefs.entry(key).or_default().toggle_bookmark(page);
+        self.save_reader_prefs();
     }
     fn current_prefs(&self) -> crate::reader_prefs::ReaderPrefs {
         crate::reader_prefs::ReaderPrefs {
@@ -4233,6 +4254,15 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
             return;
         }
         self.flush_position();
+        if self.vertical {
+            let segments = self.strip_segments();
+            if let Some((id, page)) = Self::locate(&segments, self.vertical_reader.page) {
+                let id = id.to_string();
+                self.stream = self.reading_metadata(&id).and_then(|m| self.stream_segment_book(&id, &m));
+                self.screen = Screen::Reader(id);
+                self.page = page;
+            }
+        }
         self.vertical = mode == "vertical";
         self.spread = mode == "spread";
         self.vertical_reader.reset(self.page, 0.);
@@ -4259,31 +4289,59 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
     }
     /// Chrome rects (bar + capsule <=680pt); shifts = show-hide slide.
     fn reader_chrome(&self, painter: &Painter, area: Rect, book: &Book, id: &str, top_shift: f32, bottom_shift: f32) -> ReaderChrome {
-        let top = Rect::from_min_max(area.min + vec2(12., 10. + top_shift), pos2(area.right() - 12., area.top() + 66. + top_shift));
+        let mut top = Rect::from_min_max(area.min + vec2(12., 8. + top_shift), pos2(area.right() - 12., area.top() + 60. + top_shift));
         let dock = Rect::from_center_size(pos2(area.center().x, area.bottom() - 42. + bottom_shift), vec2((area.width() - 24.).min(680.), 60.));
-        let back = Rect::from_min_size(top.min + vec2(6., 6.), vec2(44., 44.));
-        let settings = Rect::from_min_size(pos2(top.right() - 50., top.top() + 6.), vec2(44., 44.));
-        let chapters = Rect::from_min_size(pos2(settings.left() - 48., top.top() + 6.), vec2(44., 44.));
-        let title_r = (if self.chapter(id).is_some() { chapters.left() } else { settings.left() }) - 8.;
-        let title_clip = Rect::from_min_max(pos2(back.right() + 8., top.top()), pos2(title_r, top.bottom()));
+        let back = Rect::from_min_size(top.min + vec2(4., 4.), vec2(44., 44.));
+        let settings = Rect::from_min_size(pos2(top.right() - 48., top.top() + 4.), vec2(44., 44.));
+        let chapters = settings.translate(vec2(-46., 0.));
+        let layout = settings.translate(vec2(if self.chapter(id).is_some() { -92. } else { -46. }, 0.));
+        let bookmark = layout.translate(vec2(-46., 0.));
+        let mut top_right = top;
+        if area.width() >= 560. {
+            top_right.min.x = bookmark.left() - 4.;
+            static TITLE_WIDTH: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+            let width = *TITLE_WIDTH.get_or_init(|| match std::env::var("YEJIAN_READER_HUD_VARIANT").as_deref() {
+                Ok("A") => 280., Ok("C") => 440., _ => 360.,
+            });
+            top.max.x = (top.left() + width).min(top_right.left() - 12.);
+        }
+        let title_r = if area.width() >= 560. { top.right() - 4. } else { bookmark.left() - 4. };
+        let title_btn = Rect::from_min_max(pos2(back.right() + 4., back.top()), pos2(title_r, back.bottom()));
+        let mut title_clip = title_btn.shrink2(vec2(8., 0.));
+        if self.chapter(id).is_some() { title_clip.max.x -= 14.; }
         let prev = Rect::from_min_size(dock.min + vec2(8., 8.), vec2(44., 44.));
         let next = Rect::from_min_size(pos2(dock.right() - 52., dock.top() + 8.), vec2(44., 44.));
         let galley = painter.layout_no_wrap(page_label(book, self.page, self.private), FontId::monospace(12.), Color32::WHITE);
         let badge_x = (prev.right() + 22. + galley.size().x / 2.).max(dock.left() + 96.);
         let badge = Rect::from_center_size(pos2(badge_x, dock.center().y), vec2(galley.size().x + 32., 34.));
         let slider = Rect::from_min_max(pos2((badge.right() + 8.).min(next.left() - 88.), dock.top() + 8.), pos2(next.left() - 8., dock.bottom() - 8.));
-        ReaderChrome { top, dock, back, settings, chapters, title_clip, prev, next, badge, slider }
+        ReaderChrome { top, top_right, dock, back, title_btn, bookmark, layout, settings, chapters, title_clip, prev, next, badge, slider }
     }
     /// Static chrome for live frame and ghosts (icon() skips glyphs live).
     fn paint_reader_chrome(&self, painter: &Painter, c: &ReaderChrome, book: &Book, id: &str) {
         let p = crate::design::palette(true);
-        crate::design::translucent_bar(painter, c.top, p, true, 16);
+        crate::design::translucent_bar(painter, c.top, p, true, 26);
+        if c.top_right != c.top { crate::design::translucent_bar(painter, c.top_right, p, true, 26); }
         crate::design::translucent_bar(painter, c.dock, p, true, 30);
         let icon = Color32::from_gray(232);
         crate::design::draw_icon(painter, c.back.center(), "back", icon, false);
+        let bookmarked = self.page_bookmarked(id);
+        if bookmarked { painter.rect_filled(c.bookmark.shrink(6.), 10., p.accent_soft); }
+        crate::design::draw_icon(painter, c.bookmark.center(), "bookmark", if bookmarked { p.accent } else { icon }, bookmarked);
+        let mode = if self.vertical { "vertical" } else if self.spread { "spread" } else { "paged" };
+        crate::design::draw_icon(painter, c.layout.center(), mode, icon, false);
         if self.chapter(id).is_some() { crate::design::draw_icon(painter, c.chapters.center(), "chapters", icon, false); }
+        if self.chapter(id).is_some() {
+            let tip = pos2(c.title_btn.right() - 10., c.title_btn.center().y);
+            painter.add(Shape::line(vec![tip + vec2(-3., -2.), tip + vec2(0., 1.), tip + vec2(3., -2.)], Stroke::new(1.2, p.muted)));
+        }
         crate::design::draw_icon(painter, c.settings.center(), "settings", icon, false);
-        painter.with_clip_rect(c.title_clip).text(pos2(c.title_clip.left(), c.top.center().y), Align2::LEFT_CENTER, self.reading_title(book), FontId::proportional(15.), p.ink);
+        let mut title = text::LayoutJob::simple_singleline(self.reading_title(book), FontId::proportional(15.), p.ink);
+        title.wrap.max_width = c.title_clip.width();
+        title.wrap.max_rows = 1;
+        title.wrap.overflow_character = Some('…');
+        let title = painter.layout_job(title);
+        painter.with_clip_rect(c.title_clip).galley(pos2(c.title_clip.left(), c.top.center().y - title.size().y / 2.), title, p.ink);
         crate::design::draw_icon(painter, c.prev.center(), "prev", icon, false);
         crate::design::draw_icon(painter, c.next.center(), "next", icon, false);
         painter.rect_filled(c.badge, 17., p.soft);
@@ -5139,6 +5197,17 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
                 if self.chapter(id).is_some()
                     && self.icon(ui, "reader-chapters", chrome.chapters, "chapters", "已下载章节") {
                     self.chapter_dialog = Some(id.to_string());
+                }
+                if self.chapter(id).is_some()
+                    && self.icon(ui, "reader-title-chapters", chrome.title_btn, "chapters", "打开章节目录") {
+                    self.chapter_dialog = Some(id.to_string());
+                }
+                let bookmark_label = if self.page_bookmarked(id) { "移除本页书签" } else { "添加本页书签" };
+                if self.icon(ui, "reader-bookmark", chrome.bookmark, "bookmark", bookmark_label) {
+                    self.toggle_reader_bookmark(id);
+                }
+                if self.icon(ui, "reader-layout", chrome.layout, "paged", "切换单页、双页或竖滚") {
+                    self.set_reading_mode(if self.vertical { "paged" } else if self.spread { "vertical" } else { "spread" });
                 }
                 if self.icon(ui, "reader-settings", chrome.settings, "settings", "阅读设置") {
                     self.reader_options = true;
@@ -6972,6 +7041,67 @@ impl eframe::App for ReaderApp {
 mod tests {
     use super::*;
 
+    #[test]
+    fn bookmarks_follow_chapters_and_vertical_anchor_across_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = ReaderApp::new(root.path().into(), ctx.clone());
+        let mut foreign = linked("foreign", "c1");
+        foreign.metadata.source_id = "another-source".into();
+        let links = vec![linked("one", "c1"), linked("two", "c2"), linked("downloaded", "c1"), foreign];
+        app.books = vec![book("one"), book("two"), book("downloaded"), book("foreign")];
+        app.replace_links(links.clone());
+        app.open_reader(&book("one"));
+        app.page = 3;
+        app.toggle_reader_bookmark("one");
+        app.crop = true;
+        app.save_reader_prefs();
+        assert!(app.page_bookmarked("one"));
+        app.open_reader(&book("two"));
+        app.page = 3;
+        assert!(app.crop, "reading settings still belong to the work");
+        assert!(!app.page_bookmarked("two"), "same page in another chapter must not inherit a mark");
+        assert!(!app.page_bookmarked("foreign"), "another source must not inherit a mark");
+        let mut reopened = ReaderApp::new(root.path().into(), ctx);
+        reopened.books = app.books.clone();
+        reopened.replace_links(links);
+        reopened.open_reader(&book("downloaded"));
+        reopened.page = 3;
+        assert!(reopened.page_bookmarked("downloaded"), "chapter identity survives a new local book id");
+        reopened.open_reader(&book("two"));
+        reopened.vertical = true;
+        reopened.vertical_prev = Some(("one".into(), 20));
+        reopened.vertical_reader.reset(3, 0.);
+        assert!(reopened.page_bookmarked("two"), "scrolling back targets the visible previous chapter");
+        reopened.toggle_reader_bookmark("two");
+        reopened.reader_prefs = crate::reader_prefs::load(root.path()).unwrap();
+        assert!(!reopened.page_bookmarked("two"), "removal persists on the anchor chapter");
+        reopened.set_reading_mode("paged");
+        assert!(matches!(&reopened.screen, Screen::Reader(id) if id == "one"));
+        assert_eq!(reopened.page, 3, "mode switch keeps the visible chapter and page");
+    }
+    #[test]
+    fn reader_top_controls_fit_narrow_and_ipad_safe_areas() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = ReaderApp::new(root.path().into(), ctx.clone());
+        for chapter in [false, true] {
+            app.replace_links(if chapter { vec![linked("one", "c1")] } else { vec![] });
+            for width in [320., 507., 560., 820., 1180.] {
+                let area = Rect::from_min_max(pos2(0., 24.), pos2(width, 1004.));
+                ctx.run_ui(RawInput { screen_rect: Some(area), ..Default::default() }, |ui| {
+                    let c = app.reader_chrome(ui.painter(), area, &book("one"), "one", 0., 0.);
+                    let mut controls = vec![c.back, c.bookmark, c.layout, c.settings];
+                    if chapter { controls.extend([c.title_btn, c.chapters]); }
+                    for (i, rect) in controls.iter().enumerate() {
+                        assert!(area.contains_rect(*rect) && rect.width() >= 44. && rect.height() >= 44., "{width}: {rect:?}");
+                        for other in &controls[i + 1..] { assert!(!rect.intersects(*other), "overlapping controls at {width}"); }
+                    }
+                    assert_eq!(c.top == c.top_right, width < 560.);
+                }).drop_without_applying_deltas();
+            }
+        }
+    }
     fn book(id: &str) -> Book {
         Book {
             id: id.into(),

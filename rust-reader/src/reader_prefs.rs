@@ -128,11 +128,9 @@ impl ReaderPrefs {
             1.
         }
     }
-    #[allow(dead_code)]
     pub fn is_bookmarked(&self, page: usize) -> bool {
         self.bookmarks.contains(&page)
     }
-    #[allow(dead_code)]
     pub fn toggle_bookmark(&mut self, page: usize) -> bool {
         if self.bookmarks.contains(&page) {
             self.bookmarks.retain(|&saved| saved != page);

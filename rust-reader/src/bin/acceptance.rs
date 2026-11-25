@@ -28,6 +28,7 @@ struct Harness {
     ppp: f32,
     /// 上一帧 egui 实际输出的 pixels_per_point，用来断言真实 2×。
     rendered_ppp: f32,
+    continuous_frame: Option<usize>,
 }
 struct PaintedText {
     text: String,
@@ -70,9 +71,11 @@ impl Harness {
             painted_images: Vec::new(),
             ppp: 1.,
             rendered_ppp: 1.,
+            continuous_frame: None,
         })
     }
     fn frame(&mut self, events: Vec<Event>, name: Option<&str>) -> Result<()> {
+        let continuous_name = self.continuous_frame.map(|i| format!("continuous/frame-{i:04}"));
         self.now += self.dt;
         let mut input = RawInput {
             screen_rect: Some(Rect::from_min_size(
@@ -168,7 +171,7 @@ impl Harness {
                 .render(&mut pass.forget_lifetime(), &jobs, &descriptor);
         }
         let stride = (phys[0] * 4).div_ceil(256) * 256;
-        let buffer = name.map(|_| {
+        let buffer = name.or(continuous_name.as_deref()).map(|_| {
             self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("capture"),
                 size: (stride * phys[1]) as u64,
@@ -201,7 +204,7 @@ impl Harness {
         }
         self.queue
             .submit(commands.into_iter().chain([encoder.finish()]));
-        if let (Some(buffer), Some(name)) = (buffer, name) {
+        if let Some(buffer) = buffer {
             let (tx, rx) = std::sync::mpsc::channel();
             buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
                 let _ = tx.send(r);
@@ -213,13 +216,16 @@ impl Harness {
             for row in mapped.chunks(stride as usize) {
                 pixels.extend_from_slice(&row[..phys[0] as usize * 4]);
             }
-            image::save_buffer(
-                self.output.join(format!("{name}.png")),
-                &pixels,
-                phys[0],
-                phys[1],
-                image::ColorType::Rgba8,
-            )?;
+            for name in name.into_iter().chain(continuous_name.as_deref()) {
+                image::save_buffer(
+                    self.output.join(format!("{name}.png")),
+                    &pixels,
+                    phys[0],
+                    phys[1],
+                    image::ColorType::Rgba8,
+                )?;
+            }
+            if let Some(index) = &mut self.continuous_frame { *index += 1; }
         }
         for id in &output.textures_delta.free {
             self.renderer.free_texture(id);
@@ -2366,6 +2372,8 @@ fn daily_pass(h: &mut Harness, library_root: &Path) -> Result<()> {
 /// 默认全量 pass 的 motion 帧是手机尺寸（390×844），对 iPad 打磨没有参考价值。
 fn record_pass(h: &mut Harness) -> Result<()> {
     h.size = [1024, 1366];
+    std::fs::create_dir_all(h.output.join("continuous"))?;
+    h.continuous_frame = Some(0);
     h.frames(8)?;
     let motion_frames: usize = std::env::var("YEJIAN_MOTION_FRAMES")
         .ok()
@@ -2546,9 +2554,76 @@ fn record_pass(h: &mut Harness) -> Result<()> {
         "record: close did not land back on detail"
     );
     h.dt = 1. / 60.;
+    // Continuous capture includes every click/wait/entry frame and the return
+    // to the shelf; the older motion/ sequence remains a named diagnostic.
+    h.key(Key::BrowserBack)?;
+    h.frames(90)?;
+    anyhow::ensure!(h.app.screen_name() == "library" && !h.app.frame_is_animating,
+        "record: return to shelf did not settle");
+    let frames = h.continuous_frame.take().unwrap();
+    std::fs::write(h.output.join("continuous.json"), serde_json::to_vec_pretty(&serde_json::json!({
+        "status": "PASS", "frames": frames, "width": 1024, "height": 1366,
+        "sequence": ["shelf", "detail", "reader-entry", "page-turn", "reader-exit", "shelf-return"]
+    }))?)?;
+    println!("CONTINUOUS: {frames} frames, including entry and shelf return");
+    reader_hud_pass(&h.output, &h.output.join("hud-fixture"))?;
     println!(
         "RECORD: {motion_frames} frames at 1024x1366 (scroll {scroll_n} / open {open_n} / reader {reader_n}, holds {hold1_n}+{hold2_n}, turn {turn_n}, close {close_anim_n})"
     );
+    Ok(())
+}
+
+fn reader_hud_pass(output: &Path, data: &Path) -> Result<()> {
+    // Separate fixture library: HUD preference changes must not override
+    // the main acceptance scenarios that deliberately test global defaults.
+    let root = data.join("hud-library");
+    let mut h = Harness::new(root.clone(), output.to_path_buf())?;
+    h.wait(ReaderApp::ready)?;
+    h.app.import_files(fixtures(&data.join("hud-fixtures"), &["小镇回声"], 0)?);
+    h.wait(|app| app.book_count() == 1)?;
+    let library = yejian_core::Library::open(&root)?;
+    let book = library.list_books("")?.remove(0);
+    library.link_chapter(&book.id, &yejian_core::ChapterMetadata {
+        source_id: "hud-source".into(), manga_id: "hud-series".into(),
+        manga_title: "这是一部书名很长的漫画，测试窄屏标题省略".into(),
+        chapter_id: "hud-chapter".into(), chapter_title: "第 123 话 风雨后的重逢".into(),
+        chapter_number: Some(123.), volume_number: None,
+    })?;
+    h.app = ReaderApp::new(root.clone(), h.ctx.clone());
+    h.wait(ReaderApp::ready)?;
+    h.frames(50)?;
+    h.wait(ReaderApp::covers_loaded)?;
+    h.click("shelf-read")?;
+    h.wait(ReaderApp::page_loaded)?;
+    h.frames(65)?;
+    let original_size = h.size;
+    for size in [[320, 1024], [507, 1024], [820, 1180], [1180, 820]] {
+        h.size = size;
+        h.frames(4)?;
+        for key in ["reader-back", "reader-title-chapters", "reader-bookmark", "reader-layout", "reader-chapters", "reader-settings"] { design_touch(&h, key, None)?; }
+        h.frame(vec![], Some(&format!("reader-hud-{}", size[0])))?;
+    }
+    h.click("reader-bookmark")?;
+    h.frame(vec![], Some("reader-hud-bookmarked"))?;
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("reader-prefs.json"))?)?;
+    anyhow::ensure!(saved["prefs"].as_object().unwrap().iter().any(|(key, prefs)|
+        key.starts_with("bookmark:") && prefs["bookmarks"] == serde_json::json!([0])), "bookmark click did not persist page zero");
+    h.click("reader-bookmark")?;
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("reader-prefs.json"))?)?;
+    anyhow::ensure!(saved["prefs"].as_object().unwrap().iter().filter(|(key, _)| key.starts_with("bookmark:"))
+        .all(|(_, prefs)| prefs["bookmarks"] == serde_json::json!([])), "bookmark removal was not saved");
+    for mode in ["spread", "vertical", "paged"] {
+        h.click("reader-layout")?;
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("reader-prefs.json"))?)?;
+        anyhow::ensure!(saved["prefs"].as_object().unwrap().iter().any(|(key, prefs)|
+            key.starts_with("source:") && prefs["mode"] == mode), "layout click did not select {mode}");
+    }
+    h.size = original_size;
+    h.frames(4)?;
+    std::fs::write(output.join("reader-hud.json"), serde_json::to_vec_pretty(&serde_json::json!({
+        "status": "PASS", "widths": [320,507,820,1180], "touch_min_pt": 44,
+        "bookmark_click_saved": true, "bookmark_removed": true, "layout_cycle": ["spread","vertical","paged"]
+    }))?)?;
     Ok(())
 }
 
@@ -3181,6 +3256,11 @@ fn main() -> Result<()> {
         "end-of-chapter did not continue into the next downloaded chapter"
     );
     h.frame(vec![], Some("reader-next-chapter"))?;
+    design_touch(&h, "reader-title-chapters", None)?;
+    h.click("reader-title-chapters")?;
+    h.frames(12)?;
+    anyhow::ensure!(h.app.hitboxes.contains_key(&format!("chapter-{}", one.id)), "title did not open chapter picker");
+    h.key(Key::BrowserBack)?;
     h.click("reader-chapters")?;
     h.frames(12)?;
     h.frame(vec![], Some("chapter-picker"))?;
@@ -3314,6 +3394,7 @@ fn main() -> Result<()> {
         std::thread::sleep(Duration::from_millis(15));
     }
     h.frame(vec![], Some("download-recovery-retry"))?;
+    reader_hud_pass(&output, &data)?;
     println!(
         "PASS: import, cover open/return, single-book drag and interrupted flight, one-tap start/resume/back at phone and large text, paged/spread, continuous seams and fractional restore, grouped chapters, recoverable queue, idle stops. Captures at {}",
         output.display()
