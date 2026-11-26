@@ -6,17 +6,17 @@
 
 ## 阶段计划（外部评审后修订：先基建，再动形变）
 
-> **当前阶段（2026-11-26）**：接续反重力 V4 Rust 落地，`work/v4-rust-ui`，M1 基线 `3bbd57f`；M2a1 阅读器顶栏已裁决 B，收尾门禁待清。下方 S0–S6 和阶段 0–5 保留为历史记录，详见 `工程清单.md`。
+> **当前阶段（2026-11-26）**：接续反重力 V4 Rust 落地，`work/v4-rust-ui`；M2a1 阅读器顶栏 B 已裁决、独立收尾通过，下一段 M2a2 底部控制台。下方 S0–S6 和阶段 0–5 保留为历史记录，详见 `工程清单.md`。
 
-### V4 · M2a1 接续记录（2026-11-26，未标 done）
+### V4 · M2a1 接续记录（2026-11-26，独立复核 done）
 
 - 来源：`C:/Users/28198/.gemini/antigravity/brain/91f2d7f9-3009-492d-9aeb-3de1bf25a0e0/implementation_plan.md`、同目录 `scratch/m2a-brief.md`；本轮只做顶部控制区，底部控制台、调光和抽屉按拆分顺序续做。
 - M1 CI：`gh run view 45667493459 --json headSha,status,conclusion,jobs` → head `3bbd57f`、completed/success、单测与 full/design/ipad 成功（本轮工具只读核实）。
 - 当前候选：宽屏双浮岛 / 窄屏单栏、44pt 控件；章节书签使用现有 ReaderPrefs 存储结构的独立身份条目；标题入口沿用已下载章节目录；模式切换保留竖滚的可见章节与页码。
 - 验收与命令/日志/退出码集中在 `.tools/m2a1-20261126/verification.json`；素材在 `.tools/m2a1-20261126/media/`。C 盘 Codex 目录对运行验收的账户仅可读，首跑在写文件前被拒绝；改用项目已有可写目录，未调整权限。
 - 本轮左岛宽度：A 280 / B 360 / C 440pt；用户已选 **B（360pt）**，与 `YEJIAN_READER_HUD_VARIANT` 无覆盖时的默认值一致。裁决记录见下表；强调色仍为已选 A 琥珀。
-- 独立复核 `.tools/m2a1-20261126/review.json`：单测 272/0/3、完整 acceptance EXIT=0、三档各 475 帧连续录像通过；原 LOOP-CHECK EXIT=1（磁盘不足、工作树未清、旧集合路径）。旧路径已修正，磁盘已清理达门槛；原目录保留既有预览改动，待独立已提交候选目录收尾，未标 done；iPad 真机未验证。
-- 2026-11-26 用户批准 7 个缓存目录清理；普通 Remove-Item 已清理约 29.52 GiB，6 目录移除，pub-cache 保留约 0.404 GiB 只读/隐藏 Git 缓存，D 盘可用约 31.04 GiB。初次带 -Force 的删除触发当前版本内置拦截，普通删除成功，未改权限规则。命令/结果：`.tools/m2a1-20261126/cleanup-result.json`、`.tools/m2a1-20261126/cleanup-policy-diagnosis.json`；完整强制清理余项仍受执行审批限制。
+- 独立复核 `.tools/m2a1-20261126/review.json`：单测 272/0/3、完整 acceptance EXIT=0、三档各 475 帧连续录像通过；用户 B+时间齐。独立已提交工作树 `.tools/m2a1-gate-20261126/` @90aafae 执行 tools/loop-check.ps1 → **LOOP-CHECK PASS / EXIT=0**（`.tools/m2a1-20261126/loop-gate.log`），45 条证据路径可查；产品源码与 full-r4 候选无差异，M2a1 done。原目录保留既有预览改动；iPad 真机未验证。
+- 2026-11-26 用户批准 7 个缓存目录清理；普通 Remove-Item 已清理约 29.52 GiB，6 目录移除，pub-cache 保留约 0.404 GiB 只读/隐藏 Git 缓存；独立验收完成并清掉本轮临时编译缓存后，D 盘可用约 30.74 GiB。初次带 -Force 的删除触发当前版本内置拦截，普通删除成功，未改权限规则。命令/结果：`.tools/m2a1-20261126/cleanup-result.json`、`.tools/m2a1-20261126/cleanup-gate-scratch.json`；完整强制清理余项仍受执行审批限制。
 
 - ✅ **阶段 0 · 调参基建**
   - ✅ **参数外置**：`rust-reader/src/params.rs` + `rust-reader/params.json`（`YEJIAN_PARAMS` 可覆盖路径，含 `paper` / `snap` / `weight` / `ease` 四组）。**证据**：同一份已编译产物，改 `paper.base` 17→0 后 `motion/frame-045/060/075.png` 三帧 SHA256 全部不同，且无需重新编译。日志 `.tools/loop-baseline/stage0-params-live.log`
