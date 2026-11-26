@@ -50,7 +50,9 @@ fn page_label(book: &Book, page: usize, private: bool) -> String {
 struct ReaderChrome { // chrome rects shared by live controls and ghosts
     top: Rect, top_right: Rect, dock: Rect, back: Rect, title_btn: Rect,
     bookmark: Rect, layout: Rect, settings: Rect, chapters: Rect, title_clip: Rect,
-    prev: Rect, next: Rect, badge: Rect, slider: Rect, }
+    prev: Rect, next: Rect, badge: Rect, slider: Rect,
+    chapter_steps: Option<[Rect; 2]>, quick: Vec<(&'static str, Rect)>,
+    console_book: Book, page: usize, }
 
 
 struct PageTexture {
@@ -4287,10 +4289,20 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
             self.setting("reading-mode", mode.into());
         }
     }
-    /// Chrome rects (bar + capsule <=680pt); shifts = show-hide slide.
+    /// Shared live/transition chrome; shifts follow the show/hide animation.
     fn reader_chrome(&self, painter: &Painter, area: Rect, book: &Book, id: &str, top_shift: f32, bottom_shift: f32) -> ReaderChrome {
+        let segments = self.strip_segments();
+        let (console_id, page) = if self.vertical { Self::locate(&segments, self.vertical_reader.page).unwrap_or((id, self.page)) } else { (id, self.page) };
+        let console_book = self.reader_book(console_id).or_else(|| self.reading_metadata(console_id)
+            .and_then(|m| self.stream_segment_book(console_id, &m)).map(|s| s.book)).unwrap_or_else(|| book.clone());
         let mut top = Rect::from_min_max(area.min + vec2(12., 8. + top_shift), pos2(area.right() - 12., area.top() + 60. + top_shift));
-        let dock = Rect::from_center_size(pos2(area.center().x, area.bottom() - 42. + bottom_shift), vec2((area.width() - 24.).min(680.), 60.));
+        let two_rows = area.width() >= 540. && area.height() >= 520.;
+        static DOCK_WIDTH: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        let dock_width = *DOCK_WIDTH.get_or_init(|| match std::env::var("YEJIAN_READER_CONSOLE_VARIANT").as_deref() {
+            Ok("A") => 600., Ok("C") => 760., _ => 680.,
+        });
+        let height = if two_rows { 104. } else { 60. };
+        let dock = Rect::from_min_size(pos2(area.center().x - (area.width() - 24.).min(dock_width) / 2., area.bottom() - height - 12. + bottom_shift), vec2((area.width() - 24.).min(dock_width), height));
         let back = Rect::from_min_size(top.min + vec2(4., 4.), vec2(44., 44.));
         let settings = Rect::from_min_size(pos2(top.right() - 48., top.top() + 4.), vec2(44., 44.));
         let chapters = settings.translate(vec2(-46., 0.));
@@ -4309,13 +4321,34 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
         let title_btn = Rect::from_min_max(pos2(back.right() + 4., back.top()), pos2(title_r, back.bottom()));
         let mut title_clip = title_btn.shrink2(vec2(8., 0.));
         if self.chapter(id).is_some() { title_clip.max.x -= 14.; }
-        let prev = Rect::from_min_size(dock.min + vec2(8., 8.), vec2(44., 44.));
-        let next = Rect::from_min_size(pos2(dock.right() - 52., dock.top() + 8.), vec2(44., 44.));
-        let galley = painter.layout_no_wrap(page_label(book, self.page, self.private), FontId::monospace(12.), Color32::WHITE);
-        let badge_x = (prev.right() + 22. + galley.size().x / 2.).max(dock.left() + 96.);
-        let badge = Rect::from_center_size(pos2(badge_x, dock.center().y), vec2(galley.size().x + 32., 34.));
-        let slider = Rect::from_min_max(pos2((badge.right() + 8.).min(next.left() - 88.), dock.top() + 8.), pos2(next.left() - 8., dock.bottom() - 8.));
-        ReaderChrome { top, top_right, dock, back, title_btn, bookmark, layout, settings, chapters, title_clip, prev, next, badge, slider }
+        let left = Rect::from_min_size(dock.min + vec2(8., 4.), vec2(44., 44.));
+        let right = Rect::from_min_size(pos2(dock.right() - 52., dock.top() + 4.), vec2(44., 44.));
+        let chapter_steps = two_rows.then_some([left, right]);
+        let prev = left.translate(vec2(if two_rows { 46. } else { 0. }, if two_rows { 0. } else { 4. }));
+        let next = right.translate(vec2(if two_rows { -46. } else { 0. }, if two_rows { 0. } else { 4. }));
+        let galley = painter.layout_no_wrap(page_label(&console_book, page, self.private), FontId::monospace(12.), Color32::WHITE);
+        let badge_width = (galley.size().x + 24.).min((next.left() - prev.right() - 104.).max(44.));
+        let badge = Rect::from_center_size(pos2(prev.right() + 8. + badge_width / 2., prev.center().y), vec2(badge_width, 34.));
+        let slider = Rect::from_min_max(pos2(badge.right() + 8., prev.top()), pos2(next.left() - 8., prev.bottom()));
+        let quick = if two_rows { ["reader-quick-direction", "reader-quick-layout", "reader-quick-crop", "reader-quick-dimmer"].into_iter().enumerate().map(|(i, key)|
+            (key, Rect::from_min_size(dock.min + vec2(12. + i as f32 * 94., 56.), vec2(90., 44.)))).collect() } else { Vec::new() };
+        ReaderChrome { top, top_right, dock, back, title_btn, bookmark, layout, settings, chapters, title_clip, prev, next, badge, slider, chapter_steps, quick, console_book, page }
+    }
+    fn console_turn(&mut self, chrome: &ReaderChrome, delta: i32, now: f64, width: f32) {
+        if self.vertical && !matches!(&self.screen, Screen::Reader(id) if id == &chrome.console_book.id) {
+            let mut book = chrome.console_book.clone();
+            book.current_page = chrome.page;
+            book.page_fraction = 0.;
+            self.flush_position();
+            self.stream = self.reading_metadata(&book.id).and_then(|m| self.stream_segment_book(&book.id, &m));
+            self.open_reader(&book);
+        }
+        self.next_page(&chrome.console_book.id, delta, now, width);
+    }
+    fn reader_page_fit(area: Rect) -> Rect {
+        let mut rect = area.shrink2(vec2(8., 64.));
+        rect.max.y = area.bottom() - if area.width() >= 540. && area.height() >= 520. { 118. } else { 76. };
+        rect
     }
     /// Static chrome for live frame and ghosts (icon() skips glyphs live).
     fn paint_reader_chrome(&self, painter: &Painter, c: &ReaderChrome, book: &Book, id: &str) {
@@ -4342,10 +4375,36 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
         title.wrap.overflow_character = Some('…');
         let title = painter.layout_job(title);
         painter.with_clip_rect(c.title_clip).galley(pos2(c.title_clip.left(), c.top.center().y - title.size().y / 2.), title, p.ink);
-        crate::design::draw_icon(painter, c.prev.center(), "prev", icon, false);
-        crate::design::draw_icon(painter, c.next.center(), "next", icon, false);
+        crate::design::draw_icon(painter, c.prev.center(), if self.rtl { "next" } else { "prev" }, icon, false);
+        crate::design::draw_icon(painter, c.next.center(), if self.rtl { "prev" } else { "next" }, icon, false);
+        if let Some(steps) = c.chapter_steps {
+            for (rect, delta) in steps.into_iter().zip([-1, 1]) {
+                let enabled = self.has_neighbor(&c.console_book.id, delta);
+                let right = (delta > 0) ^ self.rtl;
+                let color = if enabled { icon } else { p.muted.gamma_multiply(0.45) };
+                crate::design::draw_icon(painter, rect.center(), if right { "next" } else { "prev" }, color, false);
+                let x = rect.center().x + if right { 7. } else { -7. };
+                painter.line_segment([pos2(x, rect.center().y - 6.), pos2(x, rect.center().y + 6.)], Stroke::new(1.5, color));
+            }
+            painter.line_segment([c.dock.min + vec2(16., 52.), pos2(c.dock.right() - 16., c.dock.top() + 52.)], Stroke::new(1., p.line));
+            for (key, rect) in &c.quick {
+                let (label, active) = match *key {
+                    "reader-quick-direction" => (if self.vertical { "竖向滚动" } else if self.rtl { "右 → 左" } else { "左 → 右" }, false),
+                    "reader-quick-layout" => (if self.vertical { "条漫" } else if self.spread { "双页" } else { "单页" }, self.spread),
+                    "reader-quick-crop" => ("裁白边", self.crop),
+                    _ => ("调光", self.brightness < 1. || self.warm_tint),
+                };
+                painter.rect_filled(rect.shrink2(vec2(0., 7.)), 15., if active { p.accent_soft } else { p.soft });
+                painter.text(rect.center(), Align2::CENTER_CENTER, label, FontId::proportional(13.), if active { p.accent } else { p.ink });
+            }
+            let remaining = c.console_book.page_count.saturating_sub(c.page + 1);
+            painter.text(pos2(c.dock.right() - 16., c.dock.top() + 78.), Align2::RIGHT_CENTER, if remaining == 0 { "本话末页".into() } else { format!("余 {remaining} 页") }, FontId::proportional(12.), p.muted);
+        }
         painter.rect_filled(c.badge, 17., p.soft);
-        painter.text(c.badge.center(), Align2::CENTER_CENTER, page_label(book, self.page, self.private), FontId::monospace(12.), p.ink);
+        let mut label = text::LayoutJob::simple_singleline(page_label(&c.console_book, c.page, self.private), FontId::monospace(12.), p.ink);
+        label.wrap.max_width = c.badge.width() - 12.; label.wrap.max_rows = 1; label.wrap.overflow_character = Some('…');
+        let label = painter.layout_job(label);
+        painter.galley(c.badge.center() - label.size() / 2., label, p.ink);
     }
     fn reader_tap(&mut self, id: &str, relative: f32, step: i32, now: f64, viewport_w: f32) {
         if self.vertical || self.zoom > 1. || (0.27..=0.73).contains(&relative) {
@@ -4394,7 +4453,7 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
             return;
         };
         let page_viewport = area.shrink2(vec2(8., 0.));
-        let page_fit = area.shrink2(vec2(8., 64.));
+        let page_fit = Self::reader_page_fit(area);
         let step: i32 = if self.spread && !self.vertical && area.width() > 700. {
             if self.spread_offset && self.page == 0 { 1 } else { 2 }
         } else { 1 };
@@ -4516,8 +4575,9 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
         // can never slide underneath them and toggling chrome never resizes
         // the comic. `canvas_hit` is the gesture surface only, and still
         // yields to the visible chrome.
-        let page_fit = area.shrink2(vec2(8., 64.));
-        let canvas_hit = area.shrink2(vec2(8., if self.controls { 64. } else { 0. }));
+        let page_fit = Self::reader_page_fit(area);
+        let mut canvas_hit = area.shrink2(vec2(8., if self.controls { 64. } else { 0. }));
+        if self.controls { canvas_hit.max.y = page_fit.bottom(); }
         let input_blocked = self.reader_input_blocked();
         let gesture = ui.interact(
             canvas_hit,
@@ -5215,12 +5275,32 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
                     self.pending_reader_tap = None;
                 }
                 if self.icon(ui, "reader-prev", chrome.prev, "prev", "上一页") {
-                    self.next_page(id, -step, now, page_viewport.width());
+                    self.console_turn(&chrome, -step, now, page_viewport.width());
                 }
                 if self.icon(ui, "reader-next", chrome.next, "next", "下一页") {
-                    self.next_page(id, step, now, page_viewport.width());
+                    self.console_turn(&chrome, step, now, page_viewport.width());
                 }
-                let mut page_f32 = self.page as f32 + 1.;
+                if let Some(steps) = chrome.chapter_steps {
+                    for (rect, delta, key, label) in [(steps[0], -1, "reader-prev-ch", "上一话"), (steps[1], 1, "reader-next-ch", "下一话")] {
+                        let enabled = self.has_neighbor(&chrome.console_book.id, delta);
+                        self.hitboxes.insert(key.into(), rect);
+                        let response = ui.interact(rect, Id::unique(key), if enabled { Sense::click() } else { Sense::hover() });
+                        response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
+                        if response.clicked() { self.open_neighbor(&chrome.console_book.id, delta); return; }
+                    }
+                }
+                for (key, rect) in &chrome.quick {
+                    if self.icon(ui, key, *rect, "", match *key { "reader-quick-direction" => "切换阅读方向", "reader-quick-layout" => "切换布局", "reader-quick-crop" => "裁剪白边", _ => "亮度与调光" }) {
+                        match *key {
+                            "reader-quick-direction" => { if self.vertical { self.set_reading_mode("paged"); } else { self.rtl = !self.rtl; } }
+                            "reader-quick-layout" => self.set_reading_mode(if self.vertical { "paged" } else if self.spread { "vertical" } else { "spread" }),
+                            "reader-quick-crop" => self.crop = !self.crop,
+                            _ => { self.reader_options = true; self.vertical_reader.stop(); self.pending_reader_tap = None; }
+                        }
+                        self.save_reader_prefs();
+                    }
+                }
+                let mut page_f32 = chrome.page as f32 + 1.;
                 let slider_rect = chrome.slider;
                 let out = ui
                     .scope_builder(UiBuilder::new().max_rect(slider_rect), |ui| {
@@ -5228,7 +5308,7 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
                             ui,
                             "reader-page-slider",
                             &mut page_f32,
-                            1.0..=(book.page_count.max(1) as f32),
+                            1.0..=(chrome.console_book.page_count.max(1) as f32),
                             slider_rect.width(),
                             self.rtl,
                             true,
@@ -5238,9 +5318,9 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
                 self.hitboxes.insert("reader-page-slider".into(), out.rect);
                 if out.changed {
                     let target = (page_f32.round() as usize).saturating_sub(1);
-                    self.next_page(
-                        id,
-                        target as i32 - self.page as i32,
+                    self.console_turn(
+                        &chrome,
+                        target as i32 - chrome.page as i32,
                         now,
                         page_viewport.width(),
                     );
@@ -5248,7 +5328,7 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
                 }
                 if out.dragging {
                     let text =
-                        format!("第 {} / {} 页", page_f32.round() as usize, book.page_count);
+                        format!("第 {} / {} 页", page_f32.round() as usize, chrome.console_book.page_count);
                     let galley =
                         ui.painter().layout_no_wrap(text, FontId::proportional(13.), palette.ink);
                     let bubble_size = vec2(galley.size().x + 26., galley.size().y + 14.);
@@ -7081,23 +7161,61 @@ mod tests {
         assert_eq!(reopened.page, 3, "mode switch keeps the visible chapter and page");
     }
     #[test]
+    fn console_turn_uses_the_visible_chapter_when_scrolling_back() {
+        for online in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = ReaderApp::new(root.path().into(), ctx.clone());
+        app.books = vec![book("one"), book("two")];
+        app.replace_links(vec![linked("one", "c1"), linked("two", "c2")]);
+        app.open_reader(&book("two"));
+        app.set_reading_mode("vertical");
+        let previous = if online {
+            app.books.retain(|b| b.id == "two");
+            app.replace_links(vec![linked("two", "c2")]);
+            app.sources.seed_online_detail(yejian_sources::Manga { source_key: "source.a".into(), key: "story".into(), title: "Story".into(), ..Default::default() },
+                ["c1", "c2"].into_iter().map(|key| yejian_sources::Chapter { key: key.into(), ..Default::default() }).collect());
+            assert!(app.sources.open_adjacent_online(&linked("two", "c2").metadata, -1));
+            let task = crate::sources::identity_id("source.a", "story", "c1");
+            app.sources.force_pages(&task, 20, 2);
+            format!("{STREAM_PREFIX}{task}")
+        } else { "one".into() };
+        app.vertical_prev = Some((previous.clone(), 20));
+        app.vertical_reader.reset(3, 0.);
+        ctx.run_ui(RawInput::default(), |ui| {
+            let c = app.reader_chrome(ui.painter(), Rect::from_min_size(Pos2::ZERO, vec2(820., 1180.)), &book("two"), "two", 0., 0.);
+            assert_eq!((&*c.console_book.id, c.page, c.console_book.page_count), (previous.as_str(), 3, 20));
+            app.console_turn(&c, 1, 1., 820.);
+        }).drop_without_applying_deltas();
+        assert_eq!(app.current_book_id(), Some(previous.as_str()));
+        if online { assert_eq!(app.stream.as_ref().map(|s| s.book.id.as_str()), Some(previous.as_str())); }
+        assert_eq!(app.page, 4);
+        assert!(app.vertical);
+        }
+    }
+    #[test]
     fn reader_top_controls_fit_narrow_and_ipad_safe_areas() {
         let root = tempfile::tempdir().unwrap();
         let ctx = Context::default();
         let mut app = ReaderApp::new(root.path().into(), ctx.clone());
         for chapter in [false, true] {
             app.replace_links(if chapter { vec![linked("one", "c1")] } else { vec![] });
-            for width in [320., 507., 560., 820., 1180.] {
-                let area = Rect::from_min_max(pos2(0., 24.), pos2(width, 1004.));
+            for (width, bottom) in [(320.,1004.), (507.,1004.), (540.,1004.), (560.,1004.), (820.,480.), (820.,1004.), (1180.,1004.)] {
+                let area = Rect::from_min_max(pos2(0., 24.), pos2(width, bottom));
                 ctx.run_ui(RawInput { screen_rect: Some(area), ..Default::default() }, |ui| {
                     let c = app.reader_chrome(ui.painter(), area, &book("one"), "one", 0., 0.);
                     let mut controls = vec![c.back, c.bookmark, c.layout, c.settings];
+                    controls.extend([c.prev, c.next, c.slider]);
+                    if let Some(steps) = c.chapter_steps { controls.extend(steps); }
+                    controls.extend(c.quick.iter().map(|(_, rect)| *rect));
                     if chapter { controls.extend([c.title_btn, c.chapters]); }
                     for (i, rect) in controls.iter().enumerate() {
                         assert!(area.contains_rect(*rect) && rect.width() >= 44. && rect.height() >= 44., "{width}: {rect:?}");
                         for other in &controls[i + 1..] { assert!(!rect.intersects(*other), "overlapping controls at {width}"); }
                     }
                     assert_eq!(c.top == c.top_right, width < 560.);
+                    assert_eq!(c.quick.len(), if width >= 540. && area.height() >= 520. { 4 } else { 0 });
+                    assert!(!ReaderApp::reader_page_fit(area).intersects(c.dock), "page overlapped console");
                 }).drop_without_applying_deltas();
             }
         }

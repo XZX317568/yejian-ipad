@@ -2579,16 +2579,18 @@ fn reader_hud_pass(output: &Path, data: &Path) -> Result<()> {
     let root = data.join("hud-library");
     let mut h = Harness::new(root.clone(), output.to_path_buf())?;
     h.wait(ReaderApp::ready)?;
-    h.app.import_files(fixtures(&data.join("hud-fixtures"), &["小镇回声"], 0)?);
-    h.wait(|app| app.book_count() == 1)?;
+    h.app.import_files(fixtures(&data.join("hud-fixtures"), &["小镇回声", "小镇回声 续"], 0)?);
+    h.wait(|app| app.book_count() == 2)?;
     let library = yejian_core::Library::open(&root)?;
-    let book = library.list_books("")?.remove(0);
+    let books = library.list_books("")?;
+    for (index, book) in books.iter().enumerate() {
     library.link_chapter(&book.id, &yejian_core::ChapterMetadata {
         source_id: "hud-source".into(), manga_id: "hud-series".into(),
         manga_title: "这是一部书名很长的漫画，测试窄屏标题省略".into(),
-        chapter_id: "hud-chapter".into(), chapter_title: "第 123 话 风雨后的重逢".into(),
-        chapter_number: Some(123.), volume_number: None,
+        chapter_id: format!("hud-chapter-{index}"), chapter_title: format!("第 {} 话 风雨后的重逢", 123 + index),
+        chapter_number: Some(123. + index as f64), volume_number: None,
     })?;
+    }
     h.app = ReaderApp::new(root.clone(), h.ctx.clone());
     h.wait(ReaderApp::ready)?;
     h.frames(50)?;
@@ -2597,11 +2599,19 @@ fn reader_hud_pass(output: &Path, data: &Path) -> Result<()> {
     h.wait(ReaderApp::page_loaded)?;
     h.frames(65)?;
     let original_size = h.size;
-    for size in [[320, 1024], [507, 1024], [820, 1180], [1180, 820]] {
+    for size in [[320, 1024], [507, 1024], [540, 1024], [820, 480], [820, 1180], [1180, 820]] {
         h.size = size;
         h.frames(4)?;
         for key in ["reader-back", "reader-title-chapters", "reader-bookmark", "reader-layout", "reader-chapters", "reader-settings"] { design_touch(&h, key, None)?; }
-        h.frame(vec![], Some(&format!("reader-hud-{}", size[0])))?;
+        for key in ["reader-prev", "reader-next", "reader-page-slider"] { design_touch(&h, key, None)?; }
+        for key in ["reader-prev-ch", "reader-next-ch", "reader-quick-direction", "reader-quick-layout", "reader-quick-crop", "reader-quick-dimmer"] {
+            if size[0] >= 540 && size[1] >= 520 { design_touch(&h, key, None)?; }
+            else { anyhow::ensure!(!h.app.hitboxes.contains_key(key), "{key} leaked into compact console"); }
+        }
+        for key in ["reader-prev", "reader-next", "reader-page-slider", "reader-prev-ch", "reader-next-ch", "reader-quick-crop"] {
+            if let Some(rect) = h.app.hitboxes.get(key) { anyhow::ensure!(!h.app.hitboxes["reader-canvas"].intersects(*rect), "canvas overlaps {key} at {size:?}"); }
+        }
+        h.frame(vec![], Some(&if size[1] == 480 { "reader-console-820x480".into() } else { format!("reader-hud-{}", size[0]) }))?;
     }
     h.click("reader-bookmark")?;
     h.frame(vec![], Some("reader-hud-bookmarked"))?;
@@ -2618,11 +2628,49 @@ fn reader_hud_pass(output: &Path, data: &Path) -> Result<()> {
         anyhow::ensure!(saved["prefs"].as_object().unwrap().iter().any(|(key, prefs)|
             key.starts_with("source:") && prefs["mode"] == mode), "layout click did not select {mode}");
     }
+    let original_book = h.app.current_book_id().unwrap().to_string();
+    let (forward, back) = if original_book == books[0].id { ("reader-next-ch", "reader-prev-ch") } else { ("reader-prev-ch", "reader-next-ch") };
+    h.click(forward)?; h.wait(ReaderApp::page_loaded)?; h.frames(35)?;
+    anyhow::ensure!(h.app.current_book_id() != Some(original_book.as_str()), "chapter button did not switch chapter");
+    h.click(back)?; h.wait(ReaderApp::page_loaded)?; h.frames(35)?;
+    anyhow::ensure!(h.app.current_book_id() == Some(original_book.as_str()), "chapter return lost its source identity");
+    let read_prefs = || -> Result<serde_json::Value> {
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("reader-prefs.json"))?)?;
+        Ok(saved["prefs"].as_object().unwrap().iter().find(|(key, _)| key.starts_with("source:")).unwrap().1.clone())
+    };
+    for _ in 0..2 {
+        let rtl = read_prefs()?["rtl"].as_bool().unwrap();
+        let slider = h.app.hitboxes["reader-page-slider"];
+        let (first, last) = if rtl { (slider.right() - 14., slider.left() + 14.) } else { (slider.left() + 14., slider.right() - 14.) };
+        h.drag(pos2(first, slider.center().y), pos2(last, slider.center().y))?;
+        anyhow::ensure!(h.app.current_page() == 5, "scrubber did not reach last page in RTL={rtl}");
+        h.drag(pos2(last, slider.center().y), pos2(first, slider.center().y))?;
+        anyhow::ensure!(h.app.current_page() == 0, "scrubber did not return to first page in RTL={rtl}");
+        h.click("reader-quick-direction")?;
+        anyhow::ensure!(read_prefs()?["rtl"] == !rtl, "direction shortcut was not persisted");
+    }
+    h.click("reader-quick-crop")?;
+    anyhow::ensure!(read_prefs()?["crop"] == true, "crop shortcut was not persisted");
+    h.frames(3)?; h.frame(vec![], Some("reader-console-crop"))?;
+    h.click("reader-quick-crop")?;
+    for mode in ["spread", "vertical", "paged"] {
+        h.click("reader-quick-layout")?;
+        anyhow::ensure!(read_prefs()?["mode"] == mode, "console layout failed {mode}");
+    }
+    h.click("reader-quick-dimmer")?; h.frames(15)?;
+    anyhow::ensure!(h.app.hitboxes.contains_key("reader-brightness"), "dimmer shortcut did not open brightness controls");
+    h.click("reader-options-close")?; h.frames(15)?;
     h.size = original_size;
     h.frames(4)?;
     std::fs::write(output.join("reader-hud.json"), serde_json::to_vec_pretty(&serde_json::json!({
         "status": "PASS", "widths": [320,507,820,1180], "touch_min_pt": 44,
         "bookmark_click_saved": true, "bookmark_removed": true, "layout_cycle": ["spread","vertical","paged"]
+    }))?)?;
+    std::fs::write(output.join("reader-console.json"), serde_json::to_vec_pretty(&serde_json::json!({
+        "status":"PASS", "widths":[320,507,540,820,1180], "touch_min_pt":44,
+        "short_screen":[820,480], "canvas_controls_disjoint":true,
+        "chapter_roundtrip":true, "scrub_ltr_rtl_endpoints":true, "crop_saved":true,
+        "layout_cycle":["spread","vertical","paged"], "brightness_entry":true
     }))?)?;
     Ok(())
 }
