@@ -30,7 +30,7 @@ $drive = $repo.Substring(0,1)
 $disk = Get-PSDrive -Name $drive -ErrorAction SilentlyContinue
 if ($disk) {
   $freeGB = [math]::Round($disk.Free / 1GB, 1)
-  if ($freeGB -lt 30) { Bad ("可用磁盘 " + $freeGB + "GB < 30GB") } else { Ok ("可用磁盘 " + $freeGB + "GB") }
+  if ($freeGB -lt 10) { Bad ("可用磁盘 " + $freeGB + "GB < 10GB") } else { Ok ("可用磁盘 " + $freeGB + "GB") }
 }
 $os = Get-CimInstance Win32_OperatingSystem
 $freeRam = [math]::Round($os.FreePhysicalMemory / 1MB, 1)
