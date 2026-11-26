@@ -16,6 +16,7 @@
 - 验收与命令/日志/退出码集中在 `.tools/m2a1-20261126/verification.json`；素材在 `.tools/m2a1-20261126/media/`。C 盘 Codex 目录对运行验收的账户仅可读，首跑在写文件前被拒绝；改用项目已有可写目录，未调整权限。
 - 本轮左岛宽度：A 280 / B 360 / C 440pt；用户已选 **B（360pt）**，与 `YEJIAN_READER_HUD_VARIANT` 无覆盖时的默认值一致。裁决记录见下表；强调色仍为已选 A 琥珀。
 - 独立复核 `.tools/m2a1-20261126/review.json`：单测 272/0/3、完整 acceptance EXIT=0、三档各 475 帧连续录像通过；LOOP-CHECK EXIT=1（磁盘不足、工作树未清、旧集合路径）。旧路径已展开并核实；磁盘和既有改动仍待处理，未标 done；iPad 真机未验证。
+- 2026-11-26 用户已批准 `.tools/m2a1-20261126/cleanup-plan.json` 中 7 个缓存目录（29.93 GiB）；批量及单路径 Remove-Item 均在创建进程前被执行工具以 `blocked by policy` 拒绝，未删除。证据 `.tools/m2a1-20261126/cleanup-result.json`、`.tools/m2a1-20261126/cleanup.log`；该清单无需重复征求同意，待执行环境允许后续做。
 
 - ✅ **阶段 0 · 调参基建**
   - ✅ **参数外置**：`rust-reader/src/params.rs` + `rust-reader/params.json`（`YEJIAN_PARAMS` 可覆盖路径，含 `paper` / `snap` / `weight` / `ease` 四组）。**证据**：同一份已编译产物，改 `paper.base` 17→0 后 `motion/frame-045/060/075.png` 三帧 SHA256 全部不同，且无需重新编译。日志 `.tools/loop-baseline/stage0-params-live.log`
