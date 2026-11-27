@@ -1882,6 +1882,7 @@ impl ReaderApp {
     }
     fn next_page(&mut self, id: &str, delta: i32, now: f64, viewport_w: f32) {
         self.pending_reader_tap = None;
+        if self.page_anim == crate::reader_prefs::PageAnim::None { self.page_slide.cancel(); }
         let old_page = self.page;
         let Some(book) = self.reader_book(id) else {
             return;
@@ -1925,6 +1926,7 @@ impl ReaderApp {
         if matches!(&self.screen, Screen::Reader(current) if current == id)
             && !self.vertical
             && self.zoom <= 1.
+            && self.page_anim != crate::reader_prefs::PageAnim::None
         {
             let dir_sign = if (delta > 0) ^ self.rtl { 1. } else { -1. };
             let start_offset =
@@ -4407,7 +4409,8 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
         painter.galley(c.badge.center() - label.size() / 2., label, p.ink);
     }
     fn reader_tap(&mut self, id: &str, relative: f32, step: i32, now: f64, viewport_w: f32) {
-        if self.vertical || self.zoom > 1. || (0.27..=0.73).contains(&relative) {
+        let rtl = self.rtl && self.tap_preset == crate::reader_prefs::TapPreset::Split;
+        if self.vertical || self.zoom > 1. || self.tap_preset == crate::reader_prefs::TapPreset::Off || (0.27..=0.73).contains(&relative) {
             let current = self
                 .controls_anim
                 .map(|t| t.value(now))
@@ -4420,10 +4423,65 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
                 if self.controls { 1. } else { 0. },
             ));
         } else if relative < 0.27 {
-            self.next_page(id, if self.rtl { step } else { -step }, now, viewport_w);
+            self.next_page(id, if rtl { step } else { -step }, now, viewport_w);
         } else {
-            self.next_page(id, if self.rtl { -step } else { step }, now, viewport_w);
+            self.next_page(id, if rtl { -step } else { step }, now, viewport_w);
         }
+    }
+    fn spread_gap(&self) -> f32 {
+        if self.gutter_style == crate::reader_prefs::GutterStyle::Gap { 6. } else { 0. }
+    }
+    fn align_reader_spread(&self, queue: &mut [(usize, Rect, bool)], base: usize, center: f32) {
+        for (page, target, _) in queue {
+            let right = (*page == base) == self.rtl;
+            let dx = if right { center + self.spread_gap() - target.left() } else { center - self.spread_gap() - target.right() };
+            *target = target.translate(vec2(dx, 0.));
+        }
+    }
+    // Shared by the live pages and the peel overlay so effects survive the handoff.
+    fn paint_page_details(&self, painter: &Painter, id: &str, queue: &[(usize, Rect, bool)], pair: bool, shift: Vec2, phase: f32) {
+        let mut painter = painter.clone();
+        painter.multiply_opacity((1. - phase * 2.).max(0.));
+        if pair && queue.len() >= 2 && self.gutter_style == crate::reader_prefs::GutterStyle::Book {
+            let (a, b) = (queue[0].1.translate(shift), queue[1].1.translate(shift));
+            let (left, right) = if a.center().x < b.center().x { (a, b) } else { (b, a) };
+            static CREASE: std::sync::OnceLock<(f32, u8)> = std::sync::OnceLock::new();
+            let (width, alpha) = *CREASE.get_or_init(|| match std::env::var("YEJIAN_READER_PAPER_VARIANT").as_deref() {
+                Ok("A") => (6., 30), Ok("C") => (18., 66), _ => (12., 48),
+            });
+            for i in 0..12 {
+                let x = width * i as f32 / 12.;
+                let shade = Color32::from_black_alpha((alpha as f32 * (1. - i as f32 / 12.).powi(2)) as u8);
+                for (lo, hi) in [(left.right() - x - width / 12., left.right() - x), (right.left() + x, right.left() + x + width / 12.)] {
+                    painter.rect_filled(Rect::from_min_max(pos2(lo, left.top().max(right.top())), pos2(hi, left.bottom().min(right.bottom()))), 0., shade);
+                }
+            }
+        }
+        let (key, _) = self.bookmark_target(id);
+        for (page, target, _) in queue {
+            if !self.reader_prefs.get(&key).is_some_and(|p| p.is_bookmarked(*page)) { continue; }
+            let top = target.translate(shift).right_top() + vec2(-28., 0.);
+            let points = [top, top + vec2(16., 0.), top + vec2(16., 28.), top + vec2(8., 22.), top + vec2(0., 28.)];
+            let mut mesh = Mesh::default();
+            for point in points { mesh.colored_vertex(point, Color32::from_rgb(200, 106, 40)); }
+            mesh.indices.extend([0, 1, 3, 1, 2, 3, 0, 3, 4]);
+            painter.add(Shape::mesh(mesh));
+        }
+    }
+    fn paint_reader_filter(&self, painter: &Painter, viewport: Rect) {
+        if self.warm_tint { painter.rect_filled(viewport, 0., Color32::from_rgba_unmultiplied(210, 148, 72, 26)); }
+        if self.brightness < 1. { painter.rect_filled(viewport, 0., Color32::from_black_alpha(((1. - self.brightness) * 255.).round() as u8)); }
+    }
+    fn paint_corner_hud(&self, painter: &Painter, area: Rect, book: &Book, id: &str) {
+        if self.controls || self.controls_anim.is_some() || !self.show_corner_hud || self.reader_input_blocked() { return; }
+        let c = self.reader_chrome(painter, area, book, id, 0., 0.);
+        let light = self.reader_bg.is_light_canvas();
+        let ink = if light { Color32::from_rgb(54, 45, 34) } else { Color32::from_rgb(244, 239, 230) };
+        let text = painter.layout_no_wrap(page_label(&c.console_book, c.page, self.private), FontId::monospace(12.), ink);
+        let size = text.size() + vec2(20., 10.);
+        let pill = Rect::from_min_size(area.right_bottom() - vec2(16., 14.) - size, size);
+        painter.rect_filled(pill, size.y / 2., if light { Color32::from_white_alpha(215) } else { Color32::from_black_alpha(185) });
+        painter.galley(pill.min + vec2(10., 5.), text, ink);
     }
     /// Reader -> target peel-exit overlay. The screen field is already the
     /// return target (painted by the normal branch above); this repaints
@@ -4464,7 +4522,7 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
         let available = if pair {
             Rect::from_min_size(
                 page_fit.min + vec2(if first_on_right { page_fit.width() / 2. } else { 0. }, 0.),
-                vec2(page_fit.width() / 2., page_fit.height()),
+                vec2(page_fit.width() / 2. - self.spread_gap(), page_fit.height()),
             )
         } else { page_fit };
         let (crop, pan, zoom) = (self.crop, self.pan, self.zoom);
@@ -4503,6 +4561,7 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
                             false));
             }
         }
+        if pair { self.align_reader_spread(&mut queue, base, page_fit.center().x + slide_x + pan.x); }
         // Chrome leads out on its own fast fade while the bands close.
         let chrome_t = self.controls_anim.map(|t| t.value(now))
             .unwrap_or(if self.controls { 1. } else { 0. })
@@ -4512,7 +4571,8 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
         let shift = vec2(dx * dir, dy);
         // The peel ridge rides the retreating edge (1-p) and never drops
         // below the live drag/turn phase, mirroring the entry's max().
-        let phase = (1. - p).max((slide_x.abs() / page_viewport.width().max(1.)).clamp(0., 1.));
+        let turn_phase = if self.page_anim == crate::reader_prefs::PageAnim::Curl { (slide_x.abs() / page_viewport.width().max(1.)).clamp(0., 1.) } else { 0. };
+        let phase = (1. - p).max(turn_phase);
         let canvas = self.reader_canvas_color();
         for band in shelf::spread_clip(area, p, dir) {
             let clipped = ui.painter().with_clip_rect(band);
@@ -4523,6 +4583,9 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
                     tex.paint_flip(&pages_painter, target.translate(shift), crop, phase, *mirror);
                 }
             }
+            self.paint_page_details(&pages_painter, &id, &queue, pair, shift, phase);
+            self.paint_reader_filter(&pages_painter, page_viewport);
+            self.paint_corner_hud(&clipped, area, &book, &id);
             if chrome_t <= 0.001 { continue; }
             let mut ghost = clipped.clone(); // chrome ghost, fading out
             ghost.multiply_opacity(chrome_t);
@@ -4590,7 +4653,7 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
         );
         self.hitboxes.insert("reader-canvas".into(), canvas_hit);
         let fit_single = self.fit_width && !self.vertical && step == 1;
-        let page_swipe = !self.vertical && self.zoom <= 1. && !fit_single;
+        let page_swipe = !self.vertical && self.zoom <= 1. && !fit_single && self.page_anim != crate::reader_prefs::PageAnim::None;
         let zoom = if input_blocked {
             1.
         } else {
@@ -4908,7 +4971,7 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
                             },
                             0.,
                         ),
-                    vec2(page_fit.width() / 2., page_fit.height()),
+                    vec2(page_fit.width() / 2. - self.spread_gap(), page_fit.height()),
                 )
             } else {
                 page_fit
@@ -4919,7 +4982,7 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
             // them behind peel clip bands; `phase` drives the flip-depth
             // ridge (|offset|/page width), `mirror` puts it on the left.
             let w = page_viewport.width().max(1.);
-            let phase = (slide_x.abs() / w).clamp(0., 1.);
+            let phase = if self.page_anim == crate::reader_prefs::PageAnim::Curl { (slide_x.abs() / w).clamp(0., 1.) } else { 0. };
             // Page paints are queued as page indices (re-resolved at flush)
             // so nothing here borrows `self.pages` across the mutable
             // `ask_page`/button calls below.
@@ -5095,6 +5158,10 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
                     self.rendered_page_nodes += 1;
                 }
             }
+            if pair {
+                self.align_reader_spread(&mut queue, base, page_fit.center().x + slide_x + self.pan.x);
+                if let Some((_, rect, _)) = queue.iter().find(|(page, _, _)| *page == self.page) { self.hitboxes.insert("reader-image".into(), *rect); }
+            }
             // Flush the queued pages. During the detail->reader entry the
             // reader is treated as one incoming plane: the eased peel front
             // reveals it through clip bands (the R3 widget-tree fallback),
@@ -5106,6 +5173,7 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
                         tex.paint_flip(&painter, *target, crop, phase, *mirror);
                     }
                 }
+                self.paint_page_details(&painter, id, &queue, pair, Vec2::ZERO, phase);
             } else {
                 let dir = if self.rtl { -1. } else { 1. };
                 let (dx, dy) = motion::spread_offset(entry_p);
@@ -5123,6 +5191,7 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
                             );
                         }
                     }
+                    self.paint_page_details(&clipped, id, &queue, pair, shift, (1. - entry_p).max(phase));
                 }
             }
         } else {
@@ -5190,13 +5259,8 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
                 );
             }
         }
-        if self.brightness < 1. {
-            ui.painter().rect_filled(
-                page_viewport,
-                0.,
-                Color32::from_black_alpha(((1. - self.brightness) * 255.).round() as u8),
-            );
-        }
+        self.paint_reader_filter(ui.painter(), page_viewport);
+        if entry_p >= 1. { self.paint_corner_hud(ui.painter(), area, &book, id); }
         if !matches!(&self.screen, Screen::Reader(current) if current == id) {
             return;
         }
@@ -7121,6 +7185,53 @@ impl eframe::App for ReaderApp {
 mod tests {
     use super::*;
 
+    #[test]
+    fn reader_tap_presets_and_instant_turn_preserve_navigation() {
+        use crate::reader_prefs::{PageAnim, TapPreset};
+        let root = tempfile::tempdir().unwrap();
+        let mut app = ReaderApp::new(root.path().into(), Context::default());
+        app.books = vec![book("one")];
+        app.open_reader(&book("one"));
+        for rtl in [false, true] {
+            for preset in [TapPreset::Split, TapPreset::Edges, TapPreset::Off] {
+                for (relative, delta) in [(0.1, -1), (0.9, 1)] {
+                    app.page = 4; app.rtl = rtl; app.tap_preset = preset; app.controls = true;
+                    app.page_anim = PageAnim::None;
+                    app.page_slide.begin_drag(); app.page_slide.drag(-100., true, true, rtl, 820.);
+                    app.reader_tap("one", relative, 1, 2., 820.);
+                    if preset == TapPreset::Off { assert_eq!(app.page, 4); assert!(!app.controls); }
+                    else {
+                        let delta = if rtl && preset == TapPreset::Split { -delta } else { delta };
+                        assert_eq!(app.page as i32, 4 + delta);
+                        assert!(!app.page_slide.active(2.));
+                    }
+                }
+            }
+        }
+        for anim in [PageAnim::Curl, PageAnim::Slide] {
+            app.page_anim = anim; app.next_page("one", 1, 3., 820.);
+            assert!(app.page_slide.active(3.));
+        }
+    }
+    #[test]
+    fn spread_inner_edges_match_for_mixed_page_sizes_and_rtl() {
+        use crate::reader_prefs::GutterStyle;
+        let root = tempfile::tempdir().unwrap();
+        let mut app = ReaderApp::new(root.path().into(), Context::default());
+        for rtl in [false, true] { for style in [GutterStyle::Book, GutterStyle::None, GutterStyle::Gap] {
+            app.rtl = rtl; app.gutter_style = style;
+            let mut pages = vec![(0, Rect::from_min_size(pos2(20., 64.), vec2(300., 600.)), false), (1, Rect::from_min_size(pos2(600., 90.), vec2(400., 550.)), true)];
+            app.align_reader_spread(&mut pages, 0, 590.);
+            let (left, right) = if rtl { (pages[1].1, pages[0].1) } else { (pages[0].1, pages[1].1) };
+            assert_eq!(right.left() - left.right(), if style == GutterStyle::Gap { 12. } else { 0. });
+            assert_eq!((pages[0].1.size(), pages[1].1.size()), (vec2(300.,600.), vec2(400.,550.)));
+            let center = 590.;
+            let mut singleton = vec![(2, Rect::from_min_size(pos2(20., 64.), vec2(300., 600.)), false)];
+            app.align_reader_spread(&mut singleton, 2, center);
+            if rtl { assert_eq!(singleton[0].1.left(), center + app.spread_gap()); }
+            else { assert_eq!(singleton[0].1.right(), center - app.spread_gap()); }
+        } }
+    }
     #[test]
     fn bookmarks_follow_chapters_and_vertical_anchor_across_restart() {
         let root = tempfile::tempdir().unwrap();

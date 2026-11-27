@@ -2672,6 +2672,98 @@ fn reader_hud_pass(output: &Path, data: &Path) -> Result<()> {
         "chapter_roundtrip":true, "scrub_ltr_rtl_endpoints":true, "crop_saved":true,
         "layout_cycle":["spread","vertical","paged"], "brightness_entry":true
     }))?)?;
+    reader_visual_pass(&mut h, &root)?;
+    Ok(())
+}
+
+fn reader_visual_pass(h: &mut Harness, root: &Path) -> Result<()> {
+    let library = yejian_core::Library::open(root)?;
+    let books = library.list_books("")?;
+    let mut static_images = std::collections::BTreeMap::new();
+    let mut motion_images = std::collections::BTreeMap::new();
+    let fixture_id = &books[0].id;
+    for case in ["none", "book", "gap", "warm", "dim", "warmdim", "marked", "paper", "nohud", "vertical", "slide", "curl", "instant"] {
+        eframe::App::on_exit(&mut h.app);
+        for book in &books { library.save_progress(&book.id, 0, false)?; }
+        let motion = matches!(case, "slide" | "curl" | "instant");
+        let prefs = serde_json::json!({"mode":if case == "vertical" {"vertical"} else if motion {"paged"} else {"spread"},
+            "rtl":false, "gutter":if case == "gap" {"gap"} else if case == "book" {"book"} else {"none"},
+            "warm_tint":matches!(case, "warm" | "warmdim"), "brightness":if matches!(case, "dim" | "warmdim") {0.7} else {1.},
+            "bg":if case == "paper" {"paper"} else {"oled"}, "show_corner_hud":case != "nohud",
+            "page_anim":if case == "instant" {"none"} else if case == "slide" {"slide"} else {"curl"}});
+        std::fs::write(root.join("reader-prefs.json"), serde_json::to_vec(&serde_json::json!({"prefs":{"source:hud-source\u{1f}hud-series":prefs}}))?)?;
+        h.app = ReaderApp::new(root.to_path_buf(), h.ctx.clone()); h.size = [1180, 820];
+        h.wait(ReaderApp::ready)?; h.frames(50)?; h.wait(ReaderApp::covers_loaded)?;
+        h.click("shelf-read")?; h.wait(ReaderApp::page_loaded)?; h.frames(65)?;
+        if h.app.current_book_id() != Some(fixture_id.as_str()) {
+            h.click("reader-chapters")?; h.frames(15)?; h.click(&format!("chapter-{fixture_id}"))?;
+            h.wait(ReaderApp::page_loaded)?; h.frames(30)?;
+        }
+        anyhow::ensure!(h.app.current_book_id() == Some(fixture_id.as_str()) && h.app.current_page() == 0, "{case}: comparison fixture drifted");
+        if case == "marked" { h.click("reader-bookmark")?; }
+        if motion {
+            h.click("reader-next")?;
+            anyhow::ensure!(h.app.current_page() == 1, "{case}: button did not turn");
+            anyhow::ensure!(h.app.frame_is_animating == (case != "instant"), "{case}: wrong animation state");
+            h.frame(vec![], Some(&format!("reader-visual-{case}")))?;
+            motion_images.insert(case, h.captured_pixels(&format!("reader-visual-{case}"))?);
+            h.frames(30)?;
+            let canvas = h.app.hitboxes["reader-canvas"];
+            h.drag(canvas.center(), canvas.center() - vec2(180., 0.))?;
+            anyhow::ensure!(h.app.current_page() == 2, "{case}: swipe did not turn");
+            h.frames(30)?;
+            anyhow::ensure!(!h.app.frame_is_animating, "{case}: animation did not settle");
+            continue;
+        }
+        h.frame(vec![], Some(&format!("reader-visual-{case}")))?;
+        static_images.insert(case, h.captured_pixels(&format!("reader-visual-{case}"))?);
+        if case != "vertical" {
+            let mut rects: Vec<_> = h.painted_images.iter().map(|image| image.bounds).filter(|r| r.height() > 300.).collect();
+            rects.sort_by(|a,b| a.left().total_cmp(&b.left()));
+            anyhow::ensure!(rects.len() == 2, "{case}: spread page missing");
+            let gap = rects[1].left() - rects[0].right();
+            anyhow::ensure!((gap - if case == "gap" {12.} else {0.}).abs() <= 1., "{case}: unexpected gutter {gap}");
+        }
+        let pos = h.app.hitboxes["reader-back"].center();
+        h.frame(vec![Event::PointerMoved(pos), Event::PointerButton{pos,button:PointerButton::Primary,pressed:true,modifiers:Modifiers::NONE}], None)?;
+        h.frame(vec![Event::PointerButton{pos,button:PointerButton::Primary,pressed:false,modifiers:Modifiers::NONE}], None)?;
+        if case != "vertical" {
+            anyhow::ensure!(h.app.reader_exit_active(), "{case}: reader exit overlay inactive after back release");
+            let close_name = format!("reader-visual-{case}-close-p1");
+            h.frame(vec![], Some(&close_name))?;
+            anyhow::ensure!(h.captured_equal(&format!("reader-visual-{case}"), &close_name, 64, 118)?, "{case}: effects changed on first overlay frame");
+        }
+        h.frames(60)?; h.click("shelf-read")?; h.wait(ReaderApp::page_loaded)?; h.frames(65)?;
+        anyhow::ensure!(h.app.current_book_id() == Some(fixture_id.as_str()), "{case}: reopened a different chapter");
+        h.click("reader-canvas")?; h.frames(50)?;
+        let hud = h.texts.iter().any(|(text, rect)| text.starts_with("1 / 6") && rect.top() > 750.);
+        anyhow::ensure!(hud == (case != "nohud"), "{case}: wrong corner HUD visibility");
+        h.frame(vec![], Some(&format!("reader-visual-{case}-immersive")))?;
+        if case == "vertical" {
+            for _ in 0..3 { h.key(Key::PageDown)?; h.frames(20)?; }
+        } else {
+            h.key(Key::PageDown)?; h.frames(30)?;
+        }
+        let updated_page_label = if case == "vertical" {
+            h.texts.iter().any(|(text, rect)| text.ends_with(" / 6") && !text.starts_with("1 / 6") && rect.top() > 750.)
+        } else {
+            h.texts.iter().any(|(text, rect)| text.starts_with("3 / 6") && rect.top() > 750.)
+        };
+        anyhow::ensure!(updated_page_label == (case != "nohud"), "{case}: stale corner page label");
+    }
+    for case in ["book", "gap", "warm", "dim", "warmdim", "marked", "paper"] { anyhow::ensure!(static_images[case] != static_images["none"], "{case}: rendered no change"); }
+    let marked = &static_images["marked"];
+    let baseline = &static_images["none"];
+    let stride = h.size[0] as usize * 4;
+    let marked_page_top_differs = marked[70 * stride..130 * stride] != baseline[70 * stride..130 * stride];
+    anyhow::ensure!(marked_page_top_differs, "marked: bookmark ribbon missing below top chrome");
+    anyhow::ensure!(motion_images["curl"] != motion_images["slide"] && motion_images["slide"] != motion_images["instant"], "page animation choices render identically");
+    std::fs::write(h.output.join("reader-visuals.json"), serde_json::to_vec_pretty(&serde_json::json!({
+        "status":"PASS", "fixture_book":fixture_id, "cases":["none","book","gap","warm","dim","warmdim","marked","paper","nohud","vertical","slide","curl","instant"],
+        "animation":["curl","slide","none"], "button_and_swipe":true, "gutter":["book","none","gap"],
+        "gap_pt":12, "warm_and_dim":true, "bookmark_ribbon":true, "close_first_frame_equal":true,
+        "corner_hud":["oled","paper","hidden","vertical"], "corner_page_updates":true
+    }))?)?;
     Ok(())
 }
 
@@ -2770,6 +2862,17 @@ fn main() -> Result<()> {
         return daily_pass(&mut h, &data.join("library"));
     }
     if std::env::var_os("YEJIAN_RECORD_ONLY").is_some() {
+        if std::env::var_os("YEJIAN_READER_PAPER_VARIANT").is_some() {
+            let library = yejian_core::Library::open(&data.join("library"))?;
+            let mut prefs = serde_json::Map::new();
+            for book in library.list_books("")? {
+                prefs.insert(format!("book:{}", book.id), serde_json::json!({"mode":"spread","rtl":false,"warm_tint":true,"gutter":"book"}));
+                prefs.insert(format!("bookmark:{}", book.id), serde_json::json!({"mode":"paged","rtl":false,"bookmarks":[0,2]}));
+            }
+            std::fs::write(data.join("library/reader-prefs.json"), serde_json::to_vec(&serde_json::json!({"prefs":prefs}))?)?;
+            h.app = ReaderApp::new(data.join("library"), h.ctx.clone());
+            h.wait(ReaderApp::ready)?; h.frames(50)?; h.wait(ReaderApp::covers_loaded)?;
+        }
         return record_pass(&mut h);
     }
     if std::env::var_os("YEJIAN_SEAM_ONLY").is_some() {

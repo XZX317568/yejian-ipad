@@ -35,7 +35,6 @@ impl ReaderBg {
             Self::Paper => [234, 227, 213],
         }
     }
-    #[allow(dead_code)]
     pub fn is_light_canvas(self) -> bool {
         matches!(self, Self::Paper)
     }

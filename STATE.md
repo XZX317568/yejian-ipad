@@ -6,7 +6,16 @@
 
 ## 阶段计划（外部评审后修订：先基建，再动形变）
 
-> **当前阶段（2026-11-26）**：接续反重力 V4 Rust 落地，`work/v4-rust-ui`；M2a1 已独立收尾，M2a2a 底部控制台 B=680pt 已完成，10 GiB 磁盘门槛已按授权生效，LOOP-CHECK PASS。下一段 M2a2b 尚未开工。下方 S0–S6 和阶段 0–5 保留为历史记录，详见 `工程清单.md`。
+> **当前阶段（2026-11-27）**：接续反重力 V4 Rust 落地，`work/v4-rust-ui`；M2a1、M2a2a 已收尾；M2a2b 功能与完整离屏验收通过，待中缝裁决及收尾磁盘门槛，未标 done。下方 S0–S6 和阶段 0–5 保留为历史记录，详见 `工程清单.md`。
+
+### V4 · M2a2b 接续记录（2026-11-27 复核，待用户裁决和收尾门槛）
+
+- 实现：`reader_prefs::PageAnim` 现在区分 Curl/Slide/None；`GutterStyle` 接入 Book/None/Gap 中缝；暖滤镜与亮度叠加、页面书签缎带、隐藏工具栏角落页码均贯通 live reader 与 reader-exit peel overlay；点击预设按 Split/Edges/Off 生效。
+- 变体仅改变纸张中缝梯度：A=6pt/α30，B=12pt/α48，C=18pt/α66；视频按连续端到端链路录制，禁止单动作切片。素材 `.tools/m2a2b-20261126/media/compare.mp4`、`.tools/m2a2b-20261126/media/gutter-variants.png`、`.tools/m2a2b-20261126/media/sequence-contact.png`。
+- 单测 `cargo test --locked --workspace -j 1 -- --test-threads=1` → 275 passed / 0 failed / 3 ignored，EXIT=0，日志 `.tools/m2a2b-20261126/tests-r2.log`。
+- 2026-11-27 发现验收夹具会随阅读进度选中不同章节，且原关闭首帧取到了按钮释放帧，尚未进入叠加层；已固定章节身份、单独捕获实际叠加层首帧，并补暖色＋调暗组合。完整 acceptance（所有 `YEJIAN_*` 清空，`-j 1`）EXIT=0，日志 `.tools/m2a2b-20261126/full-r2.log`、结论 `.tools/m2a2b-20261126/media/full-r2/reader-visuals.json`。本次只修验收方法，产品源码未改。
+- A/B/C 各 475 帧、1024×1366、约 15.8s，渲染/编码 EXIT=0；并排视频 3072×1446。保留原录像；中缝图采样显示差异仅在中缝（`.tools/m2a2b-20261126/comparison-check.json`）；本次验收修正不改变录像画面。
+- 2026-11-27 D 盘约 3.3 GiB，低于已批准的 10 GiB 门槛；剩余已授权旧缓存仅约 0.09 GiB，无法补足，未删除数据或证据。见 `.tools/m2a2b-20261126/disk-audit-20261127.json`。后续收尾结果集中于 `.tools/m2a2b-20261126/verification.json`；按用户要求仅主代理自检，iPad 真机未验证，M2b/M2c 尚未开工。
 
 ### V4 · M2a2a 接续记录（2026-11-26，主代理自检＋用户裁决 done）
 
@@ -115,6 +124,7 @@
 | S6 · 暖白强调色 | A 琥珀(170,94,24) / B 书脊棕(168,93,40) / C 墨黑(44,38,33)（.tools/verify-ui-v2-final/rec/compare.mp4） | **A**（琥珀，浅色 #AA5E18；与 `design.rs:36` 默认分支及录像 frame-000 CTA 像素一致） | 2026-11-25 12:14:13 +08:00（Asia/Shanghai，**系统记录收到裁决的时间**，非客户端发送时间/毫秒） |
 | M2a1 · 阅读器左岛宽度 | A 280 / B 360 / C 440pt（.tools/m2a1-20261126/media/compare.mp4） | **B**（适中，360pt；代码默认值） | 2026-11-26 03:17:13 +08:00（收到回复后的记录时间，非客户端发送时间） |
 | M2a2a · 底部控制台宽度 | A 600 / B 680 / C 760pt（.tools/m2a2a-20261126/media/compare.mp4） | **B**（适中，680pt；代码默认值） | 2026-11-26 15:06:04 +08:00（收到回复后的记录时间，非客户端发送时间） |
+| M2a2b · 纸张中缝梯度 | A 6pt/α30 / B 12pt/α48 / C 18pt/α66（.tools/m2a2b-20261126/media/compare.mp4） | **待用户裁决** | — |
 
 ## S6 终验快照（2026-11-25，候选 49e4ca4，verify-s6/-r2 独立验收）
 
