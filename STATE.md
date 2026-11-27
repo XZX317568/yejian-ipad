@@ -15,7 +15,8 @@
 - 单测 `cargo test --locked --workspace -j 1 -- --test-threads=1` → 275 passed / 0 failed / 3 ignored，EXIT=0，日志 `.tools/m2a2b-20261126/tests-r2.log`。
 - 2026-11-27 发现验收夹具会随阅读进度选中不同章节，且原关闭首帧取到了按钮释放帧，尚未进入叠加层；已固定章节身份、单独捕获实际叠加层首帧，并补暖色＋调暗组合。完整 acceptance（所有 `YEJIAN_*` 清空，`-j 1`）EXIT=0，日志 `.tools/m2a2b-20261126/full-r2.log`、结论 `.tools/m2a2b-20261126/media/full-r2/reader-visuals.json`。本次只修验收方法，产品源码未改。
 - A/B/C 各 475 帧、1024×1366、约 15.8s，渲染/编码 EXIT=0；并排视频 3072×1446。保留原录像；中缝图采样显示差异仅在中缝（`.tools/m2a2b-20261126/comparison-check.json`）；本次验收修正不改变录像画面。
-- 2026-11-27 D 盘约 3.3 GiB，低于已批准的 10 GiB 门槛；剩余已授权旧缓存仅约 0.09 GiB，无法补足，未删除数据或证据。见 `.tools/m2a2b-20261126/disk-audit-20261127.json`。后续收尾结果集中于 `.tools/m2a2b-20261126/verification.json`；按用户要求仅主代理自检，iPad 真机未验证，M2b/M2c 尚未开工。
+- 2026-11-27 干净验收工作树 @807b7e7 运行 `tools/loop-check.ps1` → **EXIT=1，仅磁盘 3.3 GiB <10 GiB 失败**；单测 275/0/3 EXIT=0、59 条证据路径、内存 4.4 GiB 均通过。日志 `.tools/m2a2b-20261126/loop-gate.log`；门槛仍为用户批准的 10 GiB，约需释放 6.7 GiB。剩余已授权旧缓存仅约 0.09 GiB，无法补足，未删除数据或证据。
+- 汇总 `.tools/m2a2b-20261126/verification.json`、磁盘审计 `.tools/m2a2b-20261126/disk-audit-20261127.json`、四项收尾 `.tools/m2a2b-20261126/closeout.json`；按用户要求仅主代理自检。中缝未裁决、磁盘门槛未过，done=false；iPad 真机未验证，M2b/M2c 尚未开工。
 
 ### V4 · M2a2a 接续记录（2026-11-26，主代理自检＋用户裁决 done）
 
