@@ -16,6 +16,9 @@ mod vertical;
 mod worker;
 pub use ui::ReaderApp;
 
+/// floorscan 阴影开/关对照（验收专用，产品恒 true）。
+pub static FLOOR_SHADOW_ENABLED: &std::sync::atomic::AtomicBool = &shelf::FLOOR_SHADOW_ENABLED;
+
 /// 供 acceptance 在渲染前做参数闸门（阶段 0 kill-test 用）。
 /// 纸张曲率被改坏（例如全部置 0 变成平纸）时，任何"全绿"都是假的。
 pub fn motion_paper_depth(t: f32, u: f32, v: f32) -> f32 {

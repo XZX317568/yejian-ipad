@@ -367,6 +367,8 @@ pub struct ReaderApp {
     track_panel: Option<String>,
     track_query: String,
     pub hitboxes: BTreeMap<String, Rect>,
+    /// 最近一帧书架阴影验收快照（floorscan）：真实底角/提升/搁板立面。
+    shelf_scan: Option<serde_json::Value>,
     pub rendered_book_nodes: usize,
     pub frame_is_animating: bool,
     pub rendered_page_nodes: usize,
@@ -487,6 +489,7 @@ impl ReaderApp {
             import_text: String::new(),
             backup_path,
             hitboxes: BTreeMap::new(),
+            shelf_scan: None,
             rendered_book_nodes: 0,
             frame_is_animating: false,
             rendered_page_nodes: 0,
@@ -3321,7 +3324,17 @@ impl ReaderApp {
             .unwrap_or_default();
         let aura = self.shelf_aura(&focus_cover, now);
         shelf::paint_stage_atmosphere(&bg, &p, shelf_area, &volumes, aura, self.dark);
-        shelf::paint_floor(&p, &volumes, self.dark);
+        let ledge = shelf::shelf_ledge(shelf_area, &volumes);
+        shelf::paint_floor(&p, &volumes, self.dark, ledge);
+        // floorscan 快照：与绘制同一批 volumes/同一个 ledge，验收不用猜坐标。
+        self.shelf_scan = Some(serde_json::json!({
+            "area": [shelf_area.left(), shelf_area.top(), shelf_area.right(), shelf_area.bottom()],
+            "ledge": ledge.map(|(y, b)| vec![y, b]),
+            "volumes": volumes.iter().map(|v| serde_json::json!({
+                "lift": v.lift(),
+                "foot": shelf::foot_quad(v).iter().map(|pt| vec![pt.x, pt.y]).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+        }));
         for volume in &volumes {
             let book = &books[volume.index];
             let is_central = volume.lane == self.motion.focus.round() as i32;
@@ -7187,6 +7200,10 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
     /// 钉半槽跨越的确切帧号。
     pub fn shelf_focus(&self) -> f32 {
         self.motion.focus
+    }
+    /// 最近一帧书架阴影验收快照（floorscan 专用）。
+    pub fn shelf_scan(&self) -> Option<&serde_json::Value> {
+        self.shelf_scan.as_ref()
     }
     pub fn screen_name(&self) -> &'static str {
         match self.screen {

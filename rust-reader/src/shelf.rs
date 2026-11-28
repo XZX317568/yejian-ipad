@@ -163,6 +163,9 @@ impl Volume {
             .union(self.face.bounds())
             .union(Rect::from_points(&self.cap))
     }
+    pub fn lift(&self) -> f32 {
+        self.lift
+    }
     pub fn contains(&self, pos: Pos2) -> bool {
         if self.opacity < 0.1 {
             return false;
@@ -590,9 +593,106 @@ fn gradient(p: &Painter, points: &[Pos2], direction: Vec2, first: Color32, last:
     p.add(Shape::mesh(mesh));
 }
 
-pub fn paint_floor(p: &Painter, volumes: &[Volume], dark: bool) {
+/// 书底足迹四角：铰链底角 → 前缘底角 → 封面深底角 → 书脊后底角，全部
+/// 用 Plane.point 底边（v=1）求值——horizontal 是顶边向量，底边方向还要
+/// 加 skew，顶边平移在透视下歪斜插进搁板立面。
+/// 共边身份：书脊前缘即铰链，front(1,·) ≡ face(0,·)；front(0,·) 才是
+/// 书脊后缘。深底角仿射补全 spine_back + (fore − hinge)。
+pub fn foot_quad(volume: &Volume) -> [Pos2; 4] {
+    let hinge = volume.front.point(1., 1.);
+    let fore = volume.face.point(1., 1.);
+    let spine_back = volume.front.point(0., 1.);
+    [hinge, fore, spine_back + (fore - hinge), spine_back]
+}
+
+/// 搁板顶缘线与立面底缘：舞台绘制与阴影裁切共用同一出处。
+pub fn shelf_ledge(area: Rect, volumes: &[Volume]) -> Option<(f32, f32)> {
+    if volumes.is_empty() {
+        return None;
+    }
+    let bottom = |v: &Volume| v.front.point(0., 1.).y;
+    let resting = volumes
+        .iter()
+        .filter(|v| v.distance.abs() >= 0.6 && v.distance.abs() <= 2.5)
+        .map(bottom)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let raw_ledge_y = if resting.is_finite() {
+        resting
+    } else {
+        volumes.iter().map(bottom).fold(f32::NEG_INFINITY, f32::max)
+    };
+    if !raw_ledge_y.is_finite() {
+        return None;
+    }
+    let min_y = area.top() + area.height() * 0.55;
+    let ledge_y = raw_ledge_y.clamp(min_y, (area.bottom() - 22.).max(min_y));
+    // 立面底对齐最深书底+接触余量：侧位书底沿沉降斜线低过顶缘。
+    let bottom_edge = volumes
+        .iter()
+        .map(|v| foot_quad(v).iter().map(|pt| pt.y).fold(f32::NEG_INFINITY, f32::max))
+        .fold(f32::NEG_INFINITY, f32::max);
+    let facade = (bottom_edge + 3. - ledge_y).max(12.);
+    let ledge_bottom = (ledge_y + facade).min(area.bottom() - 2.).max(ledge_y - 8.);
+    Some((ledge_y, ledge_bottom))
+}
+
+/// 阴影顶点参数：内圈贴真实足迹四角，沿外法线膨胀出接触/环境两环。
+pub struct FloorShadowParts {
+    pub corners: [Pos2; 4],
+    pub normals: [Vec2; 4],
+}
+
+pub fn floor_shadow_parts(volume: &Volume) -> FloorShadowParts {
+    let pts = foot_quad(volume);
+    // 屏幕空间外法线：阴影严格沿足迹外法线膨胀，竖直下落会把上收的
+    // 封面斜边画成脱节斜楔。
+    let center = (pts[0] + pts[2].to_vec2()).to_vec2() * 0.5;
+    let center = pos2(center.x, center.y);
+    let edge_normal = |a: Pos2, b: Pos2| {
+        let d = b - a;
+        let n = vec2(d.y, -d.x);
+        if n.length() < 0.01 {
+            vec2(0., 1.)
+        } else {
+            let n = n.normalized();
+            if (a + n - center).length_sq() > (a - center).length_sq() { n } else { -n }
+        }
+    };
+    let n01 = edge_normal(pts[0], pts[1]);
+    let n12 = edge_normal(pts[1], pts[2]);
+    let n23 = edge_normal(pts[2], pts[3]);
+    let n30 = edge_normal(pts[3], pts[0]);
+    // 顶点外法线 = 两邻边法线之和归一（角部斜向均匀膨胀）。
+    let corner_n = |m: Vec2, n: Vec2| {
+        let s = m + n;
+        if s.length() < 0.01 { n } else { s.normalized() }
+    };
+    FloorShadowParts {
+        corners: pts,
+        normals: [corner_n(n30, n01), corner_n(n01, n12), corner_n(n12, n23), corner_n(n23, n30)],
+    }
+}
+
+/// 验收专用阴影开关：floorscan 用开/关对照隔离阴影贡献。
+pub static FLOOR_SHADOW_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+pub fn floor_shadow_enabled() -> bool {
+    FLOOR_SHADOW_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 书架整排阴影：落在搁板台面上，裁到立面底缘以下不画。详情页
+/// 直接调 paint_floor_one 不受此裁切（detail 卡没有搁板）。
+pub fn paint_floor(p: &Painter, volumes: &[Volume], dark: bool, ledge: Option<(f32, f32)>) {
     for volume in volumes {
-        paint_floor_one(p, volume, dark);
+        let p = match ledge {
+            Some((_, bottom)) => p.with_clip_rect(p.clip_rect().intersect(Rect::from_min_max(
+                pos2(f32::NEG_INFINITY, f32::NEG_INFINITY),
+                pos2(f32::INFINITY, bottom),
+            ))),
+            None => p.clone(),
+        };
+        paint_floor_one(&p, volume, dark);
     }
 }
 
@@ -638,19 +738,7 @@ pub fn paint_stage_atmosphere(bg: &Painter, p: &Painter, area: Rect, volumes: &[
     if volumes.is_empty() { return; }
     let focus = volumes.iter().min_by(|a, b| a.distance.abs().total_cmp(&b.distance.abs()));
     let focus_x = focus.map(|volume| volume.bounds().center().x).unwrap_or(area.center().x);
-    let resting_ledge_y = volumes.iter()
-        .filter(|volume| volume.distance.abs() >= 0.6 && volume.distance.abs() <= 2.5)
-        .map(|volume| volume.front.point(0., 1.).y)
-        .fold(f32::NEG_INFINITY, f32::max);
-    let raw_ledge_y = if resting_ledge_y.is_finite() {
-        resting_ledge_y
-    } else {
-        volumes.iter().map(|volume| volume.front.point(0., 1.).y).fold(f32::NEG_INFINITY, f32::max)
-    };
-    if !raw_ledge_y.is_finite() { return; }
-    let min_y = area.top() + area.height() * 0.55;
-    let ledge_y = raw_ledge_y.clamp(min_y, (area.bottom() - 22.).max(min_y));
-    let ledge_bottom = (ledge_y + 12.).min(area.bottom() - 2.).max(ledge_y - 8.);
+    let Some((ledge_y, ledge_bottom)) = shelf_ledge(area, volumes) else { return; };
     let ledge_rect = Rect::from_min_max(
         pos2(area.left() + area.width() * 0.03, ledge_y - 10.),
         pos2(area.right() - area.width() * 0.03, ledge_bottom),
@@ -699,6 +787,9 @@ pub fn paint_floor_one(p: &Painter, volume: &Volume, dark: bool) {
     } else {
         Color32::from_rgb(32, 26, 20)
     };
+    if !floor_shadow_enabled() {
+        return;
+    }
     {
         let volume = volume;
         let lift = volume.lift;
@@ -708,39 +799,7 @@ pub fn paint_floor_one(p: &Painter, volume: &Volume, dark: bool) {
         // 与 paint_body 同款的景深衰减：每退一槽阴影也淡 13%。
         let dim = 1. - 0.13 * volume.distance.abs().min(3.);
         let alpha = volume.opacity * volume.fade * dim;
-        // 阴影锚到书的**真实底缘**（front/face 底边），随 pull/lift 跟书走：
-        // 抽出抬升时阴影贴着底缘淡出——旧实现锚在未抬升的槽位 floor，
-        // 焦点书抬高 ~0.6·height 后阴影悬浮成脱节的白亮斜块（花屏根因之二）。
-        let base0 = volume.front.point(0., 1.);
-        let front = volume.front.horizontal;
-        let depth = volume.face.horizontal;
-        // 书底足迹平行四边形：p0 书脊底角 → p1 → p2 封面底角 → p3 后角。
-        let pts = [base0, base0 + front, base0 + front + depth, base0 + depth];
-        // 每条边的屏幕空间外法线（绕边顺时针 90°，y 朝下的坐标系里指向纸面）。
-        // 阴影严格沿足迹外法线膨胀——竖直下落会把上收的封面斜边画成脱节斜楔。
-        let center = (pts[0] + pts[2].to_vec2()).to_vec2() * 0.5;
-        let center = pos2(center.x, center.y);
-        let edge_normal = |a: Pos2, b: Pos2| {
-            let d = b - a;
-            let n = vec2(d.y, -d.x);
-            if n.length() < 0.01 {
-                vec2(0., 1.)
-            } else {
-                let n = n.normalized();
-                // 法线朝外判定：背离足迹中心的一侧。
-                if (a + n - center).length_sq() > (a - center).length_sq() { n } else { -n }
-            }
-        };
-        let n01 = edge_normal(pts[0], pts[1]);
-        let n12 = edge_normal(pts[1], pts[2]);
-        let n23 = edge_normal(pts[2], pts[3]);
-        let n30 = edge_normal(pts[3], pts[0]);
-        // 顶点外法线 = 两邻边法线之和归一（角部斜向均匀膨胀）。
-        let corner_n = |m: Vec2, n: Vec2| {
-            let s = m + n;
-            if s.length() < 0.01 { n } else { s.normalized() }
-        };
-        let corner = [corner_n(n30, n01), corner_n(n01, n12), corner_n(n12, n23), corner_n(n23, n30)];
+        // 阴影锚真实底缘（foot_quad 底边求值），随 pull/lift 跟书走。
         // 双层阴影（全部屏幕空间）：
         // ①接触影：贴书底缘 2–3.5pt·scale 的最实窄带，随 lift 变薄变淡；
         // ②环境影：再向外 ≤6–8pt·scale 的极低透明羽化渐隐。
@@ -748,6 +807,9 @@ pub fn paint_floor_one(p: &Painter, volume: &Volume, dark: bool) {
         let scale = volume.scale;
         let band = (if focus > 1. { 3.4 } else { 2.9 } - 0.9 * lift).max(1.4) * scale;
         let spread = (6.0 + 2.0 * lift) * scale;
+        let parts = floor_shadow_parts(volume);
+        let pts = parts.corners;
+        let corner = parts.normals;
         let contact = (0.30 - 0.16 * lift).max(0.08) * alpha * focus; // ①最实
         let ambient = (0.085 - 0.04 * lift).max(0.03) * alpha * focus.min(1.1); // ②极淡
         // 内圈：贴底四点，书脊侧略深、封面侧略浅。
@@ -777,14 +839,12 @@ pub fn paint_floor_one(p: &Painter, volume: &Volume, dark: bool) {
             }
         }
         p.add(Shape::mesh(mesh));
-        // ③搁板基准线：极淡暖色发丝线沿书底前缘，只暗示落桌接触——
-        // 不画封面侧亮白反光棱（旧 lit 条即花屏斜楔之一）。
-        let line_off = corner[0] * 1.0;
+        // ③搁板基准线：沿真实剪影边（铰链→前缘、铰链→书脊后底角）——
+        // 旧实现对角线斜穿书底内侧，日间在立面上是斜亮纹。
         let line_alpha = (0.24 - 0.10 * lift).max(0.06) * alpha * focus;
-        p.line_segment(
-            [pts[0] + line_off, pts[2] + corner[2] * 1.0],
-            Stroke::new(1.0, ink.gamma_multiply(line_alpha)),
-        );
+        let stroke = Stroke::new(1.0, ink.gamma_multiply(line_alpha));
+        p.line_segment([pts[0] + corner[0], pts[1] + corner[1]], stroke);
+        p.line_segment([pts[0] + corner[0], pts[3] + corner[3]], stroke);
     }
 }
 
@@ -2336,5 +2396,70 @@ mod tests {
         // 反向同一窗口倒放：dir=-1 时 p 越小副本越满，alpha 越小。
         assert!(mesh_overlap_alpha(rect, 1., -1., span) < 0.001);
         assert!(mesh_overlap_alpha(rect, 0.05, -1., span) > 0.999);
+    }
+
+    #[test]
+    fn foot_quad_uses_real_bottom_edges_and_stays_bounded() {
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(820., 1180.));
+        let volumes = geometry_wide(rect, 5, 2., 1., false);
+        assert!(volumes.len() >= 3, "need focus and neighbours");
+        for v in &volumes {
+            let q = foot_quad(v);
+            // 共边身份：铰链底角 = front(1,1) ≡ face(0,1)，书脊后底角 = front(0,1)。
+            assert!((v.front.point(1., 1.) - v.face.point(0., 1.)).length() < 0.01, "shared hinge edge");
+            assert!((q[0] - v.front.point(1., 1.)).length() < 0.001, "hinge anchor");
+            assert!((q[1] - v.face.point(1., 1.)).length() < 0.001, "fore bottom");
+            assert!((q[3] - v.front.point(0., 1.)).length() < 0.001, "spine-back bottom");
+            let expected = q[3] + (q[1] - q[0]);
+            assert!((q[2] - expected).length() < 0.001, "deep corner affine");
+            // 凸性与非退化：连续边叉积同号且每条边非零——
+            // 反向/交叉/尖角折叠的足迹不能通过。
+            let cross = |a: Pos2, b: Pos2, c: Pos2| (b - a).x * (c - b).y - (b - a).y * (c - b).x;
+            let signs: Vec<f32> = (0..4).map(|i| cross(q[i], q[(i + 1) % 4], q[(i + 2) % 4])).collect();
+            assert!(signs.iter().all(|s| *s > 0.01) || signs.iter().all(|s| *s < -0.01),
+                "foot quad crosses or folds: {signs:?}");
+            for i in 0..4 {
+                assert!((q[i] - q[(i + 1) % 4]).length() > 1., "degenerate edge {i}");
+            }
+            // 与顶边平移法的差异必须非零，否则旧实现也能通过、证伪失效。
+            let naive = q[3] + v.face.horizontal;
+            assert!((q[2] - naive).length() > 0.5, "bottom edge must diverge from top vector");
+        }
+    }
+
+    #[test]
+    fn floor_shadow_normals_point_outward_for_all_yaw_weights() {
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(820., 1180.));
+        for step in 0..=40 {
+            let focus = step as f32 * 0.1;
+            for v in geometry_wide(rect, 5, focus, 1., false) {
+                let parts = floor_shadow_parts(&v);
+                let c = (parts.corners[0].to_vec2() + parts.corners[2].to_vec2()) * 0.5;
+                for i in 0..4 {
+                    let inward = (parts.corners[i].to_vec2() - c).dot(parts.normals[i]);
+                    assert!(inward >= -0.01, "inward normal at focus {focus} lane {} corner {i}", v.lane);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shelf_ledge_matches_book_bottoms_and_stays_inside_area() {
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(820., 1180.));
+        let volumes = geometry_wide(rect, 5, 2., 1., false);
+        let (ledge_y, ledge_bottom) = shelf_ledge(rect, &volumes).expect("ledge");
+        assert!(ledge_bottom > ledge_y, "facade has positive depth");
+        assert!(ledge_bottom <= rect.bottom() - 1.9, "ledge stays inside area");
+        for v in &volumes {
+            let deep = foot_quad(v).iter().map(|pt| pt.y).fold(f32::NEG_INFINITY, f32::max);
+            assert!(deep + 2.9 <= ledge_bottom, "bottom {deep} pierces facade {ledge_bottom}");
+        }
+        // 顶缘必须真的对应某一本书的底角（窗口为空时退到全体书）。
+        let nearest = volumes
+            .iter()
+            .map(|v| (v.front.point(0., 1.).y - ledge_y).abs())
+            .fold(f32::MAX, f32::min);
+        assert!(nearest < 12., "ledge line far from every book bottom: {nearest}");
+        assert_eq!(shelf_ledge(rect, &[]), None, "empty shelf has no ledge");
     }
 }

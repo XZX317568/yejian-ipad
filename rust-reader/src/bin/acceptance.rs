@@ -2904,6 +2904,9 @@ fn main() -> Result<()> {
     if std::env::var_os("YEJIAN_FLIGHTSCAN_ONLY").is_some() {
         return flightscan_pass(&mut h);
     }
+    if std::env::var_os("YEJIAN_FLOORSCAN_ONLY").is_some() {
+        return floorscan_pass(&mut h);
+    }
     h.frame(vec![], Some("phone-shelf"))?;
     anyhow::ensure!(h.app.rendered_book_nodes < 45);
     anyhow::ensure!(h.texts.iter().any(|(text, _)| text == "开始阅读"));
@@ -3593,6 +3596,45 @@ fn main() -> Result<()> {
 /// 连续焦点值，把每次跨越的确切 continuous 帧号写进 crossing.json，
 /// 并测量跨帧像素差分（只报告量级，不静默改几何/排序）。跨 .5 时
 /// |distance| 排序换层属约定机制，报告的 diff 供人工核对是否大块闪切。
+fn floorscan_pass(h: &mut Harness) -> Result<()> {
+    // S1-R2 阴影证据入口：Air 5 竖屏昼/夜静止书架开/关对照帧 +
+    // floorscan.json 快照，量化由验收脚本离线核对。
+    h.size = [820, 1180];
+    h.frames(8)?;
+    h.wait(ReaderApp::covers_loaded)?;
+    h.frames(6)?;
+    let mut report = serde_json::json!({"width": 820, "height": 1180, "captures": []});
+    let scan = |h: &mut Harness, name: &str, report: &mut serde_json::Value| -> Result<()> {
+        h.frame(vec![], Some(name))?;
+        let snap = h.app.shelf_scan().cloned().context("floorscan: snapshot missing")?;
+        report["captures"].as_array_mut().unwrap().push(serde_json::json!({
+            "image": format!("{name}.png"),
+            "scan": snap,
+        }));
+        Ok(())
+    };
+    scan(h, "floorscan-light", &mut report)?;
+    // 阴影开/关对照：darkening = on − off 逐像素归因阴影本身。
+    yejian::FLOOR_SHADOW_ENABLED.store(false, std::sync::atomic::Ordering::Relaxed);
+    scan(h, "floorscan-light-off", &mut report)?;
+    yejian::FLOOR_SHADOW_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+    // 深色走真实设置入口，再回书架同机位采样。
+    h.click("nav-settings")?;
+    h.frames(5)?;
+    h.click_text("深色")?;
+    h.frames(5)?;
+    h.click("nav-library")?;
+    h.frames(8)?;
+    scan(h, "floorscan-dark", &mut report)?;
+    yejian::FLOOR_SHADOW_ENABLED.store(false, std::sync::atomic::Ordering::Relaxed);
+    scan(h, "floorscan-dark-off", &mut report)?;
+    yejian::FLOOR_SHADOW_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+    report["status"] = "PASS".into();
+    std::fs::write(h.output.join("floorscan.json"), serde_json::to_vec_pretty(&report)?)?;
+    println!("floor scan: captures written");
+    Ok(())
+}
+
 fn crossing_pass(h: &mut Harness) -> Result<()> {
     h.size = [820, 1180];
     h.frames(6)?;
