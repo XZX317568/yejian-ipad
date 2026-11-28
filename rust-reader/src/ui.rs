@@ -3401,11 +3401,9 @@ impl ReaderApp {
             Id::unique("shelf-gesture"),
             Sense::click_and_drag(),
         );
-        let pitch = if layout.wide {
-            shelf::lane_pitch_wide(shelf_area, books.len())
-        } else {
-            shelf::lane_pitch_for(shelf_area, books.len())
-        };
+        // 拖拽槽距必须与 geometry 实际槽距一致（透视书架 pitch =
+        // min(.175w, .76Wb)），否则一格拖动对不上一格位移。
+        let pitch = shelf::shelf_stage(shelf_area, shelf::shelf_scale(shelf_area)).pitch;
         if gesture.dragged() && books.len() > 1 {
             self.motion.drag(-ui.input(|i| i.pointer.delta().x) / pitch);
         }

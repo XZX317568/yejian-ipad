@@ -2718,6 +2718,12 @@ fn reader_visual_pass(h: &mut Harness, root: &Path) -> Result<()> {
         h.frame(vec![], Some(&format!("reader-visual-{case}")))?;
         static_images.insert(case, h.captured_pixels(&format!("reader-visual-{case}"))?);
         if case != "vertical" {
+            // R1c 夹具修正：page_loaded 只保证主图纹理，静态双页的第二页
+            // 可能尚未解码完成——先等两个页面节点再数矩形，断言本身不变。
+            // 此前不同候选间歇报 "spread page missing" 即此竞态。
+            h.wait(|app| app.rendered_page_nodes >= 2)?;
+            h.frame(vec![], Some(&format!("reader-visual-{case}")))?;
+            static_images.insert(case, h.captured_pixels(&format!("reader-visual-{case}"))?);
             let mut rects: Vec<_> = h.painted_images.iter().map(|image| image.bounds).filter(|r| r.height() > 300.).collect();
             rects.sort_by(|a,b| a.left().total_cmp(&b.left()));
             anyhow::ensure!(rects.len() == 2, "{case}: spread page missing");

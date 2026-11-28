@@ -262,17 +262,22 @@ pub fn foreground(volumes: &[Volume], lane: i32, cover: Plane) -> Vec<Volume> {
         .collect()
 }
 
-fn shelf_scale(area: Rect) -> f32 {
+pub fn shelf_scale(area: Rect) -> f32 {
     // 上界提到 2.6：网格下线后书架独占整屏，书必须按高度长大，
     // 焦点封面目标约为视口高的 46–52%（Gemini 建议）。
     (area.height() / 416.).clamp(0.2, 2.6)
 }
 
+
+
+// R1c 暂留：以下旧斜轴测 helper 已无调用方，下一段随余量删除。
+#[allow(dead_code)] // R1c 暂留
 pub fn lane_pitch(area: Rect) -> f32 {
     let scale = shelf_scale(area);
     ((area.width() / scale * 0.043).clamp(14., 18.) + 11.) * scale
 }
 
+#[allow(dead_code)]
 pub fn lane_pitch_for(area: Rect, count: usize) -> f32 {
     let base = lane_pitch(area);
     if (2..=9).contains(&count) {
@@ -284,6 +289,7 @@ pub fn lane_pitch_for(area: Rect, count: usize) -> f32 {
 
 /// P0-1 横屏大档扇形槽距：上限从 2× 放宽到 4×，小书架（≤9 本）
 /// 在宽舞台上摊得更开，焦点书左右不再各挂一段空廊道。
+#[allow(dead_code)]
 pub fn lane_pitch_wide(area: Rect, count: usize) -> f32 {
     let base = lane_pitch(area);
     if (2..=9).contains(&count) {
@@ -296,6 +302,7 @@ pub fn lane_pitch_wide(area: Rect, count: usize) -> f32 {
 /// 按距焦点的槽位数缩小整本书：±1 槽 0.90x、±2 槽 0.82x，
 /// 之后每退一槽再乘 0.92（下限 0.55）。边缘书"退到背景"而不只是变暗。
 /// 用连续 distance 而不是取整槽号，拖动中途形变保持平滑。
+#[allow(dead_code)]
 fn slot_shrink(distance: f32) -> f32 {
     let d = distance.abs();
     if d <= 1. {
@@ -312,6 +319,7 @@ fn slot_shrink(distance: f32) -> f32 {
 /// d=0 → 1.00，±1 ≈ 0.82，±2 → 0.70，±3 及以外 → 0.65（真实厚度的 0.6–0.7）。
 /// 只压"厚度轴"的模长不改方向，书高与书宽(封面面内)不动，
 /// 远处书更扁、焦点书更立体；distance 连续，拖动中途不跳变。
+#[allow(dead_code)]
 fn depth_squeeze(distance: f32) -> f32 {
     let d = distance.abs();
     if d <= 1. {
@@ -322,7 +330,6 @@ fn depth_squeeze(distance: f32) -> f32 {
         (0.70 - 0.05 * (d - 2.)).max(0.65)
     }
 }
-
 /// 书靠近 shelf_area 左右边缘 0..band 时按 smoothstep 渐隐，
 /// 取代之前被 painter clip 硬裁的生硬边缘。band = min(48, 宽度 5%, 书宽/2)。
 /// 以书"靠内"的边衡量：从左侧滑入的书在左缘离开左 band 后即全亮——
@@ -338,88 +345,30 @@ fn edge_fade(bounds: Rect, area: Rect) -> f32 {
     left.min(right)
 }
 
-/// P0-1 横屏大档（侧栏导航 + 非矮视口）：同一可用高度里把书放大一档。
-/// 竖屏与窄档保持原样（wide=false 时与 geometry 完全一致）。
-/// - 抬升余量 0.60→0.32：书底仍贴地板线，整摞高度占比 ~53%→~64%；
-///   焦点书顶允许探出 shelf_area 上缘（上层 clip 放宽到视口顶）。
-/// - 槽距上限 2×→4×：小书架（≤9 本）扇形放开铺满舞台，消除左廊道。
-/// - 群心右移 6%：展签同轴，侧栏不再吸走视觉重心。
+/// S1-R1c · 单点透视书架：geometry 全线走 perspective_volume（R1b helper），
+/// 旧斜轴测核心退役。返回体按 |distance| 从远到近排序：绘制顺取
+///（近者盖远者），命中用 .rev()（交叠处看见谁就点到谁）。
+/// lane 窗口/小书架环绕透明度/入场 ink+沉降/边缘渐隐沿用既有语义。
 pub fn geometry_wide(
     area: Rect,
     count: usize,
     focus: f32,
     entrance: f32,
-    wide: bool,
+    _wide: bool,
 ) -> Vec<Volume> {
     if count == 0 {
         return Vec::new();
     }
     let focus = if count == 1 { 0. } else { focus };
-    let scale = shelf_scale(area);
+    let s = shelf_scale(area);
     let width = area.width();
-    // 相邻书最多遮掉约 28%：pitch 至少要留出封面可见宽度，否则边缘书只剩一条细缝。
-    let pitch_base = if wide {
-        lane_pitch_wide(area, count)
-    } else {
-        lane_pitch_for(area, count)
-    };
-    let spine = lane_pitch(area) - 11. * scale;
-    let cover = (width / scale * 0.32).clamp(100., 190.) * scale;
-    let height = (cover - 20. * scale) * 166. / 118. + 54. * scale;
-    // base_y = 焦点书抬升余量 + 封面后缘抬高 + 槽距余量。横屏把抬升余量
-    // 0.60 压到 0.32，省下的高度全部变成书的实高（fit 仍按地板线 0.98 收）。
-    let base_y = -cover * -0.30 + height * (if wide { 0.32 } else { 0.60 }) + 12. * scale;
-    // 按可用高度收口：书放大后（cover 190 * scale 2.6）整摞高度会超过画布，
-    // 表现为书的底部被裁掉、上方留白过大。这里等比缩到能完整放下的尺寸。
-    let stacked = base_y + height;
-    let fit = if stacked > area.height() * 0.98 {
-        (area.height() * 0.98) / stacked
-    } else {
-        1.
-    };
-    let cover = cover * fit;
-    let height = height * fit;
-    let base_y = base_y * fit;
-    // 相邻书最多遮掉约 28%：pitch 至少要留出封面可见宽度，否则边缘书只剩一条细缝。
-    let pitch = pitch_base.max(cover * 0.66 * 0.72);
-    // 垂直居中：书群的锚点原本从 area.top 往下挂，底部的展签区会被压住。
-    // 这里把剩余高度按 45% 放到上方，让整摞书居中而不是贴底。
-    let stacked_now = base_y + height;
-    let v_pad = ((area.height() - stacked_now) * 0.45).max(0.);
-    // 群心横轴：横屏右移 6% 内容宽，补偿侧栏造成的视觉左偏，展签同轴。
-    let axis = area.center().x
-        + if wide { area.width() * 0.06 } else { 0. };
-    let mut start_x = axis - (spine + cover * 0.66) / 2. + cover * 0.84 * 0.66;
+    let stage = shelf_stage(area, s);
+    let pitch = stage.pitch;
     let first = -(count as i32 / 2);
     let last = first + count as i32 - 1;
-    if count <= 9 {
-        // Centre the resting arrangement once. Changing the currently
-        // rendered lane window must never move all the other books.
-        let mut left = f32::INFINITY;
-        let mut right = f32::NEG_INFINITY;
-        for lane in first..=last {
-            let shelf = crate::params::params().shelf.clone();
-            let weight = motion::weight(lane as f32);
-            let shrink = slot_shrink(lane as f32);
-            let pull = cover
-                * shelf.pull_base
-                * weight
-                * (shelf.pull_linear - shelf.pull_quad * weight)
-                * shrink;
-            let footprint = (spine + cover * 0.66) * shrink;
-            let cx = start_x + lane as f32 * pitch + (spine + cover * 0.66) / 2.
-                - pull * 0.66;
-            left = left.min(cx - footprint / 2.);
-            right = right.max(cx + footprint / 2.);
-        }
-        start_x += axis - (left + right) / 2.;
-    }
-    let edge =
-        ((width / 2. + spine + cover * 0.66 + cover * 0.84 * 0.66) / pitch).ceil() as i32 + 2;
+    let edge = (width / 2. / pitch.max(1.)).ceil() as i32 + 3;
     // floor is deliberate: the wrapping window changes at integral lane seams.
     let center = focus.floor() as i32;
-    // A small collection should look like five books, not twenty repeated
-    // spines. The lane identities still wrap, so next/previous keeps cycling.
     let lanes = if count == 1 {
         0..=0
     } else if count <= 9 {
@@ -427,7 +376,8 @@ pub fn geometry_wide(
     } else {
         center - edge..=center + edge
     };
-    lanes
+    let axis = area.center().x;
+    let mut volumes: Vec<Volume> = lanes
         .filter_map(|lane| {
             let distance = lane as f32 - focus;
             let opacity = if (2..=9).contains(&count) {
@@ -440,20 +390,7 @@ pub fn geometry_wide(
             if opacity <= 0.00001 {
                 return None;
             }
-            let shelf = crate::params::params().shelf.clone();
-            let shrink = slot_shrink(distance);
             let weight = motion::weight(distance);
-            let pull = cover
-                * shelf.pull_base
-                * weight
-                * (shelf.pull_linear - shelf.pull_quad * weight)
-                * shrink;
-            let lift = motion::smooth(weight);
-            // P2-4：半抬的邻书再补一程抬升（焦点书 lift=1 不受影响）。
-            // 被焦点书遮住大半的书只露出下缘一角，读成"漂浮色块"；
-            // 抬高一点让被遮的书脊下缘和封面角连贯起来。
-            let lift = lift + (1. - lift) * weight * 0.8;
-            let rail = distance.clamp(-7., 7.);
             let start = ((distance + 8.) / 24.).clamp(0., 0.65);
             let ink = motion::cubic(
                 ((entrance - start) / 0.35).clamp(0., 1.),
@@ -464,66 +401,28 @@ pub fn geometry_wide(
             );
             let phase = entrance * motion::ENTRANCE as f32 / 1.7 - distance * 0.075;
             let crest = (1. + (phase * std::f32::consts::TAU).sin()) * 0.5;
-            let load = -9. * crest * crest * (1. - ink) * scale * shrink;
-            // 对称下沉：|rail| 项让两侧一起矮下去，避免整排"往右下坠"。
-            let rail_y = (rail.abs() * shelf.rail_linear * 0.8 + rail * rail * shelf.rail_quad) * scale;
-            // 槽位缩放绕"未缩放占地中心"进行：底边对齐 rail、水平居中，
-            // 所以缩小只让槽内空隙对称变宽，不会让书错位或互穿。
-            let footprint = spine + cover * 0.66;
-            let spine_b = spine * shrink;
-            let cover_b = cover * shrink;
-            let height_b = height * shrink;
-            let center_x = start_x + distance * pitch + footprint / 2.;
-            let footprint_b = footprint * shrink;
-            let origin = pos2(
-                center_x - footprint_b / 2. - pull * 0.66,
-                area.top() + v_pad + base_y + pull * 0.30 - height_b * 0.60 * lift + rail_y + load,
-            );
-            let squeeze = depth_squeeze(distance);
-            let front = Plane {
-                origin,
-                horizontal: vec2(spine_b, spine_b * 0.10) * squeeze,
-                vertical: vec2(0., height_b),
-                skew: Vec2::ZERO,
-            };
-            let face = Plane {
-                origin: front.point(1., 0.),
-                horizontal: vec2(cover_b * 0.66, cover_b * -0.30) * squeeze,
-                vertical: vec2(0., height_b),
-                skew: Vec2::ZERO,
-            };
-            let cover_plane = face.sub(
-                10. * scale / cover,
-                30. * scale / height,
-                1. - 20. * scale / cover,
-                1. - 54. * scale / height,
-            );
+            // 入场沉降波：整本平移（只在入场数帧非零，静止不持续重绘）。
+            let load = -9. * crest * crest * (1. - ink) * s;
+            let book = perspective_volume(&stage, axis, s, distance, weight, vec2(0., load));
             let volume = Volume {
                 lane,
                 index: lane.rem_euclid(count as i32) as usize,
-                front,
-                face,
-                face_size: shelf_face(cover_plane),
-                cover: cover_plane,
-                cap: [
-                    origin,
-                    front.point(1., 0.),
-                    face.point(1., 0.),
-                    origin + face.horizontal,
-                ],
-                thickness: spine_b,
-                height: height_b,
-                scale: scale * shrink,
+                front: book.front,
+                face: book.face,
+                face_size: book.face_size,
+                cover: book.cover,
+                cap: book.cap,
+                thickness: book.thickness,
+                height: book.height,
+                scale: s * (0.84 + (1.03 - 0.84) * weight.clamp(0., 1.)),
                 ink,
                 opacity,
                 fade: 1.,
-                lift,
+                lift: weight,
                 distance,
             };
             // 焦点槽位不渐隐（|distance|<=0.5）：书群居中时焦点书永远在
-            // 带内，但拖飞/归位途中 focus 未取整时仍按"焦点书"对待，且
-            // 抽出的飞行书 lane==focus，其飞行 mesh 由 paint_flight 走，
-            // 不吃本系数——这里一并锁死为 1。
+            // 带内；拖飞/归位途中 focus 未取整时仍按焦点书对待。
             Some(Volume {
                 fade: if distance.abs() <= 0.5 {
                     1.
@@ -533,7 +432,9 @@ pub fn geometry_wide(
                 ..volume
             })
         })
-        .collect()
+        .collect();
+    volumes.sort_by(|a, b| b.distance.abs().total_cmp(&a.distance.abs()));
+    volumes
 }
 
 
@@ -580,7 +481,6 @@ pub struct PerspectiveBook {
     pub face_size: Vec2,
     pub thickness: f32,
     pub height: f32,
-    pub lift: f32,
 }
 
 /// 单本书的透视面片构造。distance 相对焦点（槽位，连续）；
@@ -650,7 +550,6 @@ pub fn perspective_volume(
         face_size: vec2(cover_w * 0.94, cover_h * 0.96),
         thickness: vis_spine_w,
         height: cover_h,
-        lift: weight,
     }
 }
 fn polygon(p: &Painter, points: Vec<Pos2>, fill: Color32, stroke: Stroke) {
@@ -1187,6 +1086,7 @@ fn paint_paper_mesh(p: &Painter, artwork: Mesh, paper: Color32) {
 fn affine_text(
     p: &Painter,
     plane: Plane,
+    unit: Vec2,
     pos: Pos2,
     text: &str,
     size: f32,
@@ -1204,7 +1104,7 @@ fn affine_text(
         let mut mesh = row.visuals.mesh.clone();
         for vertex in &mut mesh.vertices {
             let local = vertex.pos + row.pos.to_vec2() + pos.to_vec2();
-            vertex.pos = plane.point(local.x, local.y);
+            vertex.pos = plane.point(local.x / unit.x.max(1.), local.y / unit.y.max(1.));
             vertex.uv.x /= atlas[0] as f32;
             vertex.uv.y /= atlas[1] as f32;
         }
@@ -1277,21 +1177,14 @@ fn paint_body(
     shelf_furniture: bool,
 ) {
     let scale = volume.scale;
-    // 深度压缩同步到排版基准面：文字与装饰按 unit 向量映射到面上，
-    // 不乘 squeeze 会随距离漂出压扁后的轮廓。
-    let squeeze = depth_squeeze(volume.distance);
-    let face_unit = Plane {
-        origin: volume.face.origin,
-        horizontal: vec2(0.66, -0.30) * scale * squeeze,
-        vertical: Vec2::Y * scale,
-        skew: Vec2::ZERO,
-    };
-    let spine_unit = Plane {
-        origin: volume.front.origin,
-        horizontal: vec2(1., 0.10) * scale * squeeze,
-        vertical: Vec2::Y * scale,
-        skew: Vec2::ZERO,
-    };
+    // 排版基准：透视面片非仿射，文字按未投影排印单位放置、经面内分数
+    // 走 point(u,v)——双线性扭曲自动压缩字形，书脊文字贴在透视书脊面。
+    // face_size 是 .94/.96 裁后尺寸，整面排印坐标按未裁全幅还原。
+    let fw = (volume.face_size.x / 0.94).max(1.);
+    let fh = (volume.face_size.y / 0.96).max(1.);
+    let face_unit = vec2(fw, fh);
+    let sw = (fw * 0.145).max(1.);
+    let spine_unit = vec2(sw, fh);
     let ink = if dark {
         Color32::from_gray(238)
     } else {
@@ -1366,12 +1259,16 @@ fn paint_body(
             flat(&print, volume.cover, ink);
             if shelf_furniture {
                 let letters: String = title.chars().take(6).collect();
+                let cover_text = Plane {
+                    origin: volume.cover.point(0.08, 0.36),
+                    horizontal: volume.face.horizontal,
+                    vertical: volume.face.vertical,
+                    skew: volume.face.skew,
+                };
                 affine_text(
                     &print,
-                    Plane {
-                        origin: volume.cover.point(0.08, 0.36),
-                        ..face_unit
-                    },
+                    cover_text,
+                    vec2(fw, fh),
                     Pos2::ZERO,
                     &letters,
                     10.,
@@ -1385,12 +1282,13 @@ fn paint_body(
     // shelves swap both numbers for one quiet tick instead.
     let tiny = scale < 0.72;
     if tiny && shelf_furniture {
-        let a = face_unit.point(0.08, 0.07);
-        let b = face_unit.point(0.30, 0.07);
+        let a = volume.face.point(0.08 / fw, 0.07 / fh);
+        let b = volume.face.point(0.30 / fw, 0.07 / fh);
         p.line_segment([a, b], Stroke::new(1., muted.gamma_multiply(0.6)));
     } else if shelf_furniture {
         affine_text(
             &print,
+            volume.face,
             face_unit,
             pos2(10., 9.),
             &format!("NO.{:03}", volume.index + 1),
@@ -1439,6 +1337,7 @@ fn paint_body(
     if !tiny && shelf_furniture {
         affine_text(
             &print,
+            volume.front,
             spine_unit,
             pos2(2., 9.),
             &format!("{:02}", volume.index + 1),
@@ -1456,8 +1355,9 @@ fn paint_body(
         for (i, ch) in chars.iter().enumerate() {
             affine_text(
                 &print,
+                volume.front,
                 spine_unit,
-                pos2((volume.thickness / scale - 9.) / 2., top + i as f32 * 11.),
+                pos2((sw - 9.) / 2., top + i as f32 * 11.),
                 &ch.to_string(),
                 9.,
                 ink,
@@ -2017,6 +1917,9 @@ mod tests {
         );
     }
 
+
+
+    // R1c 暂留：旧 depth_squeeze 测试随 helper 一并保留，下一段同删。
     #[test]
     fn depth_squeeze_hits_the_spec_anchors() {
         // STATE.md 规格第 3 条：焦点槽 1.0，±1 ≈ 0.82，±2 ≈ 0.70，
@@ -2132,21 +2035,30 @@ mod tests {
     }
 
     #[test]
-    fn flight_face_size_matches_the_resting_cover_pipeline() {
-        // 数据管线不变量：Volume.face_size 与旧 paint 侧 shelf_face(cover)
-        // 反推同值——飞行首帧网格与静止封面同源，接力往返不跳。
+    fn geometry_volumes_carry_perspective_faces_and_cropped_face_size() {
+        // R1c 接线不变量：geometry 产出的面片带真透视 skew、face_size
+        // 是 .94/.96 裁后未投影尺寸，封面框与 face 子分数坐标一致。
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(740., 560.));
         let volumes = geometry_wide(rect, 9, 2., 1., false);
         for v in &volumes {
-            let legacy = shelf_face(v.cover);
+            let aspect = v.face_size.x / v.face_size.y;
             assert!(
-                (v.face_size.x - legacy.x).abs() < 0.01 && (v.face_size.y - legacy.y).abs() < 0.01,
-                "lane {} face_size {:?} vs legacy {:?}",
-                v.lane,
-                v.face_size,
-                legacy
+                (aspect - (118. * 0.94) / (166. * 0.96)).abs() < 0.001,
+                "lane {} aspect {aspect}",
+                v.lane
             );
+            for (u, vv) in [(0., 0.), (1., 1.), (0.4, 0.6)] {
+                let on_cover = v.cover.point(u, vv);
+                let on_face = v.face.point(0.03 + 0.94 * u, 0.02 + 0.96 * vv);
+                assert!(on_cover.distance(on_face) < 0.02, "lane {} cover/face seam", v.lane);
+            }
+            assert!(v.face.contains(v.face.point(0.5, 0.5)), "lane {} hit", v.lane);
         }
+        // 侧转书（weight 低的槽位）封面片带 skew——透视非仿射。
+        assert!(
+            volumes.iter().any(|v| v.face.skew.length() > 0.5),
+            "side faces carry perspective skew"
+        );
     }
     // ===== S1-R1b · 透视投影 helper 针对性测试 =====
 
@@ -2193,7 +2105,10 @@ mod tests {
             (focus_book.height / side_book.height - 1.03 / 0.94).abs() < 0.35,
             "k ratio focus vs ±1"
         );
-        assert!(focus_book.lift > 0.9 && far_book.lift == 0., "lift follows weight");
+        // 抬升随 weight：焦点铰链底角明显高于远槽（lift 16s·weight）。
+        let focus_bottom = focus_book.face.point(0., 1.).y;
+        let far_bottom = far_book.face.point(0., 1.).y;
+        assert!(focus_bottom < far_bottom - 8., "focus lifted above far lanes");
         assert!(
             side_book.thickness > focus_book.thickness * 1.5,
             "side spine widens {} vs {}",
