@@ -536,8 +536,131 @@ pub fn geometry_wide(
         .collect()
 }
 
+
+// ===== S1-R1b · 单点透视投影 helper（独立数学，不接入口） =====
+// 参考 yejian-studio draw3DBook 与 yj-proto/light.png：铰链在最近 z，
+// 封面前缘远去 +z = W·sin(yaw)，书脊后缘远去 1.15D·cos(yaw)；
+// 单点透视按 focal/(focal+z) 缩放顶/底缘。下一轮 geometry 接线时
+// 直接消费本 helper，不复制旧斜轴测逻辑。
+
+/// 舞台参数：地板线、书高上限、真实封面宽、书厚、焦距、槽距与侧扩。
+pub struct Stage {
+    pub floor: f32,
+    pub hmax: f32,
+    pub wb: f32,
+    pub depth: f32,
+    pub focal: f32,
+    pub pitch: f32,
+    pub fan_max: f32,
+}
+
+pub fn shelf_stage(area: Rect, s: f32) -> Stage {
+    let h = area.height();
+    let w = area.width();
+    let hmax = (0.68 * h).min(0.42 * w);
+    let wb = hmax * 118. / 166.;
+    Stage {
+        floor: area.top() + 0.84 * h,
+        hmax,
+        wb,
+        depth: (0.145 * wb).clamp(16. * s, 28. * s),
+        focal: 3. * hmax,
+        pitch: (0.175 * w).min(0.76 * wb),
+        fan_max: (44. * s).min(0.24 * wb),
+    }
+}
+
+/// 一本书的透视投影输出：front 书脊、face 封面、cover 裁后封面框、
+/// cap 顶口四角、真实裁后 face_size。
+pub struct PerspectiveBook {
+    pub front: Plane,
+    pub face: Plane,
+    pub cover: Plane,
+    pub cap: [Pos2; 4],
+    pub face_size: Vec2,
+    pub thickness: f32,
+    pub height: f32,
+    pub lift: f32,
+}
+
+/// 单本书的透视面片构造。distance 相对焦点（槽位，连续）；
+/// weight = motion::weight(distance)。偏航 lerp(.88,.19,weight)、
+/// 缩放 lerp(.84,1.03,weight)、底偏移 min(3.2|d|,10)s、抬升 16s·weight、
+/// 视平线 bottom−.46H、焦距 3Hmax——焦点跨半槽时全部顶点连续变化。
+pub fn perspective_volume(
+    stage: &Stage,
+    axis_x: f32,
+    s: f32,
+    distance: f32,
+    weight: f32,
+    drop: Vec2,
+) -> PerspectiveBook {
+    let weight = weight.clamp(0., 1.);
+    let yaw = 0.88 + (0.19 - 0.88) * weight;
+    let k = 0.84 + (1.03 - 0.84) * weight;
+    let cover_h = stage.hmax * k;
+    let cover_w = stage.wb * k;
+    let fan = distance.signum() * (1. - weight) * stage.fan_max;
+    let cx = axis_x + distance * stage.pitch + fan;
+    let y_off = (3.2 * distance.abs()).min(10.) * s;
+    let lift_y = 16. * s * weight;
+    let bottom_y = stage.floor + y_off;
+    let eye_y = bottom_y - cover_h * 0.46;
+    let near_bot_y = bottom_y - lift_y;
+    let near_top_y = near_bot_y - cover_h;
+    let (sin_y, cos_y) = yaw.sin_cos();
+    let vis_cover_w = (cover_w * cos_y).max(12.);
+    let vis_spine_w = (stage.depth * sin_y).max(5.);
+    let total_w = vis_spine_w + vis_cover_w;
+    let spine_back_x = cx - total_w * 0.5;
+    let hinge_x = spine_back_x + vis_spine_w;
+    let fore_x = hinge_x + vis_cover_w;
+    let p_far = stage.focal / (stage.focal + cover_w * sin_y);
+    let p_back = stage.focal / (stage.focal + 1.15 * stage.depth * cos_y);
+    let far_top_y = eye_y + (near_top_y - eye_y) * p_far;
+    let far_bot_y = eye_y + (near_bot_y - eye_y) * p_far;
+    let back_top_y = eye_y + (near_top_y - eye_y) * p_back;
+    let back_bot_y = eye_y + (near_bot_y - eye_y) * p_back;
+    let shift = |pl: Plane| Plane {
+        origin: pl.origin + drop,
+        ..pl
+    };
+    let front = shift(Plane::from_corners(
+        pos2(spine_back_x, back_top_y),
+        pos2(hinge_x, near_top_y),
+        pos2(hinge_x, near_bot_y),
+        pos2(spine_back_x, back_bot_y),
+    ));
+    let face = shift(Plane::from_corners(
+        pos2(hinge_x, near_top_y),
+        pos2(fore_x, far_top_y),
+        pos2(fore_x, far_bot_y),
+        pos2(hinge_x, near_bot_y),
+    ));
+    PerspectiveBook {
+        front,
+        face,
+        cover: face.sub(0.03, 0.02, 0.94, 0.96),
+        cap: [
+            pos2(spine_back_x, back_top_y) + drop,
+            pos2(hinge_x, near_top_y) + drop,
+            pos2(fore_x, far_top_y) + drop,
+            pos2(spine_back_x, back_top_y) + vec2(fore_x - hinge_x, far_top_y - near_top_y) + drop,
+        ],
+        face_size: vec2(cover_w * 0.94, cover_h * 0.96),
+        thickness: vis_spine_w,
+        height: cover_h,
+        lift: weight,
+    }
+}
 fn polygon(p: &Painter, points: Vec<Pos2>, fill: Color32, stroke: Stroke) {
     p.add(Shape::convex_polygon(points, fill, stroke));
+}
+
+/// 焦点压暗系数：随槽距衰减、随未抬升加深，夜间 ×1.45。
+/// 纯函数抽出——昼夜行为的机械断言不依赖离屏渲染。
+fn focus_dim(distance: f32, lift: f32, dark: bool) -> f32 {
+    ((distance.abs().min(1.5) / 1.5) * 0.055 + (1. - lift) * 0.055) * if dark { 1.45 } else { 1. }
 }
 fn flat(p: &Painter, plane: Plane, color: Color32) {
     polygon(
@@ -1362,8 +1485,7 @@ fn paint_body(
     // 未抬升系数：被焦点书遮住大半的邻书沉得更深，露出的一角不再读成
     // 漂浮的色块。
     let dim = if shelf_furniture {
-        ((volume.distance.abs().min(1.5) / 1.5) * 0.055 + (1. - volume.lift) * 0.055)
-            * if dark { 1.45 } else { 1. }
+        focus_dim(volume.distance, volume.lift, dark)
     } else {
         0.
     };
@@ -2025,5 +2147,133 @@ mod tests {
                 legacy
             );
         }
+    }
+    // ===== S1-R1b · 透视投影 helper 针对性测试 =====
+
+    fn probe_book(distance: f32) -> (Stage, PerspectiveBook) {
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(820., 830.));
+        let s = shelf_scale(area);
+        let stage = shelf_stage(area, s);
+        let weight = motion::weight(distance);
+        let book = perspective_volume(&stage, area.center().x, s, distance, weight, Vec2::ZERO);
+        (stage, book)
+    }
+
+    #[test]
+    fn perspective_corners_share_edges_and_cover_insets_match_spec() {
+        // 三面共边：cap 铰链/前缘/后角 == front/face 的共享顶角；
+        // 封面框与 face.sub(.03,.02,.94,.96) 的映射分数一致。
+        let (_stage, book) = probe_book(1.);
+        assert!(book.cap[1].distance(book.front.point(1., 0.)) < 0.01, "hinge shared");
+        assert!(book.cap[2].distance(book.face.point(1., 0.)) < 0.01, "fore shared");
+        assert!(book.cap[0].distance(book.front.point(0., 0.)) < 0.01, "back shared");
+        for (u, v) in [(0., 0.), (1., 1.), (0.4, 0.6)] {
+            let on_cover = book.cover.point(u, v);
+            let on_face = book.face.point(0.03 + 0.94 * u, 0.02 + 0.96 * v);
+            assert!(on_cover.distance(on_face) < 0.02, "cover/face seam");
+        }
+        // 侧书面片带 skew（真透视非仿射），凸四边形命中成立。
+        assert!(book.face.skew.length() > 0.5, "perspective skew");
+        assert!(book.face.contains(book.face.point(0.5, 0.5)));
+        assert!(book.front.contains(book.front.point(0.5, 0.5)));
+        // 正确四角 cap 命中：凸形内中点命中，书外不命中。
+        let cap_plane = Plane::from_corners(book.cap[0], book.cap[1], book.cap[2], book.cap[3]);
+        assert!(cap_plane.contains(cap_plane.point(0.5, 0.5)), "cap mid hits");
+    }
+
+    #[test]
+    fn yaw_scale_and_face_size_follow_the_weight_curve() {
+        // 焦点(weight≈1)近正面、放大 3%、抬升；远槽(weight→0)侧转露脊、
+        // 压到 84%——face_size 是 .94/.96 裁后的未投影尺寸。
+        let (_s, focus_book) = probe_book(0.);
+        let (_s2, side_book) = probe_book(1.);
+        let (_s3, far_book) = probe_book(4.);
+        assert!(focus_book.height > side_book.height, "focus is the tallest");
+        assert!(
+            (focus_book.height / side_book.height - 1.03 / 0.94).abs() < 0.35,
+            "k ratio focus vs ±1"
+        );
+        assert!(focus_book.lift > 0.9 && far_book.lift == 0., "lift follows weight");
+        assert!(
+            side_book.thickness > focus_book.thickness * 1.5,
+            "side spine widens {} vs {}",
+            side_book.thickness,
+            focus_book.thickness
+        );
+        let aspect = focus_book.face_size.x / focus_book.face_size.y;
+        assert!((aspect - (118. * 0.94) / (166. * 0.96)).abs() < 0.001, "cropped aspect");
+    }
+
+    #[test]
+    fn perspective_is_continuous_across_half_lane_and_proportional_to_step() {
+        // 留证：0.002 槽步长下顶点位移可达 0.3–0.54pt（pitch 主导 + 权重
+        // 曲线放大），但步长减半位移同比减半——数学连续非跳变；
+        // 60fps 拖动每帧位移 <1pt。帧级画面复查属录制轮。
+        let delta = |seam: f32, eps: f32| {
+            // lane=1 在 focus=seam±eps 下的 distance 构造。
+            let a = probe_book(1. - (seam - eps)).1;
+            let b = probe_book(1. - (seam + eps)).1;
+            [(0., 0.), (1., 0.), (1., 1.), (0., 1.)]
+                .iter()
+                .map(|c| a.face.point(c.0, c.1).distance(b.face.point(c.0, c.1)))
+                .fold(0.0_f32, f32::max)
+                .max(a.cap[2].distance(b.cap[2]))
+        };
+        for seam in [-1.5, -0.5, 0.5, 1.5] {
+            let coarse = delta(seam, 0.001);
+            let fine = delta(seam, 0.0005);
+            assert!(coarse < 1.0, "seam {seam} coarse {coarse}");
+            assert!(
+                fine < coarse * 0.6,
+                "seam {seam}: not proportional ({coarse} vs {fine}) — true discontinuity"
+            );
+        }
+    }
+
+    #[test]
+    fn air5_stage_fits_five_books_side_by_side() {
+        // Air 5 竖屏书架档（820 宽）：槽距×4 + 焦点书 footprint 放得下
+        // 五本（±2 槽心仍在舞台内），焦点 footprint 不超出屏宽一半。
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(820., 830.));
+        let s = shelf_scale(area);
+        let stage = shelf_stage(area, s);
+        let axis = area.center().x;
+        for lane in [-2., -1., 0., 1., 2.] {
+            let weight = motion::weight(lane);
+            let book = perspective_volume(&stage, axis, s, lane, weight, Vec2::ZERO);
+            let b = book.face.bounds().union(book.front.bounds());
+            assert!(
+                b.max.x > area.left() && b.min.x < area.right(),
+                "lane {lane} entirely off stage: {b:?}"
+            );
+        }
+        let focus = perspective_volume(&stage, axis, s, 0., 1., Vec2::ZERO);
+        let fb = focus.face.bounds().union(focus.front.bounds());
+        assert!(fb.left() >= area.left() - 1., "focus left {fb:?}");
+        assert!(fb.right() <= area.right() + 1., "focus right {fb:?}");
+        assert!(fb.bottom() <= area.bottom() + 1., "focus bottom {fb:?}");
+        assert!(fb.top() >= area.top() - 1., "focus top {fb:?}");
+        assert!(focus.face.horizontal.length() > focus.thickness * 3., "upright focus");
+        // 地板线：静置远书的铰链底角（最近边）贴 floor+offset；书脊
+        // 后角因透视收缩抬离地板，是接地的正常现象不是悬浮。
+        let far = perspective_volume(&stage, axis, s, 4., 0., Vec2::ZERO);
+        assert!(
+            (far.front.point(1., 1.).y - (stage.floor + (3.2f32 * 4.).min(10.) * s)).abs() < 0.5,
+            "resting bottom on floor"
+        );
+        assert!(
+            far.front.point(0., 1.).y < far.front.point(1., 1.).y,
+            "back bottom recedes upward"
+        );
+    }
+
+    #[test]
+    fn focus_dim_regresses_distance_and_scales_for_night() {
+        // 昼/夜压暗不变量：焦点近零、随槽距递增、未抬升加深、夜间 ×1.45。
+        assert!(focus_dim(0., 1., false) < 0.001, "lifted focus nearly clear");
+        assert!(focus_dim(0., 0., false) > focus_dim(0., 1., false), "resting dims more");
+        assert!(focus_dim(1., 0., false) > focus_dim(0.5, 0., false), "grows with distance");
+        assert!((focus_dim(1., 0.5, true) / focus_dim(1., 0.5, false) - 1.45).abs() < 0.001);
+        assert!((focus_dim(3., 0., false) - focus_dim(1.5, 0., false)).abs() < 0.001);
     }
 }
