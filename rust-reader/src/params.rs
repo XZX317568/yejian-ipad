@@ -189,6 +189,10 @@ pub struct Shelf {
     pub columns: usize,
     /// Strength of the finite-difference paper shading.
     pub shade_gain: f32,
+    /// Resting side-book yaw (radians). R1d 裁决变体 A/B/C = .70/.88/1.05。
+    pub yaw_side: f32,
+    /// Focus-book yaw (radians) — `yaw = lerp(yaw_side, yaw_focus, weight)`。
+    pub yaw_focus: f32,
 }
 
 impl Default for Shelf {
@@ -206,6 +210,8 @@ impl Default for Shelf {
             arc_max: 32.,
             columns: 17,
             shade_gain: 0.012,
+            yaw_side: 0.88,
+            yaw_focus: 0.19,
         }
     }
 }

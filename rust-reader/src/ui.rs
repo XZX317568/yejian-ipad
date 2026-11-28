@@ -2791,13 +2791,51 @@ impl ReaderApp {
                 // 否则 mesh 会盖住整副 banded 副本，斜扫只能露出左侧一条
                 // 位移残影——spec §7 的"未揭示区=底色"断言也无处可采样。
                 // forward 时 spread>0 即隐藏（banded 副本在卡牌处补位）；
-                // returning 时 spread<1 即隐藏，反向扫完由 mesh 接管。
+                // R1d 返架连续性：returning 与 forward 同一分工——反向扫
+                // 收尽（spread→0）后 mesh 才接管并一直飞到落架。此前
+                // returning 反向要求 spread>=.999，导致 progress<.35 的
+                // 返程段 mesh 不画、banded 副本又在收拢消失，封面整段空帧、
+                // 末端由书架静止封面突然现身。
                 let spread_p = motion::spread_progress(progress);
-                let show_mesh = if flight.returning {
-                    spread_p >= 0.999
-                } else {
-                    spread_p <= 0.001
-                };
+                let show_mesh = spread_p <= 0.001;
+                // R1d 顺序修正：邻书重绘必须先于 mesh——飞行封面抬离/回位
+                // 途中是画面前景，重绘在它之后只会把它切碎并交换落架时的
+                // 前后层（0423→0425 反例：末帧邻书半透明压面、落架瞬切）。
+                // 静止排序里邻书压焦点书缘与「mesh 顶点=from 四角、焦点
+                // cover 最后画」在落架帧重合，方向一致。
+                if show_mesh && progress < 0.12 {
+                    let clip = ui.painter().with_clip_rect(flight.clip);
+                    let base_alpha =
+                        1. - motion::cubic(progress / 0.12, 0.42, 0., 0.58, 1.);
+                    let books = self.visible_books();
+                    for volume in &flight.foreground {
+                        if let Some(book) = books.get(volume.index) {
+                            let cover = self.cover_id(&book.id);
+                            let mut mask = clip.clone();
+                            // P2-4：被抽书挡住的后景书（lane 更小）以半透明
+                            // 重绘——剪影保持完整不被飞行 mesh 切碎，又不会
+                            // 盖住飞出来的封面；前景书照旧全透明淡出。
+                            mask.multiply_opacity(
+                                base_alpha * if volume.lane < flight.origin_lane { 0.6 } else { 1. },
+                            );
+                            shelf::paint_volume(
+                                &mask,
+                                volume,
+                                &book.title,
+                                shelf::cover_pick(
+                                    self.cover_mips.get(&cover),
+                                    self.covers.get(&cover),
+                                    volume.cover,
+                                    volume.face_size,
+                                    ui.ctx().pixels_per_point(),
+                                ),
+                                self.dark,
+                                false,
+                                self.selected.contains(&book.id),
+                            );
+                        }
+                    }
+                }
                 if show_mesh && let Some(texture) = self
                     .cover_mips
                     .get(&flight.id)
@@ -2813,39 +2851,6 @@ impl ReaderApp {
                         flight.from_face,
                         self.dark,
                     );
-                    if progress < 0.12 {
-                        let clip = ui.painter().with_clip_rect(flight.clip);
-                        let base_alpha =
-                            1. - motion::cubic(progress / 0.12, 0.42, 0., 0.58, 1.);
-                        let books = self.visible_books();
-                        for volume in &flight.foreground {
-                            if let Some(book) = books.get(volume.index) {
-                                let cover = self.cover_id(&book.id);
-                                let mut mask = clip.clone();
-                                // P2-4：被抽书挡住的后景书（lane 更小）以半透明
-                                // 重绘——剪影保持完整不被飞行 mesh 切碎，又不会
-                                // 盖住飞出来的封面；前景书照旧全透明淡出。
-                                mask.multiply_opacity(
-                                    base_alpha * if volume.lane < flight.origin_lane { 0.6 } else { 1. },
-                                );
-                                shelf::paint_volume(
-                                    &mask,
-                                    volume,
-                                    &book.title,
-                                    shelf::cover_pick(
-                                        self.cover_mips.get(&cover),
-                                        self.covers.get(&cover),
-                                        volume.cover,
-                                        shelf::shelf_face(volume.cover),
-                                        ui.ctx().pixels_per_point(),
-                                    ),
-                                    self.dark,
-                                    false,
-                                    self.selected.contains(&book.id),
-                                );
-                            }
-                        }
-                    }
                 }
                 if t >= 1. {
                     self.flight = None;
@@ -3362,7 +3367,7 @@ impl ReaderApp {
                     self.cover_mips.get(&cover),
                     self.covers.get(&cover),
                     volume.cover,
-                    shelf::shelf_face(volume.cover),
+                    volume.face_size,
                     ui.ctx().pixels_per_point(),
                 ),
                 self.dark,

@@ -496,7 +496,9 @@ pub fn perspective_volume(
     drop: Vec2,
 ) -> PerspectiveBook {
     let weight = weight.clamp(0., 1.);
-    let yaw = 0.88 + (0.19 - 0.88) * weight;
+    let params = crate::params::params();
+    let yaws = &params.shelf;
+    let yaw = yaws.yaw_side + (yaws.yaw_focus - yaws.yaw_side) * weight;
     let k = 0.84 + (1.03 - 0.84) * weight;
     let cover_h = stage.hmax * k;
     let cover_w = stage.wb * k;
@@ -1032,10 +1034,6 @@ fn cover_mesh(
     mesh
 }
 
-pub fn shelf_face(plane: Plane) -> Vec2 {
-    vec2(plane.horizontal.x / 0.66, plane.vertical.y)
-}
-
 pub fn paint_art(p: &Painter, plane: Plane, face: Vec2, texture: &TextureHandle, paper: Color32) {
     paint_art_alpha(p, plane, face, texture, paper, 1.);
 }
@@ -1127,7 +1125,9 @@ pub fn paint_volume(
         &faded,
         volume,
         title,
-        shelf_face(volume.cover),
+        // R1d：静止取色与飞行 mesh 同源——用透视几何真实裁后的 face_size，
+        // 不再用旧 .66 斜轴测反推（反推宽度过大导致封面取色偏窄、落架瞬跳）。
+        volume.face_size,
         cover,
         dark,
         hide_cover,
@@ -1151,7 +1151,8 @@ pub fn paint_detail_volume(
         p,
         volume,
         title,
-        detail_face(volume.cover),
+        // detail_volume 的 face_size 即 detail_face 同款未投影尺寸，统一走它。
+        volume.face_size,
         cover,
         dark,
         false,
@@ -1349,9 +1350,7 @@ fn paint_body(
     // 书脊竖排书名：书脊厚到能容纳一行字再画（morph 中途的窄脊上字
     // 会挤出轮廓）。
     if volume.thickness > 7. {
-        let chars: Vec<char> = title.chars().take(9).collect();
-        // Keep the vertical title clear of the bottom ring on tight heights.
-        let top = (volume.height / scale - chars.len() as f32 * 11. - 14.) / 2.;
+        let (chars, top) = spine_rows(title, fh);
         for (i, ch) in chars.iter().enumerate() {
             affine_text(
                 &print,
@@ -1408,6 +1407,21 @@ fn paint_body(
             },
         );
     }
+}
+
+/// 竖排书脊书名的排印：返回裁后的字符与首字基线 y（面内排印坐标，
+/// 坐标系高为 `fh`）。字块垂直居中，上下各留 4pt 边距；书不够高时
+/// 先截短书名（而非把字挤出书底），超窄面内整体夹在 [4, fh−14]
+/// 里——此前 top 可为负且底字越过 fh，深色窄屏下书脊字掉到书底外。
+fn spine_rows(title: &str, fh: f32) -> (Vec<char>, f32) {
+    let chars: Vec<char> = title.chars().take(9).collect();
+    let block = chars.len() as f32 * 11.;
+    let budget = (fh - 8. - 14.).max(11.);
+    let keep = if block <= budget { chars.len() } else { (budget / 11.).floor().max(1.) as usize };
+    let chars: Vec<char> = chars.into_iter().take(keep).collect();
+    let block = chars.len() as f32 * 11.;
+    let top = ((fh - block - 6.) / 2.).clamp(4., (fh - block - 10.).max(4.));
+    (chars, top)
 }
 
 /// A single GPU mesh peels, flies, and settles without rasterizing frames.
@@ -2121,6 +2135,10 @@ mod tests {
 
     #[test]
     fn perspective_is_continuous_across_half_lane_and_proportional_to_step() {
+        // （yaw 默认值钉死：变体裁决只改 params 文件，不动常量。）
+        let sp = crate::params::Params::default().shelf.clone();
+        assert!((sp.yaw_side - 0.88).abs() < 1e-6 && (sp.yaw_focus - 0.19).abs() < 1e-6,
+            "default yaw preserves the .88/.19 constants");
         // 留证：0.002 槽步长下顶点位移可达 0.3–0.54pt（pitch 主导 + 权重
         // 曲线放大），但步长减半位移同比减半——数学连续非跳变；
         // 60fps 拖动每帧位移 <1pt。帧级画面复查属录制轮。
@@ -2190,5 +2208,23 @@ mod tests {
         assert!(focus_dim(1., 0., false) > focus_dim(0.5, 0., false), "grows with distance");
         assert!((focus_dim(1., 0.5, true) / focus_dim(1., 0.5, false) - 1.45).abs() < 0.001);
         assert!((focus_dim(3., 0., false) - focus_dim(1.5, 0., false)).abs() < 0.001);
+    }
+
+    #[test]
+    fn spine_rows_center_and_stay_inside_the_face() {
+        // 宽裕面：垂直居中（带原视觉 −3 上偏），整串字都在面内。
+        let (chars, top) = spine_rows("九个字的测试名一二", 160.);
+        assert_eq!(chars.len(), 9);
+        assert!(top >= 4., "top inside face");
+        assert!(top + chars.len() as f32 * 11. <= 160. - 10., "last glyph inside face");
+        // 窄矮书（窄屏小书 fh 变小）：截短而不溢出。
+        let (chars, top) = spine_rows("一二三四五六七八九", 90.);
+        assert!(chars.len() < 9, "truncated before overflowing: {}", chars.len());
+        assert!(top >= 4.);
+        assert!(top + chars.len() as f32 * 11. <= 90. - 10. + 0.5, "block inside face");
+        // 极矮面：至少一字、不为负、不出面。
+        let (chars, top) = spine_rows("长标题", 20.);
+        assert!(chars.len() >= 1 && top >= 4. - 0.001);
+        assert!(top + chars.len() as f32 * 11. <= 20. + 1., "tiny face clamped");
     }
 }

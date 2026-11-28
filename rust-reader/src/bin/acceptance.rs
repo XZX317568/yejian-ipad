@@ -2371,9 +2371,16 @@ fn daily_pass(h: &mut Harness, library_root: &Path) -> Result<()> {
 /// 裁决素材专用：iPad 竖屏下的「抽出 → 摊开 → 合上」连续帧。
 /// 默认全量 pass 的 motion 帧是手机尺寸（390×844），对 iPad 打磨没有参考价值。
 fn record_pass(h: &mut Harness) -> Result<()> {
-    h.size = [1024, 1366];
+    // YEJIAN_RECORD_AIR5 把录制尺寸切到 Air 5 竖屏 820×1180（S1 透视书架的
+    // 目标档）；默认仍为 1024×1366。continuous.json 如实记录宽高。
+    let air5 = std::env::var_os("YEJIAN_RECORD_AIR5").is_some();
+    let [rw, rh] = if air5 { [820u32, 1180u32] } else { [1024, 1366] };
+    h.size = [rw, rh];
     std::fs::create_dir_all(h.output.join("continuous"))?;
     h.continuous_frame = Some(0);
+    // 动作索引：每个大段首帧的 continuous 帧号，供编码/逐帧交接核对
+    // （跨半槽、抽书首尾、展开、翻页、合上、落架）。
+    let mut actions = serde_json::json!({ "shelf_start": 0 });
     h.frames(8)?;
     let motion_frames: usize = std::env::var("YEJIAN_MOTION_FRAMES")
         .ok()
@@ -2399,6 +2406,7 @@ fn record_pass(h: &mut Harness) -> Result<()> {
     }
     h.wait(ReaderApp::covers_loaded)?;
     h.click("shelf-center")?;
+    actions["open_start"] = h.continuous_frame.unwrap_or(0).into();
     h.dt = 1. / 180.;
     for i in 0..open_n {
         // 留一份命名证明帧，但必须另存——R3 直接把帧改名，motion 序号断在
@@ -2417,6 +2425,7 @@ fn record_pass(h: &mut Harness) -> Result<()> {
     // 翻页补间全走完拿到合上基线，再录 ~30 帧阅读器稳定段。
     h.wait(|a| a.screen_name() == "detail")?;
     h.click("read")?;
+    actions["reader_entry"] = h.continuous_frame.unwrap_or(0).into();
     h.dt = 1. / 120.;
     h.wait(ReaderApp::page_loaded)?;
     for _ in 0..90 {
@@ -2449,6 +2458,7 @@ fn record_pass(h: &mut Harness) -> Result<()> {
         .with_context(|| "record: reader-canvas control missing")?;
     let grab = pos2(canvas.right() - 24., canvas.center().y);
     // 按下帧不录（与 close 释放帧同理，release 帧才是段首帧）。
+    actions["page_turn"] = h.continuous_frame.unwrap_or(0).into();
     h.frame(
         vec![
             Event::PointerMoved(grab),
@@ -2514,6 +2524,7 @@ fn record_pass(h: &mut Harness) -> Result<()> {
         .get("reader-back")
         .with_context(|| "record: reader-back control missing")?
         .center();
+    actions["close_start"] = h.continuous_frame.unwrap_or(0).into();
     h.frame(
         vec![
             Event::PointerMoved(back_pos),
@@ -2557,18 +2568,21 @@ fn record_pass(h: &mut Harness) -> Result<()> {
     // Continuous capture includes every click/wait/entry frame and the return
     // to the shelf; the older motion/ sequence remains a named diagnostic.
     h.key(Key::BrowserBack)?;
+    actions["shelf_return"] = h.continuous_frame.unwrap_or(0).into();
     h.frames(90)?;
     anyhow::ensure!(h.app.screen_name() == "library" && !h.app.frame_is_animating,
         "record: return to shelf did not settle");
     let frames = h.continuous_frame.take().unwrap();
+    actions["return_end"] = frames.into();
     std::fs::write(h.output.join("continuous.json"), serde_json::to_vec_pretty(&serde_json::json!({
-        "status": "PASS", "frames": frames, "width": 1024, "height": 1366,
+        "status": "PASS", "frames": frames, "width": rw, "height": rh,
+        "actions": actions,
         "sequence": ["shelf", "detail", "reader-entry", "page-turn", "reader-exit", "shelf-return"]
     }))?)?;
     println!("CONTINUOUS: {frames} frames, including entry and shelf return");
     reader_hud_pass(&h.output, &h.output.join("hud-fixture"))?;
     println!(
-        "RECORD: {motion_frames} frames at 1024x1366 (scroll {scroll_n} / open {open_n} / reader {reader_n}, holds {hold1_n}+{hold2_n}, turn {turn_n}, close {close_anim_n})"
+        "RECORD: {motion_frames} frames at {rw}x{rh} (scroll {scroll_n} / open {open_n} / reader {reader_n}, holds {hold1_n}+{hold2_n}, turn {turn_n}, close {close_anim_n})"
     );
     Ok(())
 }
