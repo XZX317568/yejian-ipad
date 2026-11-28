@@ -2898,6 +2898,9 @@ fn main() -> Result<()> {
     if std::env::var_os("YEJIAN_SEAM_ONLY").is_some() {
         return seam_pass(&mut h, &data.join("library"));
     }
+    if std::env::var_os("YEJIAN_CROSSING_ONLY").is_some() {
+        return crossing_pass(&mut h);
+    }
     h.frame(vec![], Some("phone-shelf"))?;
     anyhow::ensure!(h.app.rendered_book_nodes < 45);
     anyhow::ensure!(h.texts.iter().any(|(text, _)| text == "开始阅读"));
@@ -3581,5 +3584,105 @@ fn main() -> Result<()> {
             idle_delay
         ),
     )?;
+    Ok(())
+}
+/// S1-R1e 半槽跨越证据：820×1180 竖屏慢拖书架跨过 .5 槽界，逐帧记录
+/// 连续焦点值，把每次跨越的确切 continuous 帧号写进 crossing.json，
+/// 并测量跨帧像素差分（只报告量级，不静默改几何/排序）。跨 .5 时
+/// |distance| 排序换层属约定机制，报告的 diff 供人工核对是否大块闪切。
+fn crossing_pass(h: &mut Harness) -> Result<()> {
+    h.size = [820, 1180];
+    h.frames(6)?;
+    std::fs::create_dir_all(h.output.join("continuous"))?;
+    h.continuous_frame = Some(0);
+    h.wait(ReaderApp::covers_loaded)?;
+    h.frames(4)?;
+    let grab = pos2(410., 620.);
+    // 慢拖 ~100pt：Air 5 pitch ≈110pt/槽，负 dx（向右拖）把焦点往左拉
+    // 约 0.9 槽，途中跨过 .5；随后释放走吸附动画跨回/跨过整数槽。
+    h.frame(
+        vec![
+            Event::PointerMoved(grab),
+            Event::PointerButton { pos: grab, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        ],
+        None,
+    )?;
+    let mut log: Vec<serde_json::Value> = Vec::new();
+    let track = |h: &Harness, log: &mut Vec<serde_json::Value>| {
+        log.push(serde_json::json!({
+            "frame": h.continuous_frame.unwrap_or(usize::MAX).saturating_sub(1),
+            "focus": h.app.shelf_focus(),
+        }));
+    };
+    for i in 0..50 {
+        h.frame(vec![Event::PointerMoved(grab + vec2(i as f32 * 2., 0.))], None)?;
+        track(h, &mut log);
+    }
+    h.frame(
+        vec![Event::PointerButton { pos: grab + vec2(98., 0.), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }],
+        None,
+    )?;
+    track(h, &mut log);
+    for _ in 0..80 {
+        if h.app.frame_is_animating {
+            h.frame(vec![], None)?;
+            track(h, &mut log);
+        } else {
+            break;
+        }
+    }
+    h.frames(6)?;
+    // 跨越检测：相邻记录跨过 k+0.5 槽界（floor(f+0.5) 变化），
+    // 不用 rem_euclid 分数符号——0↔±1 环绕处会误报。
+    let mut crossings: Vec<serde_json::Value> = Vec::new();
+    for pair in log.windows(2) {
+        let (a, b) = (pair[0]["focus"].as_f64().unwrap_or(0.) as f32, pair[1]["focus"].as_f64().unwrap_or(0.) as f32);
+        let crossed = (a + 0.5).floor() != (b + 0.5).floor() && (a - b).abs() > 1e-4;
+        if crossed {
+            crossings.push(serde_json::json!({
+                "frame": pair[1]["frame"], "from_focus": a, "to_focus": b,
+            }));
+        }
+    }
+    // 像素差分：library_ui 先画后 drag——焦点跨越的事件帧（frame N）
+    // 里 motion 在绘制之后更新，画面变化显示在 N→N+1 之间。diff 因此
+    // 对比 idx→idx+1，并保留 event_frame 与 display_frames 的区分。
+    // 只量化报告——遮挡交换在 |distance| 层序下是约定机制，是否构成
+    // 大块闪切由验收人看连续帧裁决。
+    let mut diffs: Vec<serde_json::Value> = Vec::new();
+    for c in &crossings {
+        let idx = c["frame"].as_u64().unwrap_or(0) as usize;
+        if idx == 0 { continue; }
+        let before = image::open(h.output.join(format!("continuous/frame-{:04}.png", idx)))?.to_rgba8();
+        let after = image::open(h.output.join(format!("continuous/frame-{:04}.png", idx + 1)))?.to_rgba8();
+        anyhow::ensure!(before.len() == after.len(), "frame size mismatch");
+        let (mut changed, mut total, mut maxd) = (0u64, 0u64, 0u32);
+        for (pa, pb) in before.pixels().zip(after.pixels()) {
+            let d = (0..3).map(|k| (pa[k] as i32 - pb[k] as i32).unsigned_abs()).max().unwrap_or(0);
+            total += d as u64;
+            maxd = maxd.max(d);
+            if d > 24 { changed += 1; }
+        }
+        // mean 是每像素 max-channel 差的均值，单位 0-255 通道刻度，
+        // 只除以像素数，不能再除 3（max 已经是单值非三通道和）。
+        diffs.push(serde_json::json!({
+            "event_frame": idx,
+            "display_frames": [idx, idx + 1],
+            "changed_frac": changed as f64 / (before.pixels().count() as f64),
+            "mean_diff": total as f64 / (before.pixels().count() as f64),
+            "max_diff": maxd,
+        }));
+    }
+    anyhow::ensure!(!crossings.is_empty(), "crossing pass: drag never crossed a half lane");
+    std::fs::write(
+        h.output.join("crossing.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "status": "PASS", "width": 820, "height": 1180,
+            "crossings": crossings, "diffs": diffs,
+            "final_focus": h.app.shelf_focus(),
+            "note": "changed_frac>~0.15 视为需人工核对的大块闪切候选",
+        }))?,
+    )?;
+    println!("CROSSING: {} crossings recorded, frames in continuous/", crossings.len());
     Ok(())
 }

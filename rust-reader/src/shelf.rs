@@ -251,17 +251,6 @@ pub fn detail_volume(card: Rect, morph: f32) -> Volume {
     }
 }
 
-/// 抽书期间需要在飞行封面上方重绘的邻书（P2-4）：
-/// 不只右侧前景，左侧被遮的书也收进来——飞行 mesh 会把它们的剪影裁成
-/// 碎块，带 alpha 淡出重绘让被遮书保持完整轮廓。
-pub fn foreground(volumes: &[Volume], lane: i32, cover: Plane) -> Vec<Volume> {
-    volumes
-        .iter()
-        .filter(|v| v.lane != lane && v.bounds().intersects(cover.bounds()))
-        .cloned()
-        .collect()
-}
-
 pub fn shelf_scale(area: Rect) -> f32 {
     // 上界提到 2.6：网格下线后书架独占整屏，书必须按高度长大，
     // 焦点封面目标约为视口高的 46–52%（Gemini 建议）。

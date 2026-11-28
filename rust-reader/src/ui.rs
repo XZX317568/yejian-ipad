@@ -36,10 +36,6 @@ struct Flight {
     /// （书架端同一次 geometry 的 Volume.face_size），首帧网格与
     /// 静止封面严格同几何，首尾不跳。
     from_face: Vec2,
-    foreground: Vec<shelf::Volume>,
-    /// 起点书所在 lane：foreground 里 lane 更小的是"被遮挡的后景书"，
-    /// 重绘时给半透明，让剪影完整但仍在飞行封面之下（P2-4）。
-    origin_lane: i32,
     clip: Rect,
 }
 /// Snap page rect to the pixel grid: shared tile/spread edges coincide (S4).
@@ -2107,8 +2103,6 @@ impl ReaderApp {
                             from: source,
                             from_face: source_face,
                             to: Plane::rect(self.detail_cover_rect(area)),
-                            foreground: shelf::foreground(&volumes, volume.lane, source),
-                            origin_lane: volume.lane,
                             clip: shelf_area,
                         });
                     }
@@ -2798,44 +2792,11 @@ impl ReaderApp {
                 // 末端由书架静止封面突然现身。
                 let spread_p = motion::spread_progress(progress);
                 let show_mesh = spread_p <= 0.001;
-                // R1d 顺序修正：邻书重绘必须先于 mesh——飞行封面抬离/回位
-                // 途中是画面前景，重绘在它之后只会把它切碎并交换落架时的
-                // 前后层（0423→0425 反例：末帧邻书半透明压面、落架瞬切）。
-                // 静止排序里邻书压焦点书缘与「mesh 顶点=from 四角、焦点
-                // cover 最后画」在落架帧重合，方向一致。
-                if show_mesh && progress < 0.12 {
-                    let clip = ui.painter().with_clip_rect(flight.clip);
-                    let base_alpha =
-                        1. - motion::cubic(progress / 0.12, 0.42, 0., 0.58, 1.);
-                    let books = self.visible_books();
-                    for volume in &flight.foreground {
-                        if let Some(book) = books.get(volume.index) {
-                            let cover = self.cover_id(&book.id);
-                            let mut mask = clip.clone();
-                            // P2-4：被抽书挡住的后景书（lane 更小）以半透明
-                            // 重绘——剪影保持完整不被飞行 mesh 切碎，又不会
-                            // 盖住飞出来的封面；前景书照旧全透明淡出。
-                            mask.multiply_opacity(
-                                base_alpha * if volume.lane < flight.origin_lane { 0.6 } else { 1. },
-                            );
-                            shelf::paint_volume(
-                                &mask,
-                                volume,
-                                &book.title,
-                                shelf::cover_pick(
-                                    self.cover_mips.get(&cover),
-                                    self.covers.get(&cover),
-                                    volume.cover,
-                                    volume.face_size,
-                                    ui.ctx().pixels_per_point(),
-                                ),
-                                self.dark,
-                                false,
-                                self.selected.contains(&book.id),
-                            );
-                        }
-                    }
-                }
+                // R1e：旧 P2-4 邻书快照重绘整体移除——书架层已按真实远近
+                // 画过同一批静止邻书，快照再叠一层 alpha 只会把它们洗白
+                // （0424 左邻偏白、0425 落架突暗的直接成因）。邻书只画
+                // 一次，飞行封面在最前；焦点静止书体照旧由 hide_cover
+                // 交接（cap/front 骨架留在架上）。
                 if show_mesh && let Some(texture) = self
                     .cover_mips
                     .get(&flight.id)
@@ -3937,8 +3898,6 @@ fn library_thumbnails(
                 from: volume.cover,
                 from_face: volume.face_size,
                 to: Plane::rect(self.detail_cover_rect(self.shelf_viewport)),
-                foreground: shelf::foreground(volumes, volume.lane, volume.cover),
-                origin_lane: volume.lane,
                 clip: self.shelf_area(area),
             });
         }
@@ -7216,6 +7175,11 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
     }
     pub fn shelf_book_count(&self) -> usize {
         self.visible_books().len()
+    }
+    /// 当前连续焦点槽位（拖动/吸附动画进行中为小数）。验收用来
+    /// 钉半槽跨越的确切帧号。
+    pub fn shelf_focus(&self) -> f32 {
+        self.motion.focus
     }
     pub fn screen_name(&self) -> &'static str {
         match self.screen {
