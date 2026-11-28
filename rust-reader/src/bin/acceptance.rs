@@ -2901,6 +2901,9 @@ fn main() -> Result<()> {
     if std::env::var_os("YEJIAN_CROSSING_ONLY").is_some() {
         return crossing_pass(&mut h);
     }
+    if std::env::var_os("YEJIAN_FLIGHTSCAN_ONLY").is_some() {
+        return flightscan_pass(&mut h);
+    }
     h.frame(vec![], Some("phone-shelf"))?;
     anyhow::ensure!(h.app.rendered_book_nodes < 45);
     anyhow::ensure!(h.texts.iter().any(|(text, _)| text == "开始阅读"));
@@ -3684,5 +3687,131 @@ fn crossing_pass(h: &mut Harness) -> Result<()> {
         }))?,
     )?;
     println!("CROSSING: {} crossings recorded, frames in continuous/", crossings.len());
+    Ok(())
+}
+/// S1-R1f 定向证伪：正/返飞行全程逐帧探针书面区域——
+/// (a) 无连续空白帧（非白像素占比不得低于门槛）；
+/// (b) 移交前后相邻帧的探针差分受限（轮廓/图案突变的量化上限）。
+/// 只扫两条飞行段，不录完整三档。帧留在 continuous/ 供人工核对邻接帧。
+fn flightscan_pass(h: &mut Harness) -> Result<()> {
+    h.size = [820, 1180];
+    h.frames(6)?;
+    std::fs::create_dir_all(h.output.join("continuous"))?;
+    h.continuous_frame = Some(0);
+    h.wait(ReaderApp::covers_loaded)?;
+    h.frames(4)?;
+    // 探针矩形：竖屏详情书面中心 140×140（卡 ~284 宽居中，见
+    // detail_card_rect）——避开边缘圆角与书脊，落在封面实体内部。
+    let probe = (340usize, 320usize, 480usize, 460usize); // x0,y0,x1,y1
+    let probe_luma = |h: &Harness, idx: usize| -> Result<(f64, f64)> {
+        let img = image::open(h.output.join(format!("continuous/frame-{idx:04}.png")))?.to_luma8();
+        let (mut dark, mut n) = (0u64, 0u64);
+        for y in probe.1..probe.3 {
+            for x in probe.0..probe.2 {
+                n += 1;
+                if img.get_pixel(x as u32, y as u32)[0] < 230 {
+                    dark += 1;
+                }
+            }
+        }
+        Ok((dark as f64 / n as f64, 0.))
+    };
+    let probe_diff = |h: &Harness, a: usize, b: usize| -> Result<(f64, f64)> {
+        let ia = image::open(h.output.join(format!("continuous/frame-{a:04}.png")))?.to_luma8();
+        let ib = image::open(h.output.join(format!("continuous/frame-{b:04}.png")))?.to_luma8();
+        let (mut total, mut changed, mut n) = (0u64, 0u64, 0u64);
+        for y in probe.1..probe.3 {
+            for x in probe.0..probe.2 {
+                let d = (ia.get_pixel(x as u32, y as u32)[0] as i32 - ib.get_pixel(x as u32, y as u32)[0] as i32).unsigned_abs() as u64;
+                total += d;
+                n += 1;
+                if d > 32 {
+                    changed += 1;
+                }
+            }
+        }
+        Ok((total as f64 / n as f64, changed as f64 / n as f64))
+    };
+    // 正向：抽书 → 详情落位。dt 1/90 ≈ 半速，帧数少一半但每段都有。
+    h.click("shelf-center")?;
+    h.dt = 1. / 90.;
+    let mut log = Vec::new();
+    let mut fmin = 1f64;
+    for _ in 0..72 {
+        h.frame(vec![], None)?;
+        let idx = h.continuous_frame.unwrap() - 1;
+        let frac = probe_luma(h, idx)?.0;
+        fmin = fmin.min(frac);
+        log.push((idx, frac, h.app.screen_name()));
+        if h.app.screen_name() == "detail" && idx > 20 {
+            // 落位后再走 10 帧抓移交后段。
+            for _ in 0..10 {
+                h.frame(vec![], None)?;
+                let idx = h.continuous_frame.unwrap() - 1;
+                let frac = probe_luma(h, idx)?.0;
+                fmin = fmin.min(frac);
+                log.push((idx, frac, h.app.screen_name()));
+            }
+            break;
+        }
+    }
+    anyhow::ensure!(
+        fmin > 0.10,
+        "forward flight has a blank probe frame (min dark frac {fmin:.3}): {:?}",
+        log.iter().filter(|(_, f, _)| *f < 0.10).collect::<Vec<_>>()
+    );
+    // 相邻帧差分：位移期允许大面积小幅度变化（位移本身），但移交帧
+    // 不应出现轮廓级突变——上限按变化像素占比，人工帧复核补位。
+    let mut fwd_max = 0f64;
+    let fwd_end = log.len() - 1;
+    for i in 1..log.len() {
+        let (mean, chg) = probe_diff(h, log[i - 1].0, log[i].0)?;
+        let _ = mean;
+        fwd_max = fwd_max.max(chg);
+    }
+    anyhow::ensure!(
+        fwd_max < 0.75,
+        "forward handoff probe diff too large (max changed frac {fwd_max:.3}) — outline jump"
+    );
+    // 返向：合上返回书架。BrowserBack 触发 back()。
+    h.dt = 1. / 90.;
+    h.key(Key::BrowserBack)?;
+    let mut rlog = Vec::new();
+    let mut rmin = 1f64;
+    for _ in 0..70 {
+        h.frame(vec![], None)?;
+        let idx = h.continuous_frame.unwrap() - 1;
+        let frac = probe_luma(h, idx)?.0;
+        rmin = rmin.min(frac);
+        rlog.push((idx, frac, h.app.screen_name()));
+        if h.app.screen_name() == "library" && !h.app.frame_is_animating {
+            break;
+        }
+    }
+    let _ = fwd_end;
+    anyhow::ensure!(
+        rmin > 0.10,
+        "return flight has a blank probe frame (min dark frac {rmin:.3}): {:?}",
+        rlog.iter().filter(|(_, f, _)| *f < 0.10).collect::<Vec<_>>()
+    );
+    let mut ret_max = 0f64;
+    for i in 1..rlog.len() {
+        let (_, chg) = probe_diff(h, rlog[i - 1].0, rlog[i].0)?;
+        ret_max = ret_max.max(chg);
+    }
+    anyhow::ensure!(
+        ret_max < 0.75,
+        "return handoff probe diff too large (max changed frac {ret_max:.3}) — outline jump"
+    );
+    std::fs::write(
+        h.output.join("flightscan.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "status": "PASS",
+            "forward": {"min_dark_frac": fmin, "max_handoff_changed_frac": fwd_max, "frames": log.len()},
+            "return": {"min_dark_frac": rmin, "max_handoff_changed_frac": ret_max, "frames": rlog.len()},
+            "note": "changed_frac 上限 0.75 只挡整书面级突变；移交邻接帧在 continuous/ 供人工复核轮廓",
+        }))?,
+    )?;
+    println!("FLIGHTSCAN: fwd min={fmin:.3} ret min={rmin:.3}, handoff diff fwd={fwd_max:.3} ret={ret_max:.3}");
     Ok(())
 }

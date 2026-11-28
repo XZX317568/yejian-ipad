@@ -1413,6 +1413,69 @@ fn spine_rows(title: &str, fh: f32) -> (Vec<char>, f32) {
     (chars, top)
 }
 
+/// 飞行封面的位姿快照：`paint_flight` 的网格插值与 R1f 所有权判定
+/// （`flight_mesh_span`）共享同一份几何，不能两处复制——否则判定与
+/// 实际绘制漂移，交接帧的覆盖结论不再可信。
+pub struct FlightPose {
+    pub depart: f32,
+    pub contact: f32,
+    pub roll: f32,
+    pub lift: f32,
+    pub arc: f32,
+    pub center: Pos2,
+    pub bounds: Vec2,
+}
+
+pub fn flight_pose(start: Rect, end: Rect, t: f32) -> FlightPose {
+    let travel = motion::travel(t);
+    let depart = motion::cubic((t - 0.02) / 0.32, 0.645, 0.045, 0.355, 1.);
+    let contact = motion::cubic((t - 0.58) / 0.42, 0.645, 0.045, 0.355, 1.);
+    let envelope = 1. - motion::smooth((t - 0.42) / 0.16);
+    let shelf = crate::params::params().shelf.clone();
+    let lift = shelf.lift_px * motion::smooth(t / 0.18) * envelope;
+    let roll = -shelf.roll_rad * (t * std::f32::consts::PI).sin() * envelope;
+    let arc = (shelf.arc_base + start.center().distance(end.center()) * shelf.arc_pct).min(shelf.arc_max)
+        * (travel * std::f32::consts::PI).sin();
+    FlightPose {
+        depart,
+        contact,
+        roll,
+        lift,
+        arc,
+        center: start.center().lerp(end.center(), travel) - vec2(0., arc + lift),
+        bounds: start.size() + (end.size() - start.size()) * travel,
+    }
+}
+
+/// R1f：飞行 mesh 在当前 progress 的屏幕范围 `(min_x, max_x, min_y, max_y)`。
+/// 与 `paint_flight` 共享 `flight_pose`（travel/depart/contact/lift/arc/roll
+/// 单一出处），只取四角且纸深 warp 视为 0——所有权判定的几何底线：
+/// 端点准确，中段略小于实际隆起，偏保守不放大所有权窗口。
+pub fn flight_mesh_span(from: Plane, to: Plane, t: f32) -> (f32, f32, f32, f32) {
+    let (start, end) = (from.bounds(), to.bounds());
+    let pose = flight_pose(start, end, t);
+    let (depart, contact) = (pose.depart, pose.contact);
+    let (sin, cos) = pose.roll.sin_cos();
+    let (center, bounds) = (pose.center, pose.bounds);
+    let corner = |u: f32, v: f32| {
+        let begin_uv = (from.point(u, v) - start.min) / start.size();
+        let flat = vec2(u, v);
+        let end_uv = (to.point(u, v) - end.min) / end.size();
+        let free = begin_uv + (flat - begin_uv) * depart;
+        let local = (free + (end_uv - free) * contact - Vec2::splat(0.5)) * bounds;
+        center + vec2(local.x * cos - local.y * sin, local.x * sin + local.y * cos)
+    };
+    let pts = [corner(0., 0.), corner(1., 0.), corner(1., 1.), corner(0., 1.)];
+    let (mut x0, mut x1, mut y0, mut y1) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+    for q in pts {
+        x0 = x0.min(q.x);
+        x1 = x1.max(q.x);
+        y0 = y0.min(q.y);
+        y1 = y1.max(q.y);
+    }
+    (x0, x1, y0, y1)
+}
+
 /// A single GPU mesh peels, flies, and settles without rasterizing frames.
 pub fn paint_flight(
     p: &Painter,
@@ -1425,17 +1488,15 @@ pub fn paint_flight(
 ) {
     let (start, end) = (from.bounds(), to.bounds());
     let travel = motion::travel(t);
-    let depart = motion::cubic((t - 0.02) / 0.32, 0.645, 0.045, 0.355, 1.);
-    let contact = motion::cubic((t - 0.58) / 0.42, 0.645, 0.045, 0.355, 1.);
-    let envelope = 1. - motion::smooth((t - 0.42) / 0.16);
     let shelf = crate::params::params().shelf.clone();
-    let lift = shelf.lift_px * motion::smooth(t / 0.18) * envelope;
-    let roll = -shelf.roll_rad * (t * std::f32::consts::PI).sin() * envelope;
-    let (sin, cos) = roll.sin_cos();
-    let arc = (shelf.arc_base + start.center().distance(end.center()) * shelf.arc_pct).min(shelf.arc_max)
-        * (travel * std::f32::consts::PI).sin();
-    let center = start.center().lerp(end.center(), travel) - vec2(0., arc + lift);
-    let bounds = start.size() + (end.size() - start.size()) * travel;
+    let pose = flight_pose(start, end, t);
+    let depart = pose.depart;
+    let contact = pose.contact;
+    let (sin, cos) = pose.roll.sin_cos();
+    let lift = pose.lift;
+    let arc = pose.arc;
+    let center = pose.center;
+    let bounds = pose.bounds;
     // 真实封面尺寸随飞行向落位卡尺寸插值：书架端吃调用方传入的未投影
     // face_size（与 Volume.face_size 同源），不再现场从投影宽度反推。
     let face = from_face + (end.size() - from_face) * travel;
@@ -1551,6 +1612,40 @@ pub fn spread_clip(rect: Rect, p: f32, dir: f32) -> Vec<Rect> {
     }
     bands.retain(|b| b.width() > 0.01 && b.height() > 0.01);
     bands
+}
+
+/// 斜扫揭示前缘（保守 band 语义，含阶梯）在高度 `y` 的屏幕 x 坐标。
+/// dir=+1：揭示区是前缘以左，前缘越大扫得越远；dir<0 镜像到右缘。
+/// scissor band 固定在屏幕上——`spread_offset` 只平移被画内容，揭示
+/// 区域不动，这里不平移任何坐标。与 `spread_clip` 同一几何出处。
+pub fn spread_front(rect: Rect, p: f32, dir: f32, y: f32) -> f32 {
+    let w = rect.width();
+    let slant = motion::spread_slant(w);
+    let edge = motion::spread_edge(w, slant, p);
+    let frac = ((y - rect.top()) / rect.height().max(1.)).clamp(0., 1.);
+    let bands = spread_band_count(w) as f32;
+    let front = edge - slant * (frac * bands).ceil() / bands;
+    if dir < 0. { rect.right() - front } else { rect.left() + front }
+}
+
+/// R1f 重叠淡出窗口：mesh 的不透明度。副本前沿开始进入书面后 mesh
+/// 还在飞/落位，硬切会让轮廓瞬变、等完全覆盖再切又违反 §7（采样帧
+/// 未揭示区里 mesh 还活着，ipad-s7 x546..570 实测 216≠246）。以「前
+/// 沿扫过书面宽度的 15%→45%」为窗口把 mesh 连续淡到 0，反向同窗倒
+/// 放；spread-mid 采样卡中心 50% 时 mesh 已归零，未揭示区=底色不受影响。
+pub fn mesh_overlap_alpha(rect: Rect, p: f32, dir: f32, span: (f32, f32, f32, f32)) -> f32 {
+    if p <= 0.0005 {
+        return 1.;
+    }
+    let y = (span.2 + span.3) / 2.;
+    let width = (span.1 - span.0).max(1.);
+    let crossed = if dir < 0. {
+        span.1 - spread_front(rect, p, dir, y)
+    } else {
+        spread_front(rect, p, dir, y) - span.0
+    };
+    let frac = (crossed / width - 0.15) / 0.30;
+    1. - motion::smooth(frac.clamp(0., 1.))
 }
 
 /// Draws `draw` once per staircase clip band, shifted by the incoming-plane
@@ -2215,5 +2310,31 @@ mod tests {
         let (chars, top) = spine_rows("长标题", 20.);
         assert!(chars.len() >= 1 && top >= 4. - 0.001);
         assert!(top + chars.len() as f32 * 11. <= 20. + 1., "tiny face clamped");
+    }
+
+    #[test]
+    fn mesh_overlap_alpha_respects_the_overlap_window() {
+        // R1f 窗口钉：p=0 时 mesh 全显；副本未进入书面（crossed<15%宽）
+        // 仍全显；扫到书面 45% 宽后归零；中段单调过渡。spread-mid 的
+        // 采样点是卡中心 50%——越过窗口上限，mesh 必已淡出，§7 不受影响。
+        let rect = Rect::from_min_size(pos2(0., 24.), vec2(820., 1136.));
+        let span = (240., 538., 230., 680.);
+        assert!((mesh_overlap_alpha(rect, 0., 1., span) - 1.).abs() < 1e-6);
+        let alpha_at = |p: f32| mesh_overlap_alpha(rect, p, 1., span);
+        let first_faded = (1..=100)
+            .map(|i| i as f32 / 100.)
+            .find(|&p| alpha_at(p) < 0.999)
+            .expect("alpha never drops");
+        let first_zero = (1..=100)
+            .map(|i| i as f32 / 100.)
+            .find(|&p| alpha_at(p) < 0.001)
+            .expect("alpha never reaches zero");
+        assert!(first_faded < first_zero, "monotone fade window {first_faded}..{first_zero}");
+        // 窗口宽度量级：前沿跨越书面宽 30% 对应 ~0.1 的 p 区间（不苛求
+        // 精确端点，防呆挡住「立即隐藏」或「永不隐藏」回归）。
+        assert!(first_zero - first_faded > 0.01 && first_zero - first_faded < 0.5);
+        // 反向同一窗口倒放：dir=-1 时 p 越小副本越满，alpha 越小。
+        assert!(mesh_overlap_alpha(rect, 1., -1., span) < 0.001);
+        assert!(mesh_overlap_alpha(rect, 0.05, -1., span) > 0.999);
     }
 }

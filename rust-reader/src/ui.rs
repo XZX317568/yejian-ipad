@@ -2781,17 +2781,22 @@ impl ReaderApp {
                 };
                 let t = ((now - flight.started) / duration).clamp(0., 1.) as f32;
                 let progress = if flight.returning { 1. - t } else { t };
-                // 摊开分工：斜扫 banded copy 揭示封面期间，飞行 mesh 隐藏。
-                // 否则 mesh 会盖住整副 banded 副本，斜扫只能露出左侧一条
-                // 位移残影——spec §7 的"未揭示区=底色"断言也无处可采样。
-                // forward 时 spread>0 即隐藏（banded 副本在卡牌处补位）；
-                // R1d 返架连续性：returning 与 forward 同一分工——反向扫
-                // 收尽（spread→0）后 mesh 才接管并一直飞到落架。此前
-                // returning 反向要求 spread>=.999，导致 progress<.35 的
-                // 返程段 mesh 不画、banded 副本又在收拢消失，封面整段空帧、
-                // 末端由书架静止封面突然现身。
+                // R1f 所有权窗口：mesh 只在「斜扫副本实际完全盖住它的
+                // x 范围」时已经完全淡出——短重叠窗口连续过渡。时间轴
+                // 隐藏（spread>0 即隐）会让书在 t=.35..~.43 没有任何所有
+                // 者（A 档 frame 0117-0121 空白、返向 0408-0409 镜像）；
+                // 而等完全覆盖再硬切又违反 §7：采样帧未揭示区里 mesh
+                // 还活着。折中：前沿扫过书面 15%→45% 期间 mesh 连续淡到
+                // 0，反向同窗倒放；spread-mid（卡中心 50%）时早已归零。
                 let spread_p = motion::spread_progress(progress);
-                let show_mesh = spread_p <= 0.001;
+                let span = shelf::flight_mesh_span(flight.from, flight.to, progress);
+                let mesh_alpha = shelf::mesh_overlap_alpha(
+                    content,
+                    spread_p,
+                    crate::params::params().spread.dir,
+                    span,
+                );
+                let show_mesh = mesh_alpha > 0.003;
                 // R1e：旧 P2-4 邻书快照重绘整体移除——书架层已按真实远近
                 // 画过同一批静止邻书，快照再叠一层 alpha 只会把它们洗白
                 // （0424 左邻偏白、0425 落架突暗的直接成因）。邻书只画
@@ -2803,8 +2808,10 @@ impl ReaderApp {
                     .map(shelf::CoverMips::base)
                     .or_else(|| self.covers.get(&flight.id))
                 {
+                    let mut mesh_paint = ui.painter().clone();
+                    mesh_paint.multiply_opacity(mesh_alpha);
                     shelf::paint_flight(
-                        ui.painter(),
+                        &mesh_paint,
                         flight.from,
                         flight.to,
                         progress,
