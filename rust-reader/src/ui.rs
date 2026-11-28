@@ -32,6 +32,10 @@ struct Flight {
     returning: bool,
     from: Plane,
     to: Plane,
+    /// 起点封面的真实未投影尺寸：与 from 成对取自同一飞行快照
+    /// （书架端同一次 geometry 的 Volume.face_size），首帧网格与
+    /// 静止封面严格同几何，首尾不跳。
+    from_face: Vec2,
     foreground: Vec<shelf::Volume>,
     /// 起点书所在 lane：foreground 里 lane 更小的是"被遮挡的后景书"，
     /// 重绘时给半透明，让剪影完整但仍在飞行封面之下（P2-4）。
@@ -2078,15 +2082,22 @@ impl ReaderApp {
                     })
                 {
                     if !self.reduced && self.covers.contains_key(&self.cover_id(&id)) {
-                        let (started, source) = if let Some(out) = self
+                        // from 与 from_face 成对取自同一飞行快照：接力未飞完的
+                        // 正向飞行时用它的 from/from_face（同一斜面与尺寸），
+                        // 否则用当前槽位 volume 的 cover/face_size。
+                        let (started, source, source_face) = if let Some(out) = self
                             .flight
                             .as_ref()
                             .filter(|f| !f.returning && f.book_id == id)
                         {
                             let progress = ((now - out.started) / motion::OPEN).clamp(0., 1.);
-                            (now - (1. - progress) * motion::close_travel_seconds(), out.from)
+                            (
+                                now - (1. - progress) * motion::close_travel_seconds(),
+                                out.from,
+                                out.from_face,
+                            )
                         } else {
-                            (now, volume.cover)
+                            (now, volume.cover, volume.face_size)
                         };
                         self.flight = Some(Flight {
                             id: self.cover_id(&id),
@@ -2094,6 +2105,7 @@ impl ReaderApp {
                             started,
                             returning: true,
                             from: source,
+                            from_face: source_face,
                             to: Plane::rect(self.detail_cover_rect(area)),
                             foreground: shelf::foreground(&volumes, volume.lane, source),
                             origin_lane: volume.lane,
@@ -2798,6 +2810,7 @@ impl ReaderApp {
                         flight.to,
                         progress,
                         texture,
+                        flight.from_face,
                         self.dark,
                     );
                     if progress < 0.12 {
@@ -3919,6 +3932,7 @@ fn library_thumbnails(
                 started: now,
                 returning: false,
                 from: volume.cover,
+                from_face: volume.face_size,
                 to: Plane::rect(self.detail_cover_rect(self.shelf_viewport)),
                 foreground: shelf::foreground(volumes, volume.lane, volume.cover),
                 origin_lane: volume.lane,

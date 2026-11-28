@@ -10,23 +10,43 @@ pub struct Plane {
     pub origin: Pos2,
     pub horizontal: Vec2,
     pub vertical: Vec2,
+    /// 双线性扭曲项：P(u,v) = origin + horizontal·u + vertical·v + skew·u·v。
+    /// 透视缩放的封面/书脊不是仿射平行四边形：四条边各自线性插值时，
+    /// 右下角相对平行四边形的偏移就是 skew。仿射面的 skew = (0,0)。
+    pub skew: Vec2,
 }
 impl Plane {
     pub fn point(self, u: f32, v: f32) -> Pos2 {
-        self.origin + self.horizontal * u + self.vertical * v
+        self.origin + self.horizontal * u + self.vertical * v + self.skew * (u * v)
+    }
+    /// 四角（00, 10, 11, 01）构造双线性面：逆推 origin/轴/skew，
+    /// point 逐角精确通过原四边形顶点。
+    pub fn from_corners(c00: Pos2, c10: Pos2, c11: Pos2, c01: Pos2) -> Self {
+        let horizontal = c10 - c00;
+        let vertical = c01 - c00;
+        Self {
+            origin: c00,
+            horizontal,
+            vertical,
+            skew: c11 - c00 - horizontal - vertical,
+        }
     }
     pub fn rect(rect: Rect) -> Self {
         Self {
             origin: rect.min,
             horizontal: vec2(rect.width(), 0.),
             vertical: vec2(0., rect.height()),
+            skew: Vec2::ZERO,
         }
     }
     pub fn sub(self, left: f32, top: f32, width: f32, height: f32) -> Self {
+        // 双线性面片上的子矩形仍是双线性面片：基点 point(left, top)，
+        // 轴向缩进里带着交叉项的常驻贡献，skew 按两边长等比缩小。
         Self {
             origin: self.point(left, top),
-            horizontal: self.horizontal * width,
-            vertical: self.vertical * height,
+            horizontal: (self.horizontal + self.skew * top) * width,
+            vertical: (self.vertical + self.skew * left) * height,
+            skew: self.skew * (width * height),
         }
     }
     pub fn bounds(self) -> Rect {
@@ -38,9 +58,72 @@ impl Plane {
         ])
     }
     pub fn contains(self, p: Pos2) -> bool {
+        // 凸四边形命中：skew≠0 的面是双线性曲面，u/v 线性反解只在
+        // skew=0 时成立；改用四条边的同侧叉积判定。
+        if self.skew.length_sq() > 0.0001 {
+            let corners = [
+                self.origin,
+                self.point(1., 0.),
+                self.point(1., 1.),
+                self.point(0., 1.),
+            ];
+            // 凸性前置：四个顶点的连续转向必须同号且每条边非退化。
+            // 凹面/折叠面的"点同边"测试会误报命中（例如把右下角折进
+            // 内部的四边形，四条点边叉积可全同号），先证伪形状再测点。
+            let mut turn = 0f32;
+            for i in 0..4 {
+                let a = corners[i];
+                let b = corners[(i + 1) % 4];
+                let c = corners[(i + 2) % 4];
+                let ab = b - a;
+                let bc = c - b;
+                if ab.length() < 0.01 || bc.length() < 0.01 {
+                    return false;
+                }
+                let cross = ab.x * bc.y - ab.y * bc.x;
+                if cross.abs() < 0.001 {
+                    continue;
+                }
+                if turn == 0. {
+                    turn = cross.signum();
+                } else if cross.signum() != turn {
+                    return false;
+                }
+            }
+            if turn == 0. {
+                return false;
+            }
+            // 退化面（投影后近零面积/自交）不可命中。
+            let span = {
+                let a = corners[1] - corners[0];
+                let b = corners[3] - corners[0];
+                (a.x * b.y - a.y * b.x).abs()
+            };
+            if span <= 4. {
+                return false;
+            }
+            let mut sign = 0f32;
+            for i in 0..4 {
+                let a = corners[i];
+                let b = corners[(i + 1) % 4];
+                let edge = b - a;
+                let cross = edge.x * (p.y - a.y) - edge.y * (p.x - a.x);
+                if cross.abs() < 0.001 {
+                    continue;
+                }
+                if sign == 0. {
+                    sign = cross.signum();
+                } else if cross.signum() != sign {
+                    return false;
+                }
+            }
+            return sign != 0.;
+        }
         let d = p - self.origin;
         let determinant = self.horizontal.x * self.vertical.y - self.horizontal.y * self.vertical.x;
-        if determinant.abs() < 0.01 {
+        // 退化面（投影后近零面积的薄片，det<4pt² 即不足 2×2pt 的可点
+        // 目标）不可命中——与 skew 路径的 span 检查同一门槛。
+        if determinant.abs() < 4. {
             return false;
         }
         let u = (d.x * self.vertical.y - d.y * self.vertical.x) / determinant;
@@ -59,6 +142,9 @@ pub struct Volume {
     pub cap: [Pos2; 4],
     pub thickness: f32,
     pub height: f32,
+    /// 封面未投影的真实尺寸（points）：cover_uv 裁切、mip 选取与飞行首帧
+    /// 纸张网格都按它算，不再从投影后宽度按固定斜率反推。
+    pub face_size: Vec2,
     /// 有效比例 = 全局 shelf 比例 × 按槽位缩放，文字与装饰都按它排版。
     scale: f32,
     ink: f32,
@@ -87,6 +173,7 @@ impl Volume {
                 origin: self.cap[0],
                 horizontal: self.cap[1] - self.cap[0],
                 vertical: self.cap[3] - self.cap[0],
+                skew: Vec2::ZERO,
             }
             .contains(pos)
     }
@@ -129,11 +216,13 @@ pub fn detail_volume(card: Rect, morph: f32) -> Volume {
         origin,
         horizontal: vec2(spine, spine * 0.10),
         vertical: vec2(0., height),
+        skew: Vec2::ZERO,
     };
     let face = Plane {
         origin: front.point(1., 0.),
         horizontal: vec2(face_x, cover_b * DETAIL_DEPTH_Y * morph),
         vertical: vec2(0., height),
+        skew: Vec2::ZERO,
     };
     Volume {
         lane: 0,
@@ -151,6 +240,7 @@ pub fn detail_volume(card: Rect, morph: f32) -> Volume {
         ],
         thickness: spine,
         height,
+        face_size: detail_face(face.sub(0.042, 0.048, 0.916, 0.894)),
         // 书脊文字排版基准：scale·14 ≈ 完整书脊宽（同书架排版公式）。
         scale: (cover_b * 0.04 / 14.).max(0.5),
         ink: 1.,
@@ -394,23 +484,27 @@ pub fn geometry_wide(
                 origin,
                 horizontal: vec2(spine_b, spine_b * 0.10) * squeeze,
                 vertical: vec2(0., height_b),
+                skew: Vec2::ZERO,
             };
             let face = Plane {
                 origin: front.point(1., 0.),
                 horizontal: vec2(cover_b * 0.66, cover_b * -0.30) * squeeze,
                 vertical: vec2(0., height_b),
+                skew: Vec2::ZERO,
             };
+            let cover_plane = face.sub(
+                10. * scale / cover,
+                30. * scale / height,
+                1. - 20. * scale / cover,
+                1. - 54. * scale / height,
+            );
             let volume = Volume {
                 lane,
                 index: lane.rem_euclid(count as i32) as usize,
                 front,
                 face,
-                cover: face.sub(
-                    10. * scale / cover,
-                    30. * scale / height,
-                    1. - 20. * scale / cover,
-                    1. - 54. * scale / height,
-                ),
+                face_size: shelf_face(cover_plane),
+                cover: cover_plane,
                 cap: [
                     origin,
                     front.point(1., 0.),
@@ -1067,11 +1161,13 @@ fn paint_body(
         origin: volume.face.origin,
         horizontal: vec2(0.66, -0.30) * scale * squeeze,
         vertical: Vec2::Y * scale,
+        skew: Vec2::ZERO,
     };
     let spine_unit = Plane {
         origin: volume.front.origin,
         horizontal: vec2(1., 0.10) * scale * squeeze,
         vertical: Vec2::Y * scale,
+        skew: Vec2::ZERO,
     };
     let ink = if dark {
         Color32::from_gray(238)
@@ -1299,6 +1395,7 @@ pub fn paint_flight(
     to: Plane,
     t: f32,
     texture: &TextureHandle,
+    from_face: Vec2,
     dark: bool,
 ) {
     let (start, end) = (from.bounds(), to.bounds());
@@ -1314,7 +1411,9 @@ pub fn paint_flight(
         * (travel * std::f32::consts::PI).sin();
     let center = start.center().lerp(end.center(), travel) - vec2(0., arc + lift);
     let bounds = start.size() + (end.size() - start.size()) * travel;
-    let face = shelf_face(from) + (end.size() - shelf_face(from)) * travel;
+    // 真实封面尺寸随飞行向落位卡尺寸插值：书架端吃调用方传入的未投影
+    // face_size（与 Volume.face_size 同源），不再现场从投影宽度反推。
+    let face = from_face + (end.size() - from_face) * travel;
     // A two-layer soft drop shadow tracks the page: it fades in on takeoff
     // and dissolves as the paper lands into its resting shadow.
     let elevation = ((lift + arc) / 48.).clamp(0., 1.) * (1. - contact * 0.7);
@@ -1811,6 +1910,120 @@ mod tests {
             let s = depth_squeeze(i as f32 * 0.02);
             assert!(s <= prev && s >= 0.65, "monotone, floored at {i}");
             prev = s;
+        }
+    }
+
+    // ===== S1-R1a · Plane 双线性/凸四边形命中边界测试 =====
+
+    #[test]
+    fn plane_from_corners_round_trips_and_sub_stays_bilinear() {
+        // 四角透视梯形（参考 draw3DBook 的封面片）：h/v/skew 逆推后
+        // point 必须逐角精确回到原顶点。
+        let c00 = pos2(300., 200.);
+        let c10 = pos2(420., 218.);
+        let c11 = pos2(420., 452.);
+        let c01 = pos2(300., 430.);
+        let plane = Plane::from_corners(c00, c10, c11, c01);
+        for (u, v, want) in [
+            (0., 0., c00),
+            (1., 0., c10),
+            (1., 1., c11),
+            (0., 1., c01),
+        ] {
+            let got = plane.point(u, v);
+            assert!(got.distance(want) < 0.01, "({u},{v}) -> {got:?} want {want:?}");
+        }
+        assert!(plane.skew.y > 1., "skew carries the perspective slack: {:?}", plane.skew);
+        // sub(l,t,w,h) 的采样 == 母面片在 (l+w·u, t+h·v) 处的点：
+        // 子片仍是同一双线性曲面的一部分，接缝处不裂。
+        let sub = plane.sub(0.03, 0.02, 0.94, 0.96);
+        for (u, v) in [(0., 0.), (1., 0.), (1., 1.), (0., 1.), (0.5, 0.5), (0.25, 0.75)] {
+            let on_sub = sub.point(u, v);
+            let on_parent = plane.point(0.03 + 0.94 * u, 0.02 + 0.96 * v);
+            assert!(
+                on_sub.distance(on_parent) < 0.02,
+                "sub({u},{v}): {on_sub:?} vs parent {on_parent:?}"
+            );
+        }
+        // affine 平面 sub 退化为旧公式（skew=0 平行四边形）。
+        let flat = Plane::rect(Rect::from_min_size(pos2(10., 20.), vec2(100., 200.)));
+        let s = flat.sub(0.1, 0.2, 0.5, 0.4);
+        assert!((s.point(0., 0.).x - 20.).abs() < 0.01);
+        assert!((s.point(0., 0.).y - 60.).abs() < 0.01);
+        assert!(s.skew.length() < 0.001);
+    }
+
+    #[test]
+    fn skewed_hit_is_convex_and_degenerate_faces_never_hit() {
+        // 透视梯形：上边在 x=150 处 y≈107.5，下边 y≈312.5。
+        let plane = Plane::from_corners(
+            pos2(100., 100.),
+            pos2(200., 115.),
+            pos2(200., 305.),
+            pos2(100., 320.),
+        );
+        assert!(plane.contains(plane.point(0.5, 0.5)));
+        assert!(plane.contains(pos2(150., 205.)));
+        assert!(plane.contains(pos2(150., 110.)), "inside below the slanted top");
+        assert!(!plane.contains(pos2(150., 105.)), "above the slanted top edge");
+        assert!(!plane.contains(pos2(150., 315.)), "below the slanted bottom edge");
+        assert!(!plane.contains(pos2(95., 205.)), "left of the quad");
+        assert!(!plane.contains(pos2(202., 205.)), "right of the quad");
+        // 退化面：投影压扁到近零面积的薄片不可命中。
+        let sliver = Plane::from_corners(
+            pos2(0., 100.),
+            pos2(100., 100.),
+            pos2(100., 100.001),
+            pos2(0., 100.001),
+        );
+        assert!(!sliver.contains(pos2(50., 100.0005)), "degenerate sliver must not hit");
+        let dot = Plane::from_corners(pos2(5., 5.), pos2(5., 5.), pos2(5., 5.), pos2(5., 5.));
+        assert!(!dot.contains(pos2(5., 5.)));
+        // 凹面反例（评审给出）：右下角折进内部的 dart——四条点边叉积
+        // 可以全同号，但顶点转向翻转，必须不命中凹腔内的点。
+        let dart = Plane::from_corners(pos2(0., 0.), pos2(4., 0.), pos2(1., 1.), pos2(0., 4.));
+        assert!(!dart.contains(pos2(0.5, 0.5)), "concave dart cavity must not hit");
+        assert!(!dart.contains(pos2(0.9, 0.9)));
+        // 折叠面（顶点顺序绕回自身）同样拒绝。
+        let bowtie = Plane::from_corners(pos2(0., 0.), pos2(4., 4.), pos2(0., 4.), pos2(4., 0.));
+        assert!(!bowtie.contains(pos2(2., 2.)), "self-intersecting quad must not hit");
+        // 短边退化：有一条边近零长的面不可命中。
+        let stub = Plane::from_corners(pos2(0., 0.), pos2(0.005, 0.), pos2(4., 4.), pos2(0., 4.));
+        assert!(!stub.contains(pos2(1., 2.)), "near-zero edge must not hit");
+    }
+
+    #[test]
+    fn affine_hit_is_unchanged_for_zero_skew_planes() {
+        // skew=0 的既有仿射路径行为不变：矩形内命中、外不命中。
+        let rect = Plane::rect(Rect::from_min_size(pos2(10., 10.), vec2(100., 50.)));
+        assert!(rect.contains(pos2(60., 35.)));
+        assert!(!rect.contains(pos2(120., 35.)));
+        // 斜轴测的 affine 封面（skew 为零、轴不正交）保持线性反解命中。
+        let oblique = Plane {
+            origin: pos2(0., 0.),
+            horizontal: vec2(66., -30.),
+            vertical: vec2(0., 100.),
+            skew: Vec2::ZERO,
+        };
+        assert!(oblique.contains(oblique.point(0.5, 0.5)));
+        assert!(!oblique.contains(pos2(-20., -20.)));
+    }
+
+    #[test]
+    fn flight_face_size_matches_the_resting_cover_pipeline() {
+        // 数据管线不变量：Volume.face_size 与旧 paint 侧 shelf_face(cover)
+        // 反推同值——飞行首帧网格与静止封面同源，接力往返不跳。
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(740., 560.));
+        let volumes = geometry_wide(rect, 9, 2., 1., false);
+        for v in &volumes {
+            let legacy = shelf_face(v.cover);
+            assert!(
+                (v.face_size.x - legacy.x).abs() < 0.01 && (v.face_size.y - legacy.y).abs() < 0.01,
+                "lane {} face_size {:?} vs legacy {:?}",
+                v.lane,
+                v.face_size,
+                legacy
+            );
         }
     }
 }
