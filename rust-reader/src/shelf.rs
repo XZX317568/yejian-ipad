@@ -68,8 +68,7 @@ pub struct Volume {
     /// 只作用于非焦点、非飞行书：焦点槽位与 detail/fly 形态固定为 1。
     fade: f32,
     lift: f32,
-    distance: f32,
-    floor: Pos2,
+    pub distance: f32,
 }
 impl Volume {
     pub fn bounds(&self) -> Rect {
@@ -159,7 +158,6 @@ pub fn detail_volume(card: Rect, morph: f32) -> Volume {
         fade: 1.,
         lift: 0.,
         distance: 0.,
-        floor: pos2(origin.x, card.bottom()),
     }
 }
 
@@ -387,11 +385,6 @@ pub fn geometry_wide(
             let height_b = height * shrink;
             let center_x = start_x + distance * pitch + footprint / 2.;
             let footprint_b = footprint * shrink;
-            // floor 沿用原语义：槽位锚点（不含 pull），阴影画在书"应停靠"的位置。
-            let floor = pos2(
-                center_x - footprint_b / 2.,
-                area.top() + v_pad + base_y + height + rail_y,
-            );
             let origin = pos2(
                 center_x - footprint_b / 2. - pull * 0.66,
                 area.top() + v_pad + base_y + pull * 0.30 - height_b * 0.60 * lift + rail_y + load,
@@ -432,7 +425,6 @@ pub fn geometry_wide(
                 fade: 1.,
                 lift,
                 distance,
-                floor,
             };
             // 焦点槽位不渐隐（|distance|<=0.5）：书群居中时焦点书永远在
             // 带内，但拖飞/归位途中 focus 未取整时仍按"焦点书"对待，且
@@ -494,6 +486,98 @@ fn gradient(p: &Painter, points: &[Pos2], direction: Vec2, first: Color32, last:
 pub fn paint_floor(p: &Painter, volumes: &[Volume], dark: bool) {
     for volume in volumes {
         paint_floor_one(p, volume, dark);
+    }
+}
+
+fn radial_glow(p: &Painter, center: Pos2, rx: f32, ry: f32, rgb: [u8; 3], center_a: f32, mid_a: f32) {
+    let color = |a: f32| Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], (a * 255.).round() as u8);
+    const SEGMENTS: u32 = 32;
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(center, color(center_a));
+    for ring in 0..2 {
+        let (scale, tint) = if ring == 0 { (0.45, color(mid_a)) } else { (1.0, Color32::TRANSPARENT) };
+        for i in 0..SEGMENTS {
+            let angle = i as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+            mesh.colored_vertex(center + vec2(rx * scale * angle.cos(), ry * scale * angle.sin()), tint);
+        }
+    }
+    for i in 0..SEGMENTS {
+        let j = (i + 1) % SEGMENTS;
+        mesh.indices.extend([0, 1 + i, 1 + j]);
+        let (ii, ij, oi, oj) = (1 + i, 1 + j, 1 + SEGMENTS + i, 1 + SEGMENTS + j);
+        mesh.indices.extend([ii, oi, oj, ii, oj, ij]);
+    }
+    p.add(Shape::mesh(mesh));
+}
+
+fn vertical_gradient_rect(p: &Painter, rect: Rect, top: Color32, bottom: Color32) {
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(rect.left_top(), top);
+    mesh.colored_vertex(rect.right_top(), top);
+    mesh.colored_vertex(rect.right_bottom(), bottom);
+    mesh.colored_vertex(rect.left_bottom(), bottom);
+    mesh.indices.extend([0, 1, 2, 0, 2, 3]);
+    p.add(Shape::mesh(mesh));
+}
+
+fn vertical_fade_rect(p: &Painter, rect: Rect, rgb: [u8; 3], alpha: u8) {
+    let top = Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], alpha);
+    vertical_gradient_rect(p, rect, top, Color32::TRANSPARENT);
+}
+
+/// Gallery staging behind the shelf: pale sunlit hinoki in light mode; a
+/// 2700K spotlight over brushed walnut in dark mode, both keyed by cover pixels.
+pub fn paint_stage_atmosphere(bg: &Painter, p: &Painter, area: Rect, volumes: &[Volume], aura: [u8; 3], dark: bool) {
+    if volumes.is_empty() { return; }
+    let focus = volumes.iter().min_by(|a, b| a.distance.abs().total_cmp(&b.distance.abs()));
+    let focus_x = focus.map(|volume| volume.bounds().center().x).unwrap_or(area.center().x);
+    let resting_ledge_y = volumes.iter()
+        .filter(|volume| volume.distance.abs() >= 0.6 && volume.distance.abs() <= 2.5)
+        .map(|volume| volume.front.point(0., 1.).y)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let raw_ledge_y = if resting_ledge_y.is_finite() {
+        resting_ledge_y
+    } else {
+        volumes.iter().map(|volume| volume.front.point(0., 1.).y).fold(f32::NEG_INFINITY, f32::max)
+    };
+    if !raw_ledge_y.is_finite() { return; }
+    let min_y = area.top() + area.height() * 0.55;
+    let ledge_y = raw_ledge_y.clamp(min_y, (area.bottom() - 22.).max(min_y));
+    let ledge_bottom = (ledge_y + 12.).min(area.bottom() - 2.).max(ledge_y - 8.);
+    let ledge_rect = Rect::from_min_max(
+        pos2(area.left() + area.width() * 0.03, ledge_y - 10.),
+        pos2(area.right() - area.width() * 0.03, ledge_bottom),
+    );
+    if dark {
+        radial_glow(bg, pos2(focus_x, ledge_y - area.height() * 0.34), (area.width() * 0.44).max(180.), (area.height() * 0.46).max(150.), aura, 0.30, 0.12);
+        radial_glow(bg, pos2(focus_x, area.top() + 8.), (area.width() * 0.32).max(140.), (area.height() * 0.38).max(130.), [255, 226, 184], 0.14, 0.05);
+        p.rect_filled(ledge_rect, 4., Color32::from_rgb(24, 21, 18));
+        vertical_gradient_rect(p, ledge_rect, Color32::from_rgb(32, 28, 24), Color32::from_rgb(15, 13, 11));
+        let clipped = p.with_clip_rect(ledge_rect);
+        radial_glow(&clipped, pos2(focus_x, ledge_rect.top() + 6.), (area.width() * 0.30).max(110.), 16., aura, 0.32, 0.10);
+        p.line_segment(
+            [ledge_rect.left_top(), ledge_rect.right_top()],
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(aura[0], aura[1], aura[2], 68)),
+        );
+    } else {
+        radial_glow(bg, pos2(focus_x, ledge_y - area.height() * 0.32), (area.width() * 0.40).max(160.), (area.height() * 0.42).max(140.), aura, 0.11, 0.04);
+        radial_glow(bg, pos2(area.right() - area.width() * 0.22, area.top() + 24.), (area.width() * 0.45).max(180.), (area.height() * 0.40).max(140.), [255, 248, 232], 0.24, 0.08);
+        vertical_fade_rect(p, Rect::from_min_max(
+            pos2(ledge_rect.left() + 8., ledge_rect.bottom()),
+            pos2(ledge_rect.right() - 8., ledge_rect.bottom() + 18.),
+        ), [68, 50, 28], 36);
+        p.rect_filled(ledge_rect, 4., Color32::from_rgb(230, 217, 194));
+        vertical_gradient_rect(p, ledge_rect, Color32::from_rgb(236, 225, 206), Color32::from_rgb(223, 208, 183));
+        let lip_top = ledge_rect.top() + ledge_rect.height() * 0.60;
+        p.rect_filled(Rect::from_min_max(pos2(ledge_rect.left(), lip_top), ledge_rect.max), 0., Color32::from_rgb(206, 189, 163));
+        for v in [0.30, 0.48, 0.78] {
+            let y = ledge_rect.top() + ledge_rect.height() * v;
+            p.line_segment(
+                [pos2(ledge_rect.left() + 18., y), pos2(ledge_rect.right() - 18., y)],
+                Stroke::new(0.7, Color32::from_rgba_unmultiplied(164, 138, 102, 24)),
+            );
+        }
+        p.line_segment([ledge_rect.left_top(), ledge_rect.right_top()], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 252, 245, 185)));
     }
 }
 
@@ -608,20 +692,78 @@ fn cover_uv(texture: &TextureHandle, face: Vec2) -> Rect {
 // GPU mip generation would need a custom blit pipeline inside the vendored
 // renderer; the lightweight stand-in is a CPU mip chain uploaded as extra
 // textures, with the level picked per paint from the projected footprint.
+/// Extract a luminous ambient accent from real cover pixels. Saturated,
+/// mid-luminance pixels dominate; near-black linework and white paper only
+/// contribute a small baseline so the result tracks illustration color.
+pub fn extract_aura(image: &ColorImage) -> [u8; 3] {
+    let mut n = 0u32;
+    let mut avg = [0f32; 3];
+    let mut sum = [0f32; 3];
+    let mut w_sum = 0f32;
+    for pixel in &image.pixels {
+        if pixel.a() < 128 {
+            continue;
+        }
+        n += 1;
+        let rgb = [pixel.r() as f32, pixel.g() as f32, pixel.b() as f32];
+        for i in 0..3 {
+            avg[i] += rgb[i];
+        }
+        let max = rgb[0].max(rgb[1]).max(rgb[2]);
+        let min = rgb[0].min(rgb[1]).min(rgb[2]);
+        let sat = if max > 0. { (max - min) / max } else { 0. };
+        let lum = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255.;
+        let lum_w = (1. - (lum - 0.50).abs() * 1.6).max(0.05);
+        let w = (sat * sat * 3.0 + 0.06) * lum_w;
+        for i in 0..3 {
+            sum[i] += rgb[i] * w;
+        }
+        w_sum += w;
+    }
+    let mut rgb = if w_sum > 0.01 {
+        [sum[0] / w_sum, sum[1] / w_sum, sum[2] / w_sum]
+    } else if n > 0 {
+        [avg[0] / n as f32, avg[1] / n as f32, avg[2] / n as f32]
+    } else {
+        [188., 136., 84.]
+    };
+    let peak = rgb[0].max(rgb[1]).max(rgb[2]).max(1.);
+    if peak < 175. {
+        let scale = 175. / peak;
+        rgb = [
+            (rgb[0] * scale).min(255.),
+            (rgb[1] * scale).min(255.),
+            (rgb[2] * scale).min(255.),
+        ];
+    }
+    [
+        rgb[0].round().clamp(0., 255.) as u8,
+        rgb[1].round().clamp(0., 255.) as u8,
+        rgb[2].round().clamp(0., 255.) as u8,
+    ]
+}
+
 /// Pre-scaled tiers of one cover: levels[i] is 1/2^i of the artwork.
 pub struct CoverMips {
     levels: Vec<TextureHandle>,
+    aura: [u8; 3],
 }
 impl CoverMips {
     /// [base, /2, /4, ...] textures for image; the base itself is always
     /// levels[0] so callers keep one lookup path for every paint.
     pub fn upload(ctx: &Context, name: &str, image: &ColorImage) -> Self {
-        let levels = cover_mip_tiers(image)
+        let tiers = cover_mip_tiers(image);
+        let aura = extract_aura(tiers.last().unwrap_or(image));
+        let levels = tiers
             .into_iter()
             .enumerate()
             .map(|(i, tier)| ctx.load_texture(format!("{name}-m{i}"), tier, TextureOptions::LINEAR))
             .collect();
-        Self { levels }
+        Self { levels, aura }
+    }
+    /// Pixel-sampled ambient accent computed once from the smallest tier.
+    pub fn aura(&self) -> [u8; 3] {
+        self.aura
     }
     /// GPU memory across every tier, for the cover cache byte budget.
     pub fn bytes(&self) -> usize {
@@ -954,7 +1096,7 @@ fn paint_body(
     // A hairline edge along the slanted paper and spine planes lets egui's
     // anti-aliased stroke hide the pixel stairs `Stroke::NONE` left behind.
     let edge_line = if dark {
-        Color32::from_gray(88).gamma_multiply(0.55)
+        Color32::from_rgb(76, 68, 58).gamma_multiply(0.50)
     } else {
         Color32::from_rgb(198, 190, 172).gamma_multiply(0.9)
     };
@@ -1345,6 +1487,20 @@ mod tests {
         // A small cover never produces a degenerate tier.
         let small = cover_mip_tiers(&ColorImage::filled([130, 180], Color32::WHITE));
         assert_eq!(small.len(), 2);
+    }
+    #[test]
+    fn extract_aura_tracks_vibrant_cover_color() {
+        let crimson = ColorImage::filled([64, 64], Color32::from_rgb(190, 28, 36));
+        let [r, g, b] = extract_aura(&crimson);
+        assert!(r > g && r > b, "crimson aura {r},{g},{b}");
+    }
+    #[test]
+    fn extract_aura_boosts_dark_covers_without_losing_hue() {
+        let blue = ColorImage::filled([64, 64], Color32::from_rgb(18, 30, 84));
+        let [r, g, b] = extract_aura(&blue);
+        let peak = r.max(g).max(b);
+        assert!(peak >= 170, "boosted peak {peak}");
+        assert!(b > r && b > g, "blue aura {r},{g},{b}");
     }
     #[test]
     fn halve_averages_premultiplied_and_stops_bleed() {

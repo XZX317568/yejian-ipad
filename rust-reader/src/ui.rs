@@ -274,6 +274,8 @@ pub struct ReaderApp {
     /// CPU mip tiers per cover (see `shelf::CoverMips`): the oblique shelf
     /// face picks a downscaled level instead of aliasing the full artwork.
     cover_mips: HashMap<String, shelf::CoverMips>,
+    aura_rgb: [f32; 3],
+    aura_anim: Option<(f64, [f32; 3], [f32; 3])>,
     cover_usage: HashMap<String, u64>,
     cover_clock: u64,
     visible_covers: HashSet<String>,
@@ -415,6 +417,8 @@ impl ReaderApp {
             flight: None,
             covers: HashMap::new(),
             cover_mips: HashMap::new(),
+            aura_rgb: [188., 136., 84.],
+            aura_anim: None,
             cover_usage: HashMap::new(),
             cover_clock: 0,
             visible_covers: HashSet::new(),
@@ -1286,6 +1290,50 @@ impl ReaderApp {
             .map(|link| link.book_id.clone())
             .unwrap_or_else(|| id.to_string())
     }
+    fn shelf_aura(&mut self, cover_id: &str, now: f64) -> [u8; 3] {
+        let mut live = self.aura_rgb;
+        if let Some((t0, from, to)) = self.aura_anim {
+            if now - t0 < 0.26 {
+                let t = motion::smooth(((now - t0) / 0.26) as f32);
+                live = [
+                    from[0] + (to[0] - from[0]) * t,
+                    from[1] + (to[1] - from[1]) * t,
+                    from[2] + (to[2] - from[2]) * t,
+                ];
+            } else {
+                live = to;
+                self.aura_rgb = to;
+                self.aura_anim = None;
+            }
+        }
+        if let Some(target) = self
+            .cover_mips
+            .get(cover_id)
+            .map(|mips| mips.aura().map(|channel| channel as f32))
+        {
+            let goal = self
+                .aura_anim
+                .map(|(_, _, to)| to)
+                .unwrap_or(self.aura_rgb);
+            let diff = (target[0] - goal[0]).abs()
+                + (target[1] - goal[1]).abs()
+                + (target[2] - goal[2]).abs();
+            if diff > 2.0 {
+                if self.reduced {
+                    self.aura_rgb = target;
+                    self.aura_anim = None;
+                    live = target;
+                } else {
+                    self.aura_anim = Some((now, live, target));
+                }
+            }
+        }
+        [
+            live[0].round().clamp(0., 255.) as u8,
+            live[1].round().clamp(0., 255.) as u8,
+            live[2].round().clamp(0., 255.) as u8,
+        ]
+    }
     fn reading_title(&self, book: &Book) -> String {
         self.chapter(&book.id)
             .map(|m| format!("{} · {}", m.manga_title, m.chapter_title))
@@ -1968,6 +2016,9 @@ impl ReaderApp {
             || self
                 .reader_options_at
                 .is_some_and(|t0| now - t0 < 0.16)
+            || self
+                .aura_anim
+                .is_some_and(|(t0, _, _)| now - t0 < 0.26)
             || (matches!(self.screen, Screen::Library)
                 && self.tab == Tab::Sources
                 && self.sources.is_animating(now))
@@ -3272,10 +3323,18 @@ impl ReaderApp {
         } else {
             shelf_area.top()
         };
+        let bg = ui.painter().with_clip_rect(area);
         let p = ui.painter().with_clip_rect(Rect::from_min_max(
             pos2(shelf_area.left(), clip_top),
             shelf_area.max,
         ));
+        let focus_cover = volumes
+            .iter()
+            .min_by(|a, b| a.distance.abs().total_cmp(&b.distance.abs()))
+            .map(|volume| self.cover_id(&books[volume.index].id))
+            .unwrap_or_default();
+        let aura = self.shelf_aura(&focus_cover, now);
+        shelf::paint_stage_atmosphere(&bg, &p, shelf_area, &volumes, aura, self.dark);
         shelf::paint_floor(&p, &volumes, self.dark);
         for volume in &volumes {
             let book = &books[volume.index];
