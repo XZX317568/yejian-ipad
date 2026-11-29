@@ -2608,7 +2608,7 @@ fn follows_pass(output: &Path, data: &Path) -> Result<()> {
         "follows": [{"source_id": "local.filter-acceptance", "manga_id": "follow-manga",
             "title": "追更样书", "snapshot": snapshot, "known": [], "fresh": [], "total": 0}]
     }))?)?;
-    let mut h = Harness::new(root, output.to_path_buf())?;
+    let mut h = Harness::new(root.clone(), output.to_path_buf())?;
     h.size = [834, 1194];
     h.wait(ReaderApp::ready)?;
     h.app.prepare_source_acceptance("browse")?;
@@ -2617,7 +2617,8 @@ fn follows_pass(output: &Path, data: &Path) -> Result<()> {
     h.frames(30)?;
     anyhow::ensure!(
         h.app.shelf_focus_book_title().as_deref() == Some("追更样书")
-            && h.app.shelf_focus_book_id().is_some_and(|id| id.starts_with("follow:")),
+            && h.app.shelf_focus_book_id().is_some_and(|id| id.starts_with("follow:"))
+            && h.app.shelf_book_count() == 1,
         "follows: the follow-only work is not on the shelf: {:?}",
         h.app.shelf_focus_book_title()
     );
@@ -2660,7 +2661,71 @@ fn follows_pass(output: &Path, data: &Path) -> Result<()> {
         h.texts.iter().any(|(text, _)| text == "第 2 话"),
         "follows: the followed work's chapter list did not load"
     );
-    println!("FOLLOWS: virtual entry -> detail -> source browser PASS");
+    // S2c: the source detail's shelf action is the only way a browsed work
+    // enters the unified shelf, and it survives restarts both ways.
+    h.click("source-detail-back")?;
+    // Opening the follow bypassed the results grid; reload the listing so the
+    // fixture entries actually exist before clicking one.
+    h.app.prepare_source_acceptance("browse")?;
+    h.wait(|app| app.source_browser_report()["busy"] == false)?;
+    h.frames(4)?;
+    anyhow::ensure!(
+        h.texts.iter().any(|(text, _)| text == "热门-第1页"),
+        "follows: the fixture listing did not load its entries"
+    );
+    h.click_text("热门-第1页")?;
+    h.wait(|app| app.source_browser_report()["busy"] == false)?;
+    h.frames(4)?;
+    anyhow::ensure!(
+        h.texts.iter().any(|(text, _)| text == "加入书架"),
+        "follows: an unfollowed work does not offer 加入书架"
+    );
+    h.click("nav-library")?;
+    h.frames(20)?;
+    anyhow::ensure!(h.app.shelf_book_count() == 1, "follows: browsing alone must not shelve the work");
+    h.click("nav-search")?;
+    h.frames(4)?;
+    h.click("source-detail-follow")?;
+    h.frames(8)?;
+    h.click("nav-library")?;
+    h.frames(30)?;
+    anyhow::ensure!(
+        h.app.shelf_book_count() == 2,
+        "follows: 加入书架 did not add the work: {} entries",
+        h.app.shelf_book_count()
+    );
+    // Restart: the entry persists, and removing it keeps every archive file.
+    eframe::App::on_exit(&mut h.app);
+    h.app = ReaderApp::new(root.clone(), h.ctx.clone());
+    h.wait(ReaderApp::ready)?;
+    h.frames(30)?;
+    anyhow::ensure!(h.app.shelf_book_count() == 2, "follows: the added work did not survive the restart");
+    h.app.prepare_source_acceptance("browse")?;
+    h.wait(ReaderApp::source_browser_ready)?;
+    h.frames(4)?;
+    h.click_text("热门-第1页")?;
+    h.wait(|app| app.source_browser_report()["busy"] == false)?;
+    h.frames(4)?;
+    anyhow::ensure!(
+        h.texts.iter().any(|(text, _)| text == "已在书架 · 移出"),
+        "follows: a shelved work does not offer 移出"
+    );
+    h.click("source-detail-follow")?;
+    h.frames(8)?;
+    h.click("nav-library")?;
+    h.frames(30)?;
+    anyhow::ensure!(h.app.shelf_book_count() == 1, "follows: 移出 did not remove the virtual entry");
+    let snapshots = std::fs::read_dir(root.join("download-work/snapshots"))?
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".manga"))
+        .count();
+    anyhow::ensure!(snapshots == 2, "follows: 移出 deleted snapshot archives: {snapshots} left");
+    let stored = std::fs::read(root.join("follows.json"))?;
+    anyhow::ensure!(
+        serde_json::from_slice::<serde_json::Value>(&stored)?["follows"].as_array().is_some_and(|f| f.len() == 1),
+        "follows: the store does not hold exactly the original seed follow"
+    );
+    println!("FOLLOWS: virtual entry -> detail -> source browser, add/remove shelf PASS");
     Ok(())
 }
 

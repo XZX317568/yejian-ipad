@@ -2808,10 +2808,31 @@ impl Sources {
 
     fn toggle_follow(&mut self, manga: &Manga) {
         let source = self.source_for(manga);
+        // A store the app cannot parse must never be overwritten: the corrupt
+        // follows.json stays on disk and the click changes nothing.
+        if let Err(error) = follows::load(&self.root) {
+            self.status = format!("追更列表损坏，操作已取消：{error:#}");
+            return;
+        }
+        let has_local = self
+            .library_chapters
+            .values()
+            .any(|metadata| metadata.source_id == source && metadata.manga_id == manga.key);
         if let Some(index) = self.follow_index(&source, &manga.key) {
-            self.follows.remove(index);
-            self.status = "已取消追更".into();
-            self.save_follows();
+            let removed = self.follows.remove(index);
+            match follows::save(&self.root, &self.follows) {
+                Ok(()) => {
+                    self.status = if has_local {
+                        "已取消追更，书架上的本地章节保留".into()
+                    } else {
+                        "已从书架移出".into()
+                    };
+                }
+                Err(error) => {
+                    self.follows.insert(index, removed);
+                    self.status = format!("保存失败，已恢复原状态，请重试：{error:#}");
+                }
+            }
             return;
         }
         let mut snapshot_manga = manga.clone();
@@ -2819,7 +2840,7 @@ impl Sources {
         let snapshot = match save_manga_snapshot(&self.root, &snapshot_manga) {
             Ok(key) => key,
             Err(error) => {
-                self.status = format!("无法保存漫画信息，未加入追更：{error:#}");
+                self.status = format!("无法保存漫画信息，未加入书架：{error:#}");
                 return;
             }
         };
@@ -2838,8 +2859,16 @@ impl Sources {
         follow.mark_seen(&keys);
         follow.checked_at = Some(follows::now());
         self.follows.insert(0, follow);
-        self.status = "已加入追更，有新章节会在书源页顶部提示".into();
-        self.save_follows();
+        if let Err(error) = follows::save(&self.root, &self.follows) {
+            self.follows.remove(0);
+            self.status = format!("保存失败，未加入书架，请重试：{error:#}");
+            return;
+        }
+        self.status = if has_local {
+            "已加入追更，有新章节会在书源页顶部提示".into()
+        } else {
+            "已加入书架，有新章节会在书源页顶部提示".into()
+        };
         // Fetches the cover right away; the chapter list is already known.
         self.check_follows(&[0], false);
     }
@@ -5721,6 +5750,10 @@ impl Sources {
         let (resume, started) = self.resume_chapter(&source, &manga, &ordered, &states);
         let resume_key = resume.as_ref().map(|chapter| chapter.key.clone());
         let followed = self.follow_index(&source, &manga.key).is_some();
+        let has_local = self
+            .library_chapters
+            .values()
+            .any(|metadata| metadata.source_id == source && metadata.manga_id == manga.key);
         let missing = self
             .chapters
             .iter()
@@ -5813,9 +5846,15 @@ impl Sources {
                     read = true;
                 }
                 let button = if followed {
-                    ui.add(bordered_action("已追更 · 取消追更", dark).min_size(vec2(0., 48.)))
-                } else {
+                    if has_local {
+                        ui.add(bordered_action("已追更 · 取消追更", dark).min_size(vec2(0., 48.)))
+                    } else {
+                        ui.add(bordered_action("已在书架 · 移出", dark).min_size(vec2(0., 48.)))
+                    }
+                } else if has_local {
                     ui.add(bordered_action("追更", dark).min_size(vec2(0., 48.)))
+                } else {
+                    ui.add(bordered_action("加入书架", dark).min_size(vec2(0., 48.)))
                 };
                 this.hitboxes
                     .insert("source-detail-follow".into(), button.rect);
@@ -7120,6 +7159,45 @@ mod tests {
         sources.toggle_follow(&book);
         assert!(sources.follows.is_empty());
         assert!(follows::load(root.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn toggle_follow_never_overwrites_a_corrupt_store() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("follows.json"), b"{corrupt").unwrap();
+        let mut sources = test_sources(root.path());
+        sources.selected_source = "source.a".into();
+        sources.toggle_follow(&manga("source.a", "m"));
+        assert!(sources.follows.is_empty(), "no in-memory change");
+        assert!(
+            follows::load(root.path()).is_err() && std::fs::read(root.path().join("follows.json")).unwrap() == b"{corrupt",
+            "the corrupt store must stay untouched"
+        );
+        assert!(sources.status.contains("损坏"), "the failure is visible: {}", sources.status);
+    }
+
+    #[test]
+    fn failed_saves_roll_back_the_toggle() {
+        let root = tempfile::tempdir().unwrap();
+        // A directory at the .tmp path makes every write fail while the
+        // intact store stays loadable.
+        std::fs::create_dir_all(root.path().join("follows.json.tmp")).unwrap();
+        let mut sources = test_sources(root.path());
+        sources.selected_source = "source.a".into();
+        let book = manga("source.a", "m");
+        sources.chapters = vec![Chapter { key: "c1".into(), ..Default::default() }];
+        sources.toggle_follow(&book);
+        assert!(sources.follows.is_empty(), "the failed add rolled back");
+        assert!(sources.status.contains("保存失败"), "the failure is visible: {}", sources.status);
+        assert!(follows::load(root.path()).unwrap().is_empty());
+        // The removal path rolls back the same way.
+        std::fs::remove_dir_all(root.path().join("follows.json.tmp")).unwrap();
+        sources.toggle_follow(&book);
+        assert_eq!(sources.follows.len(), 1);
+        std::fs::create_dir_all(root.path().join("follows.json.tmp")).unwrap();
+        sources.toggle_follow(&book);
+        assert_eq!(sources.follows.len(), 1, "the failed removal rolled back");
+        assert_eq!(follows::load(root.path()).unwrap().len(), 1);
     }
 
     #[test]
