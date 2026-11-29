@@ -670,6 +670,9 @@ impl ReaderApp {
             self.error = Some(e);
         }
     }
+    fn send_restore(&mut self, path: std::path::PathBuf) {
+        self.send(Command::Restore(path));
+    }
     fn setting(&mut self, key: &str, value: String) {
         self.send(Command::Setting(key.into(), value));
     }
@@ -1515,6 +1518,29 @@ impl ReaderApp {
                 Event::Library(books, links) => {
                     self.replace_links(links);
                     self.replace_books(books);
+                }
+                Event::RestoreOutcome {
+                    complete,
+                    message,
+                    new_works,
+                } => {
+                    let migration_error = if new_works.is_empty() {
+                        None
+                    } else {
+                        self.sources
+                            .migrate_library_follows(&new_works)
+                            .err()
+                            .map(|error| format!("{error:#}"))
+                    };
+                    // The restore summary and the shelf migration belong to
+                    // one outcome: neither overwrites the other.
+                    match (complete, migration_error) {
+                        (true, None) => self.pending_notice = Some(message),
+                        (false, None) => self.error = Some(message),
+                        (_, Some(error)) => {
+                            self.error = Some(format!("{message}\n恢复的作品未能全部加入书架：{error}"));
+                        }
+                    }
                 }
                 Event::Image {
                     id,
@@ -2588,7 +2614,7 @@ impl ReaderApp {
                         }
                         if batch.kind == yejian_platform::PickKind::Backup {
                             for file in batch.files {
-                                self.send(Command::Restore(file.path));
+                                self.send_restore(file.path);
                             }
                         } else {
                             self.import_files(batch.files.into_iter().map(|f| f.path).collect());
@@ -6761,7 +6787,7 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
             .add_filter("书库备份", &["zip", "json"])
             .pick_file()
         {
-            self.send(Command::Restore(path));
+            self.send_restore(path);
         }
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
@@ -7670,6 +7696,121 @@ mod tests {
         assert_eq!(follows[0].manga_id, "legacy");
         let _ = local_book;
     }
+    #[test]
+    fn restore_migrates_only_newly_linked_works() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = |dir: &std::path::Path, name: &str| {
+            let path = dir.join(name);
+            let mut png = std::io::Cursor::new(Vec::new());
+            let pixel = [name.as_bytes()[0], 75, 95];
+            image::RgbImage::from_pixel(4, 4, image::Rgb(pixel)).write_to(&mut png, image::ImageFormat::Png).unwrap();
+            let mut writer = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            writer.start_file(format!("{name}.png"), zip::write::SimpleFileOptions::default()).unwrap();
+            writer.write_all(png.get_ref()).unwrap();
+            writer.finish().unwrap();
+            path
+        };
+        let metadata = |source: &str, manga: &str, chapter: &str| ChapterMetadata {
+            source_id: source.into(), manga_id: manga.into(), manga_title: manga.into(),
+            chapter_id: chapter.into(), chapter_title: chapter.into(),
+            chapter_number: Some(1.), volume_number: None,
+        };
+        // Machine A: two same-named works on different sources plus the work
+        // machine B already downloads, then export with the migration marker.
+        let root_a = tmp.path().join("machine-a");
+        let library_a = yejian_core::Library::open(&root_a).unwrap();
+        for (file, source) in [("manga-a1.cbz", "source.a"), ("manga-a2.cbz", "source.b")] {
+            let book = library_a.import(&archive(tmp.path(), file)).unwrap();
+            library_a.link_chapter(&book.id, &metadata(source, "manga", "c1")).unwrap();
+        }
+        let shared = library_a.import(&archive(tmp.path(), "manga-shared.cbz")).unwrap();
+        library_a.link_chapter(&shared.id, &metadata("source.a", "shared", "c1")).unwrap();
+        library_a.set_setting("shelf-v5-migrated", "true").unwrap();
+        library_a.set_setting("theme", "dark").unwrap();
+        let backup = tmp.path().join("a.backup");
+        library_a.export_backup(&backup).unwrap();
+        drop(library_a);
+        // Machine B already downloads the same shared work and deliberately
+        // removed it from the shelf after its own migration.
+        let root_b = tmp.path().join("machine-b");
+        let library_b = yejian_core::Library::open(&root_b).unwrap();
+        let local = library_b.import(&archive(tmp.path(), "manga-local.cbz")).unwrap();
+        library_b.link_chapter(&local.id, &metadata("source.a", "shared", "c1")).unwrap();
+        library_b.set_setting("shelf-v5-migrated", "true").unwrap();
+        drop(library_b);
+        // One unrelated follow with fresh chapters survives the whole restore.
+        crate::follows::save(&root_b, &[crate::follows::Follow {
+            source_id: "source.c".into(),
+            manga_id: "elsewhere".into(),
+            title: "别处".into(),
+            snapshot: "seeded".into(),
+            fresh: vec!["c9".into()],
+            ..Default::default()
+        }]).unwrap();
+        let ctx = Context::default();
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(820., 1180.));
+        let pump = |app: &mut ReaderApp, frames: usize| {
+            for _ in 0..frames {
+                ctx.run_ui(RawInput { screen_rect: Some(area), ..Default::default() }, |ui| app.draw(ui))
+                    .drop_without_applying_deltas();
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        };
+        let mut app = ReaderApp::new(root_b.clone(), ctx.clone());
+        let started = std::time::Instant::now();
+        while !app.ready && started.elapsed() < std::time::Duration::from_secs(10) {
+            pump(&mut app, 1);
+        }
+        assert!(app.ready);
+        assert_eq!(crate::follows::load(&root_b).unwrap().len(), 1, "the deliberate removal survives startup");
+        // A chapter download finishing just before the restore must never be
+        // mistaken for a restored work: both commands queue in the same batch.
+        app.send(crate::worker::Command::ImportChapter {
+            task_id: "download-1".into(),
+            path: archive(tmp.path(), "manga-downloaded.cbz"),
+            metadata: metadata("source.a", "downloaded", "c1"),
+            read_page: None,
+        });
+        app.send_restore(backup.clone());
+        let deadline = std::time::Instant::now();
+        loop {
+            pump(&mut app, 1);
+            let follows = crate::follows::load(&root_b).unwrap();
+            if follows.len() == 3 || deadline.elapsed() > std::time::Duration::from_secs(15) { break; }
+        }
+        let follows = crate::follows::load(&root_b).unwrap();
+        assert_eq!(follows.len(), 3, "only the two backup-only works migrate: {follows:?}");
+        let mut pairs: Vec<(String, String)> = follows.iter().map(|f| (f.source_id.clone(), f.manga_id.clone())).collect();
+        pairs.sort();
+        assert_eq!(pairs, vec![
+            ("source.a".to_string(), "manga".to_string()),
+            ("source.b".to_string(), "manga".to_string()),
+            ("source.c".to_string(), "elsewhere".to_string()),
+        ], "same-named works on different sources each get one follow; shared and the queued download are never followed");
+        let seeded = follows.iter().find(|f| f.manga_id == "elsewhere").unwrap();
+        assert_eq!(seeded.fresh, vec!["c9".to_string()], "existing follows keep their fresh state");
+        // The restored books keep their normal local entries: nothing hides them.
+        assert_eq!(app.books.len(), 5, "restored archives plus the local download and the queued import stay visible");
+        // A repeated restore of the same backup never adds anything again.
+        app.send_restore(backup);
+        let deadline = std::time::Instant::now();
+        while deadline.elapsed() < std::time::Duration::from_secs(3) {
+            pump(&mut app, 1);
+        }
+        assert_eq!(crate::follows::load(&root_b).unwrap().len(), 3, "a repeated restore is a no-op");
+        // Restart keeps the shelf entries without any extra migration.
+        drop(app);
+        let mut reopened = ReaderApp::new(root_b.clone(), ctx.clone());
+        let deadline = std::time::Instant::now();
+        while !reopened.ready && deadline.elapsed() < std::time::Duration::from_secs(10) {
+            pump(&mut reopened, 1);
+        }
+        assert!(reopened.ready);
+        assert_eq!(crate::follows::load(&root_b).unwrap().len(), 3);
+        assert_eq!(reopened.shelf_books().len(), 6, "five archives plus the seeded follow's virtual entry");
+    }
+
     #[test]
     fn bookmarks_follow_chapters_and_vertical_anchor_across_restart() {
         let root = tempfile::tempdir().unwrap();

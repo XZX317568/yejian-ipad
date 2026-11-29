@@ -58,6 +58,14 @@ pub enum Event {
     Error(String),
     StartupError(String),
     BackupReady(PathBuf),
+    /// One restore's complete outcome: the formatted summary plus the works
+    /// first linked by this restore, so the UI can migrate them into follows
+    /// and report both in a single dispatch.
+    RestoreOutcome {
+        complete: bool,
+        message: String,
+        new_works: Vec<ChapterMetadata>,
+    },
     ChapterImported(String),
     ChapterImportFailed {
         id: String,
@@ -343,11 +351,29 @@ impl Worker {
                                 // fetching bytes, not during decoding.
                                 let _archive_guard = archive_access.write()
                                     .map_err(|_| anyhow::anyhow!("漫画档案锁已失效"))?;
+                                // Pairs already linked when this command runs;
+                                // imports queued ahead of the restore are
+                                // included, so only genuinely new works migrate.
+                                let before = library.list_chapter_links()?;
                                 let report = library.restore(&path)?;
+                                let links = library.list_chapter_links()?;
+                                // Works whose link first appears in this
+                                // restore become follows through the same
+                                // migration logic; anything linked before is
+                                // never re-followed.
+                                let mut new_works: Vec<ChapterMetadata> = Vec::new();
+                                for link in &links {
+                                    let pair = (link.metadata.source_id.clone(), link.metadata.manga_id.clone());
+                                    if !before.iter().any(|old| old.metadata.source_id == pair.0 && old.metadata.manga_id == pair.1)
+                                        && !new_works.iter().any(|m: &ChapterMetadata| m.source_id == pair.0 && m.manga_id == pair.1)
+                                    {
+                                        new_works.push(link.metadata.clone());
+                                    }
+                                }
                                 notify(Event::Ready(
                                     library.list_books("")?,
                                     read_settings(&library)?,
-                                    library.list_chapter_links()?,
+                                    links,
                                 ));
                                 let message = format!(
                                     "恢复完成：新增 {} 本，更新 {} 本，跳过 {} 本，失败 {} 本；章节关联未恢复 {} 条",
@@ -357,10 +383,10 @@ impl Worker {
                                     report.failed_count(),
                                     report.link_failures.len()
                                 );
-                                if report.is_fully_restored() {
-                                    notify(Event::Notice(message));
+                                let message = if report.is_fully_restored() {
+                                    message
                                 } else {
-                                    notify(Event::Error(format!(
+                                    format!(
                                         "{message}\n{}",
                                         report
                                             .skipped
@@ -374,8 +400,13 @@ impl Worker {
                                             ))
                                             .collect::<Vec<_>>()
                                             .join("\n")
-                                    )));
-                                }
+                                    )
+                                };
+                                notify(Event::RestoreOutcome {
+                                    complete: report.is_fully_restored(),
+                                    message,
+                                    new_works,
+                                });
                             }
                             #[cfg(test)]
                             Command::BlockLibrary { entered, release } => {
@@ -856,13 +887,22 @@ mod tests {
         // The unchanged reading state is intentionally counted as skipped;
         // consume and verify that summary instead of mistaking it for a
         // failed archive repair when the subsequent image result arrives.
-        match worker.rx.recv_timeout(timeout).unwrap() {
-            super::Event::Error(summary) => {
-                assert!(summary.contains("新增 0 本，更新 0 本，跳过 1 本，失败 0 本"));
-                assert!(summary.contains("章节关联未恢复 0 条"));
-                assert!(summary.contains("already present with the same reading state"));
+        loop {
+            match worker.rx.recv_timeout(timeout).unwrap() {
+                super::Event::RestoreOutcome {
+                    complete,
+                    message,
+                    new_works,
+                } => {
+                    assert!(!complete);
+                    assert!(message.contains("新增 0 本，更新 0 本，跳过 1 本，失败 0 本"));
+                    assert!(message.contains("章节关联未恢复 0 条"));
+                    assert!(message.contains("already present with the same reading state"));
+                    assert!(new_works.is_empty());
+                    break;
+                }
+                _ => panic!("expected the unchanged-reading-state restoration summary"),
             }
-            _ => panic!("expected the unchanged-reading-state restoration summary"),
         }
         assert!(
             book.archive_path.is_file(),

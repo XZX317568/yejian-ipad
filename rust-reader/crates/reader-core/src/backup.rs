@@ -501,7 +501,14 @@ impl Library {
 
             let mut connection = self.lock_db()?;
             let transaction = connection.transaction().context("start settings restore")?;
+            let mut settings_restored = 0;
             for (key, value) in &manifest.settings {
+                // The follow migration marker belongs to the machine that
+                // completed it; importing it would silently skip this
+                // device's own migration.
+                if key == "shelf-v5-migrated" {
+                    continue;
+                }
                 transaction
                     .execute(
                         "INSERT INTO settings(key, value) VALUES(?1, ?2)
@@ -509,9 +516,10 @@ impl Library {
                         params![key, value],
                     )
                     .context("restore setting")?;
+                settings_restored += 1;
             }
             transaction.commit().context("commit settings restore")?;
-            report.settings_restored = manifest.settings.len();
+            report.settings_restored = settings_restored;
             Ok(())
         })();
 

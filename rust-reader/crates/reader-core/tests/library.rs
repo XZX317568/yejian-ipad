@@ -375,6 +375,32 @@ fn backup_restores_books_progress_cover_and_settings() {
 }
 
 #[test]
+fn restore_never_imports_the_source_machine_migration_marker() {
+    let tmp = TempDir::new().unwrap();
+    let source_library = open(&tmp, "source");
+    let archive = tmp.path().join("Marked.cbz");
+    write_cbz(&archive, &[("1.png", sample_png([9, 9, 9]).as_slice())]);
+    source_library.import(&archive).unwrap();
+    source_library.set_setting("shelf-v5-migrated", "true").unwrap();
+    source_library.set_setting("theme", "dark").unwrap();
+    let backup = tmp.path().join("marked.backup");
+    source_library.export_backup(&backup).unwrap();
+
+    let target_library = open(&tmp, "target");
+    let restored = target_library.import_backup(&backup).unwrap();
+    assert_eq!(
+        restored.settings_restored, 1,
+        "only portable settings count as restored"
+    );
+    assert_eq!(target_library.get_setting("theme").unwrap().as_deref(), Some("dark"));
+    assert_eq!(
+        target_library.get_setting("shelf-v5-migrated").unwrap(),
+        None,
+        "the source machine's migration marker must never land on this device"
+    );
+}
+
+#[test]
 fn mangayomi_json_backup_migrates_local_archive_metadata() {
     let tmp = TempDir::new().unwrap();
     let library = open(&tmp, "library");
