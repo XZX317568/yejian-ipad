@@ -2792,7 +2792,26 @@ impl ReaderApp {
                 // 还活着。折中：前沿扫过书面 15%→45% 期间 mesh 连续淡到
                 // 0，反向同窗倒放；spread-mid（卡中心 50%）时早已归零。
                 let spread_p = motion::spread_progress(progress);
-                let span = shelf::flight_mesh_span(flight.from, flight.to, progress);
+                // S1-R3b 共享姿态：交叠窗口内 mesh 与扫入副本同四角同材质。
+                // 共享面 = detail_volume(card, morph).cover + spread_offset——
+                // 与 detail_ui 的 paint_spread 闭包同一出处（同 card、同
+                // smooth(spread) morph、同 band 平移），收敛在所有权窗口
+                // 开启前完成，0124 双影的 20pt 级差（travel/roll/纸深 +
+                // spread_offset）由收敛吸收，不靠 alpha 掩盖。
+                let end_pose = if spread_p > 0. {
+                    let card = self.detail_cover_rect(content);
+                    let (dx, dy) = motion::spread_offset(spread_p);
+                    let morph = motion::smooth(spread_p);
+                    let quad = shelf::detail_volume(card, morph)
+                        .cover
+                        .translate(vec2(dx, dy));
+                    let conv = shelf::spread_mesh_converge(spread_p);
+                    Some((quad, conv))
+                } else {
+                    None
+                };
+                let flight_frame = shelf::FlightFrame::new(flight.from, flight.to, progress);
+                let span = shelf::flight_mesh_span(&flight_frame, end_pose);
                 let mesh_alpha = shelf::mesh_overlap_alpha(
                     content,
                     spread_p,
@@ -2821,6 +2840,7 @@ impl ReaderApp {
                         texture,
                         flight.from_face,
                         self.dark,
+                        end_pose,
                     );
                 }
                 if t >= 1. {

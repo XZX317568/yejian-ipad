@@ -39,6 +39,13 @@ impl Plane {
             skew: Vec2::ZERO,
         }
     }
+    /// 平面整体平移：双线性结构不变，只有基点移动。
+    pub fn translate(self, d: Vec2) -> Self {
+        Self {
+            origin: self.origin + d,
+            ..self
+        }
+    }
     pub fn sub(self, left: f32, top: f32, width: f32, height: f32) -> Self {
         // 双线性面片上的子矩形仍是双线性面片：基点 point(left, top)，
         // 轴向缩进里带着交叉项的常驻贡献，skew 按两边长等比缩小。
@@ -1515,24 +1522,106 @@ pub fn flight_pose(start: Rect, end: Rect, t: f32) -> FlightPose {
     }
 }
 
+/// 交叠收敛曲线：斜扫起步到前沿触达书左缘（Air5 竖屏实测 spread≈.246
+/// 相交、15% 所有权窗口在 .287 才开）之前，把飞行姿态连续收敛到扫入
+/// 副本的共享姿态。收敛完成早于所有权窗口开，窗口内 mesh 四角与副本
+/// 逐点重合——fade 只是同一画面的 alpha 过渡，不存在两个位置的封面。
+pub fn spread_mesh_converge(spread: f32) -> f32 {
+    motion::smooth((spread / 0.12).clamp(0., 1.))
+}
+
+/// 飞行网格的显示材质尺寸（决定 UV 中心裁切，见 `cover_uv`）。
+/// 与姿态同一收敛时钟：conv 到位时裁切精确等于落位卡尺寸——交叠
+/// 窗口内 mesh 与扫入副本采样同一处纹理像素，「同 UV」不靠巧合。
+/// conv=0 时与原 travel 插值逐点相同。
+pub fn flight_face_size(from_face: Vec2, end_size: Vec2, travel: f32, conv: f32) -> Vec2 {
+    from_face + (end_size - from_face) * travel.max(conv)
+}
+
+/// 飞行网格的帧级采样器：bounds/pose（多次 cubic）与 roll 三角
+/// 每帧构一次——原先逐顶点重算，680+ 顶点/帧把同一份插值放大了
+/// 几百倍。`paint_flight`、`flight_mesh_span` 与单测共享同一构造，
+/// 几何单出处不变。
+pub struct FlightFrame {
+    from: Plane,
+    to: Plane,
+    start: Rect,
+    endr: Rect,
+    t: f32,
+    pub travel: f32,
+    pub contact: f32,
+    pub lift: f32,
+    pub arc: f32,
+    pub center: Pos2,
+    pub bounds: Vec2,
+    depart: f32,
+    roll_sin: f32,
+    roll_cos: f32,
+}
+
+impl FlightFrame {
+    pub fn new(from: Plane, to: Plane, t: f32) -> Self {
+        let (start, endr) = (from.bounds(), to.bounds());
+        let pose = flight_pose(start, endr, t);
+        let (roll_sin, roll_cos) = pose.roll.sin_cos();
+        Self {
+            from,
+            to,
+            start,
+            endr,
+            t,
+            travel: motion::travel(t),
+            contact: pose.contact,
+            lift: pose.lift,
+            arc: pose.arc,
+            center: pose.center,
+            bounds: pose.bounds,
+            depart: pose.depart,
+            roll_sin,
+            roll_cos,
+        }
+    }
+    /// 网格单个顶点的屏幕位置。`end` 给共享姿态（detail_volume(card,
+    /// morph).cover + spread_offset）与收敛系数 conv；conv≥1 直接落在
+    /// 共享面上（浮点直通，不经过 lerp 舍入），纸深按 (1-conv) 衰减，
+    /// 纸面在交接前摊平。
+    pub fn vertex(&self, u: f32, v: f32, end: Option<(Plane, f32)>) -> Pos2 {
+        let conv = end.map_or(0., |(_, c)| c);
+        if let Some((endp, _)) = end {
+            if conv >= 1. {
+                return endp.point(u, v);
+            }
+        }
+        let depth = motion::paper_depth(self.t, u, v) * (1. - conv);
+        let scale = 300. / (300. - depth);
+        let (uw, vw) = (0.5 + (u - 0.5) * scale, 0.5 + (v - 0.5) * scale);
+        let begin_uv = (self.from.point(uw, vw) - self.start.min) / self.start.size();
+        let flat = vec2(uw, vw);
+        let end_uv = (self.to.point(uw, vw) - self.endr.min) / self.endr.size();
+        let free = begin_uv + (flat - begin_uv) * self.depart;
+        let local = (free + (end_uv - free) * self.contact - Vec2::splat(0.5)) * self.bounds;
+        let (sin, cos) = (self.roll_sin, self.roll_cos);
+        let flight = self.center + vec2(local.x * cos - local.y * sin, local.x * sin + local.y * cos);
+        if let Some((endp, conv)) = end {
+            flight + (endp.point(u, v) - flight) * conv
+        } else {
+            flight
+        }
+    }
+    pub fn end_size(&self) -> Vec2 {
+        self.endr.size()
+    }
+}
+
 /// R1f：飞行 mesh 在当前 progress 的屏幕范围 `(min_x, max_x, min_y, max_y)`。
-/// 与 `paint_flight` 共享 `flight_pose`（travel/depart/contact/lift/arc/roll
-/// 单一出处），只取四角且纸深 warp 视为 0——所有权判定的几何底线：
-/// 端点准确，中段略小于实际隆起，偏保守不放大所有权窗口。
-pub fn flight_mesh_span(from: Plane, to: Plane, t: f32) -> (f32, f32, f32, f32) {
-    let (start, end) = (from.bounds(), to.bounds());
-    let pose = flight_pose(start, end, t);
-    let (depart, contact) = (pose.depart, pose.contact);
-    let (sin, cos) = pose.roll.sin_cos();
-    let (center, bounds) = (pose.center, pose.bounds);
-    let corner = |u: f32, v: f32| {
-        let begin_uv = (from.point(u, v) - start.min) / start.size();
-        let flat = vec2(u, v);
-        let end_uv = (to.point(u, v) - end.min) / end.size();
-        let free = begin_uv + (flat - begin_uv) * depart;
-        let local = (free + (end_uv - free) * contact - Vec2::splat(0.5)) * bounds;
-        center + vec2(local.x * cos - local.y * sin, local.x * sin + local.y * cos)
-    };
+/// 与 `paint_flight` 共享 `FlightFrame::vertex`（travel/depart/contact/
+/// lift/arc/roll/收敛单一出处），只取四角、含收敛后的纸深衰减——
+/// 交叠期四角精确落在共享面上，所有权窗口与实际绘制同源。
+pub fn flight_mesh_span(
+    frame: &FlightFrame,
+    end: Option<(Plane, f32)>,
+) -> (f32, f32, f32, f32) {
+    let corner = |u: f32, v: f32| frame.vertex(u, v, end);
     let pts = [corner(0., 0.), corner(1., 0.), corner(1., 1.), corner(0., 1.)];
     let (mut x0, mut x1, mut y0, mut y1) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
     for q in pts {
@@ -1545,6 +1634,10 @@ pub fn flight_mesh_span(from: Plane, to: Plane, t: f32) -> (f32, f32, f32, f32) 
 }
 
 /// A single GPU mesh peels, flies, and settles without rasterizing frames.
+/// `end`（S1-R3b）：扫入副本的共享姿态 detail_volume(card,morph).cover
+/// 加 spread_offset 平移、以及收敛系数 spread_mesh_converge(spread)。
+/// 收敛完成后 mesh 四角与副本逐点重合——交叠区只有一个姿态，副本在
+/// band 内覆画同一张封面无双重影，飞行阴影/纸深随收敛衰减归零。
 pub fn paint_flight(
     p: &Painter,
     from: Plane,
@@ -1553,24 +1646,22 @@ pub fn paint_flight(
     texture: &TextureHandle,
     from_face: Vec2,
     dark: bool,
+    end: Option<(Plane, f32)>,
 ) {
-    let (start, end) = (from.bounds(), to.bounds());
-    let travel = motion::travel(t);
+    let frame = FlightFrame::new(from, to, t);
     let shelf = crate::params::params().shelf.clone();
-    let pose = flight_pose(start, end, t);
-    let depart = pose.depart;
-    let contact = pose.contact;
-    let (sin, cos) = pose.roll.sin_cos();
-    let lift = pose.lift;
-    let arc = pose.arc;
-    let center = pose.center;
-    let bounds = pose.bounds;
+    let conv = end.map_or(0., |(_, c)| c);
+    let (lift, arc, center, bounds) = (frame.lift, frame.arc, frame.center, frame.bounds);
     // 真实封面尺寸随飞行向落位卡尺寸插值：书架端吃调用方传入的未投影
     // face_size（与 Volume.face_size 同源），不再现场从投影宽度反推。
-    let face = from_face + (end.size() - from_face) * travel;
+    // 材质尺寸随收敛同步到位：travel 在 t=.58 才饱和而收敛更早完成，
+    // 只按 travel 会让交叠窗口内 mesh 与副本裁切不同源——同一姿态下
+    // 采的是不同比例的图，双影换个形式回来。
+    let face = flight_face_size(from_face, frame.end_size(), frame.travel, conv);
     // A two-layer soft drop shadow tracks the page: it fades in on takeoff
-    // and dissolves as the paper lands into its resting shadow.
-    let elevation = ((lift + arc) / 48.).clamp(0., 1.) * (1. - contact * 0.7);
+    // and dissolves as the paper lands into its resting shadow. 交叠收敛
+    // 期间 (1-conv) 把它压到零——扫入副本的地影接管，不留双阴影。
+    let elevation = ((lift + arc) / 48.).clamp(0., 1.) * (1. - frame.contact * 0.7) * (1. - conv);
     if elevation > 0.001 {
         let ground = center + vec2(5., 7.) * elevation + vec2(0., (arc + lift) * 0.85);
         let radius = vec2(bounds.x * 0.55, bounds.y * 0.30) * (0.8 + 0.5 * elevation);
@@ -1590,24 +1681,16 @@ pub fn paint_flight(
     }
     let columns = shelf.columns.max(3) as u32;
     let rows = cover_rows(face);
-    let mut mesh = cover_mesh(texture, face, &rows, columns, |u, v| {
-        let scale = 300. / (300. - motion::paper_depth(t, u, v));
-        let (u, v) = (0.5 + (u - 0.5) * scale, 0.5 + (v - 0.5) * scale);
-        let begin_uv = (from.point(u, v) - start.min) / start.size();
-        let flat = vec2(u, v);
-        let end_uv = (to.point(u, v) - end.min) / end.size();
-        let free = begin_uv + (flat - begin_uv) * depart;
-        let local = (free + (end_uv - free) * contact - Vec2::splat(0.5)) * bounds;
-        center + vec2(local.x * cos - local.y * sin, local.x * sin + local.y * cos)
-    });
+    let mut mesh = cover_mesh(texture, face, &rows, columns, |u, v| frame.vertex(u, v, end));
     // Directional lighting from finite differences of the paper depth map:
-    // ripple highlights and crease shading at zero shader cost.
+    // ripple highlights and crease shading at zero shader cost. 纸深随
+    // 收敛衰减，高光/折痕在同一时钟归零，交接帧明暗不跳。
     for (i, vertex) in mesh.vertices.iter_mut().enumerate() {
         let v = rows[i / columns as usize];
         let inset = corner_inset(face, v);
         let u = inset + (1. - 2. * inset) * (i % columns as usize) as f32 / (columns - 1) as f32;
-        let depth = motion::paper_depth(t, u, v);
-        let shade = motion::paper_depth(t, u + 0.03, v + 0.03) - depth + depth / 28.;
+        let depth = motion::paper_depth(t, u, v) * (1. - conv);
+        let shade = (motion::paper_depth(t, u + 0.03, v + 0.03) - motion::paper_depth(t, u, v)) * (1. - conv) + depth / 28.;
         let brightness = (1. - shade * shelf.shade_gain).clamp(0.91, 1.04);
         let channel = (brightness * 255.).round().clamp(0., 255.) as u8;
         vertex.color = Color32::from_rgb(channel, channel, channel);
@@ -2437,6 +2520,66 @@ mod tests {
         // 反向同一窗口倒放：dir=-1 时 p 越小副本越满，alpha 越小。
         assert!(mesh_overlap_alpha(rect, 1., -1., span) < 0.001);
         assert!(mesh_overlap_alpha(rect, 0.05, -1., span) > 0.999);
+    }
+
+    #[test]
+    fn flight_mesh_converges_to_shared_spread_pose_before_ownership_window() {
+        // S1-R3b：交叠期 mesh 与扫入副本必须同一姿态——否则同一本书
+        // 两个位置两份阴影（A 档 frame-0124 双影，20pt 级差）。用真实
+        // 走线重建共享面：detail_volume(card, smooth(spread)).cover +
+        // spread_offset，收敛系数 spread_mesh_converge(spread)。
+        let card = Rect::from_min_size(pos2(262.5, 200.), vec2(295., 415.));
+        let end0 = detail_volume(card, 0.).cover;
+        // 书架端起点随意取一个斜面：只需确认收敛抹平任意出发姿态。
+        let volumes = geometry_wide(Rect::from_min_size(Pos2::ZERO, vec2(820., 1180.)), 5, 2., 1., false);
+        let from = volumes[2].cover;
+        for spread in [0.12, 0.2, 0.287, 0.5, 0.9] {
+            // spread .12 收敛即完成；窗口开（.287）及之后必然同构。
+            let morph = crate::motion::smooth(spread);
+            let (dx, dy) = crate::motion::spread_offset(spread);
+            let quad = detail_volume(card, morph).cover.translate(vec2(dx, dy));
+            let conv = spread_mesh_converge(spread);
+            let end = Some((quad, conv));
+            // 反解 progress：spread_progress 在窗口区间单调，用 t 近似
+            // 覆盖飞行末段（t .5/.7/.9 三个采样足够代表交叠期）。帧级
+            // 采样器每帧构一次，与绘制路径同一构造方式。
+            for t in [0.5, 0.7, 0.9] {
+                let frame = FlightFrame::new(from, end0, t);
+                for (u, v) in [(0., 0.), (1., 0.), (1., 1.), (0., 1.), (0.5, 0.3)] {
+                    let mesh_pt = frame.vertex(u, v, end);
+                    let shared = quad.point(u, v);
+                    assert!(
+                        mesh_pt.distance(shared) < 0.001,
+                        "corner ({u},{v}) spread={spread} t={t} diverges by {}",
+                        mesh_pt.distance(shared)
+                    );
+                }
+            }
+        }
+        // conv=0 时保持原飞行插值：首帧四角不得落在共享面上（非平凡性，
+        // 防止「恒等直通」让上面的断言失去意义）。
+        let spread = 0.001;
+        let morph = crate::motion::smooth(spread);
+        let (dx, dy) = crate::motion::spread_offset(spread);
+        let quad = detail_volume(card, morph).cover.translate(vec2(dx, dy));
+        let conv = spread_mesh_converge(spread);
+        assert!(conv < 0.01, "convergence must be ~0 before sweep starts");
+        let mesh_pt = FlightFrame::new(from, end0, 0.5).vertex(0.5, 0.5, Some((quad, conv)));
+        assert!(
+            mesh_pt.distance(quad.point(0.5, 0.5)) > 2.,
+            "unconverged mesh should still be mid-flight"
+        );
+        // 材质尺寸同一收敛时钟：conv=1 时裁切精确等于落位卡尺寸（detail
+        // 副本的 face_size 恒为 card 尺寸，detail_volume 单测已钉），
+        // conv=0 回到原 travel 插值。
+        let card_size = card.size();
+        let shelf_face = volumes[2].face_size;
+        let exact = flight_face_size(shelf_face, card_size, 0.4, 1.);
+        assert!((exact.x - card_size.x).abs() < 1e-4 && (exact.y - card_size.y).abs() < 1e-4,
+            "converged material size must equal landing card");
+        let free = flight_face_size(shelf_face, card_size, 0.4, 0.);
+        let legacy = shelf_face + (card_size - shelf_face) * 0.4;
+        assert!((free - legacy).length() < 1e-4, "unconverged material size follows travel");
     }
 
     #[test]
