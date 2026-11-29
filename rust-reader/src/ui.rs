@@ -2105,7 +2105,7 @@ impl ReaderApp {
                             returning: true,
                             from: source,
                             from_face: source_face,
-                            to: Plane::rect(self.detail_cover_rect(area)),
+                            to: shelf::detail_volume(self.detail_cover_rect(area), 0.).cover,
                             clip: shelf_area,
                         });
                     }
@@ -3917,7 +3917,7 @@ fn library_thumbnails(
                 returning: false,
                 from: volume.cover,
                 from_face: volume.face_size,
-                to: Plane::rect(self.detail_cover_rect(self.shelf_viewport)),
+                to: shelf::detail_volume(self.detail_cover_rect(self.shelf_viewport), 0.).cover,
                 clip: self.shelf_area(area),
             });
         }
@@ -3990,7 +3990,7 @@ fn library_thumbnails(
                     mips,
                     texture,
                     volume.cover,
-                    shelf::detail_face(volume.cover),
+                    volume.face_size,
                     ppp,
                 );
                 shelf::paint_detail_volume(p, &volume, &title_str, texture, dark);
@@ -7215,6 +7215,14 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
     pub fn page_loaded(&self) -> bool {
         match &self.screen {
             Screen::Reader(id) => self.pages.contains_key(&(id.clone(), self.page)),
+            _ => false,
+        }
+    }
+    /// 只读：当前书的某页纹理是否已解码入缓存。验收用来在翻页前
+    /// 钉住目标页——不动动画、采样相位或断言本身。
+    pub fn page_decoded(&self, page: usize) -> bool {
+        match &self.screen {
+            Screen::Reader(id) => self.pages.contains_key(&(id.clone(), page)),
             _ => false,
         }
     }

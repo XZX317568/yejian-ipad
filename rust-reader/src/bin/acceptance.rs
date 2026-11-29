@@ -2716,10 +2716,19 @@ fn reader_visual_pass(h: &mut Harness, root: &Path) -> Result<()> {
         anyhow::ensure!(h.app.current_book_id() == Some(fixture_id.as_str()) && h.app.current_page() == 0, "{case}: comparison fixture drifted");
         if case == "marked" { h.click("reader-bookmark")?; }
         if motion {
+            // 翻页竞态前置：decode 线程完成页 1 时若 generation 已翻，
+            // ui.rs 的收获逻辑整条丢弃成品——点击恰落在同帧则 curl/slide
+            // 采样帧只剩「正在打开这一页…」，被误判动画选择渲染相同。
+            // 先钉住目标页纹理，动画、相位与断言要求一律不变。
+            h.wait(|app| app.page_decoded(1))?;
             h.click("reader-next")?;
             anyhow::ensure!(h.app.current_page() == 1, "{case}: button did not turn");
             anyhow::ensure!(h.app.frame_is_animating == (case != "instant"), "{case}: wrong animation state");
             h.frame(vec![], Some(&format!("reader-visual-{case}")))?;
+            // 采样帧必须真的画出了页纹理，三图互异不能靠占位文本凑出来：
+            // curl/slide 首帧入页+出页各一节点，instant 静止只有入页一个。
+            let expected_nodes = if case == "instant" { 1 } else { 2 };
+            anyhow::ensure!(h.app.rendered_page_nodes >= expected_nodes, "{case}: sampled frame missing page texture");
             motion_images.insert(case, h.captured_pixels(&format!("reader-visual-{case}"))?);
             h.frames(30)?;
             let canvas = h.app.hitboxes["reader-canvas"];

@@ -182,70 +182,78 @@ impl Volume {
     }
 }
 
-/// 详情页斜轴测的封面"深度"方向：与书架 (0.66, −0.30) 同向——封面向
-/// 右上收去、页口朝上——但回正到 (0.58, −0.13)，斜率 ≈12.6°（P1-6
-/// 目标 10–15°）：书脊/页口看得见，封面仍然几乎正对。
-pub const DETAIL_DEPTH_X: f32 = 0.58;
-pub const DETAIL_DEPTH_Y: f32 = -0.13;
-/// 详情封面的"未投影"封面尺寸（cover_uv 中心裁切按它的宽高比取样）：
-/// 同 shelf_face 的角色，只是 depth X 是 DETAIL_DEPTH_X 而不是 0.66。
-pub fn detail_face(plane: Plane) -> Vec2 {
-    vec2(plane.horizontal.x / DETAIL_DEPTH_X, plane.vertical.y)
-}
-
-/// P1-6 详情页立体封面：与书架同一套 Volume 几何 / paint_volume 链路
-/// （正面 face + 左侧书脊 front + 顶部页口 cap + 地面阴影），回正到
-/// ~13° 微斜，书脊厚度、页口、收分都在，封面仍接近正面。
-/// `card` 是飞行落位时的正面平铺 rect（detail_cover_rect）：每一档
-/// morph 上 footprint 都钉死在 card 的左右缘、书底钉在 card 底边——
-/// morph 是几何插值：书脊与页口随斜扫进度"鼓"出来，而不是 p=1 瞬间
-/// 弹出。动画时序不变——morph 直接吃 spread_progress。
-/// 0 → 正面平面（与扫过处的平铺一致）；1 → 完整斜轴测书。
+/// S1-R3 详情页立体封面统一为书架同款单点透视（yaw = 0.24·morph）。
+/// `card` 是飞行落位 rect（detail_cover_rect）：morph 0 时封面裁后
+/// cover 与 face 都是 axis-aligned、铰链线钉在 card 右缘/底边——
+/// 飞行 mesh 的落点平面就是 detail_volume(card, 0).cover，落位帧与
+/// 斜扫首态逐像素同构，不再有 .66 斜轴测与透视两套角度/裁切打架。
+/// morph 升起后书体以铰链线为轴向左侧鼓出书脊与页口（真实厚度
+/// D=.145·W 与书架同源），裁切比例恒为书架的 .03/.02/.94/.96 不随
+/// morph 变化——重叠期副本与 mesh 采样同一处封面像素。
 pub fn detail_volume(card: Rect, morph: f32) -> Volume {
     let morph = morph.clamp(0., 1.);
-    // cover_b = 真实书宽（未投影）：书脊投影 + 封面斜投恰占满 card 宽，
-    // footprint 任何 morph 下都与 card 同宽、左右缘对齐。
-    let cover_b = card.width() / (0.04 + DETAIL_DEPTH_X);
-    // 封面顶缘上移 |DETAIL_DEPTH_Y|·cover_b 后视觉高度仍为 card 高：
-    // 完整书的包围盒与落位卡完全重合，上下不越界。
-    let rise = cover_b * -DETAIL_DEPTH_Y;
-    let spine = cover_b * 0.04 * morph;
-    let height = card.height() - rise * morph;
-    // face_x(m) + spine(m) = card.width 恒成立 → 书宽钉死不变；
-    // cap[3].y = card.top 恒成立 → 页口顶缘钉在 card 顶缘。
-    let face_x = card.width() - spine;
-    let origin = pos2(card.left(), card.bottom() - height);
-    let front = Plane {
-        origin,
-        horizontal: vec2(spine, spine * 0.10),
-        vertical: vec2(0., height),
-        skew: Vec2::ZERO,
-    };
-    let face = Plane {
-        origin: front.point(1., 0.),
-        horizontal: vec2(face_x, cover_b * DETAIL_DEPTH_Y * morph),
-        vertical: vec2(0., height),
-        skew: Vec2::ZERO,
-    };
+    // face 全幅直接按投影构造：铰链线（face 左缘）恒钉 card 左缘/底边，
+    // morph 0 时 crop(=face.sub) 四角即 card 四角——飞行 mesh 的落点
+    // 平面 detail_volume(card,0).cover 与斜扫首态逐像素同构。cover 用
+    // 真实 sub() 派生，不再逆解（逆解放大 skew 项，装订棱与纸张错位）。
+    let crop_w = card.width();
+    let crop_h = card.height();
+    let cover_w = crop_w / 0.94;
+    let cover_h = crop_h / 0.96;
+    let yaw = 0.24 * morph;
+    let depth = 0.145 * cover_w * morph;
+    let focal = 3. * crop_h;
+    let (sin_y, cos_y) = yaw.sin_cos();
+    // 垂直同构：crop 顶/底缘是 face v=.02/.98，铰链底角要向下让出
+    // .02·H 才能把 crop 四角钉在 card 四角。
+    let near_bot = card.bottom() + cover_h * 0.02;
+    let near_top = near_bot - cover_h;
+    let eye_y = near_bot - crop_h * 0.46;
+    let lift_to = |z: f32, y: f32| eye_y + (y - eye_y) * (focal / (focal + z));
+    let z_fore = cover_w * sin_y;
+    let z_back = 1.15 * depth * cos_y;
+    let vis_spine = depth * sin_y;
+    // 钉线修正在材质空间：crop 铰链侧竖边是 face u=.03（sub 缩进），
+    // 所以 face 铰链线要向左让出 .03·投影宽，crop 角点才落在 card 角点。
+    let hinge_x = card.left() - cover_w * cos_y * 0.03;
+    let spine_back_x = hinge_x - vis_spine;
+    let fore_x = hinge_x + cover_w * cos_y;
+    let far_top = lift_to(z_fore, near_top);
+    let far_bot = lift_to(z_fore, near_bot);
+    let back_top = lift_to(z_back, near_top);
+    let back_bot = lift_to(z_back, near_bot);
+    let front = Plane::from_corners(
+        pos2(spine_back_x, back_top),
+        pos2(hinge_x, near_top),
+        pos2(hinge_x, near_bot),
+        pos2(spine_back_x, back_bot),
+    );
+    let face = Plane::from_corners(
+        pos2(hinge_x, near_top),
+        pos2(fore_x, far_top),
+        pos2(fore_x, far_bot),
+        pos2(hinge_x, near_bot),
+    );
+    // cap 顶口跟着 face 真实顶缘走（铰链顶角→封面远顶角），书脊侧
+    // 向后页深收拢——不压印刷面：front/face 在 cap 之后绘制，装帧
+    // 关系与书架一致。
     Volume {
         lane: 0,
         index: 0,
         front,
         face,
-        // 与 geometry_wide 同款封面框内边距，换成相对比例：封面框略缩进
-        // 封面面片，露出纸边。
-        cover: face.sub(0.042, 0.048, 0.916, 0.894),
+        // 与书架完全相同的封面框内边距——首态裁切即飞行落点裁切。
+        cover: face.sub(0.03, 0.02, 0.94, 0.96),
         cap: [
-            origin,
-            front.point(1., 0.),
-            face.point(1., 0.),
-            origin + face.horizontal,
+            pos2(spine_back_x, back_top),
+            pos2(hinge_x, near_top),
+            pos2(fore_x, far_top),
+            pos2(spine_back_x, back_top) + (pos2(fore_x, far_top) - pos2(hinge_x, near_top)),
         ],
-        thickness: spine,
-        height,
-        face_size: detail_face(face.sub(0.042, 0.048, 0.916, 0.894)),
-        // 书脊文字排版基准：scale·14 ≈ 完整书脊宽（同书架排版公式）。
-        scale: (cover_b * 0.04 / 14.).max(0.5),
+        thickness: vis_spine,
+        height: cover_h,
+        face_size: vec2(crop_w, crop_h),
+        scale: (cover_w * 0.04 / 14. / 0.62).max(0.5),
         ink: 1.,
         opacity: 1.,
         fade: 1.,
@@ -1732,30 +1740,63 @@ mod tests {
     use super::*;
     #[test]
     fn detail_volume_grows_from_flat_card_to_solid_book() {
-        let card = Rect::from_min_size(pos2(100., 100.), vec2(300., 422.));
+        // S1-R3：morph 0 平铺态裁后 cover 就是飞行落点矩形本身——
+        // 逐像素同构是交接不跳的前提；书脊/页口随后向卡外鼓出。
+        let card = Rect::from_min_size(pos2(100., 100.), vec2(284., 400.));
         for m in [0., 0.25, 0.5, 0.75, 1.] {
             let v = detail_volume(card, m);
-            // Footprint stays pinned to the card at every morph step: same
-            // left/right edges, spine-side bottom on card.bottom, and the
-            // cap's back edge on card.top. The far bottom corner rides up
-            // with the slant — same as the shelf's oblique bottom edge.
-            assert!((v.front.origin.x - card.left()).abs() < 0.5);
-            assert!((v.face.point(1., 0.).x - card.right()).abs() < 0.5);
-            assert!((v.front.point(0., 1.).y - card.bottom()).abs() < 0.5);
-            assert!((v.cap[3].y - card.top()).abs() < 0.5, "m={m}");
+            // 共边身份：书脊前缘 = face 左缘（front(1,v) ≡ face(0,v)，
+            // 全 v 区间逐参数核对——装订棱在纸张最外缘，不在 crop 上。
+            for vv in [0., 0.5, 1.] {
+                assert!(
+                    (v.front.point(1., vv) - v.face.point(0., vv)).length() < 0.01,
+                    "shared hinge m={m} v={vv}"
+                );
+            }
+            // cover 必须就是 face 的 .03/.02/.94/.96 子面：四角逐一与
+            // 真实 sub() 输出对比，不接受「包含关系」级别的弱断言。
+            let expect = v.face.sub(0.03, 0.02, 0.94, 0.96);
+            for (u, vv) in [(0., 0.), (1., 0.), (1., 1.), (0., 1.)] {
+                assert!(
+                    v.cover.point(u, vv).distance(expect.point(u, vv)) < 0.001,
+                    "crop corner ({u},{vv}) m={m}"
+                );
+            }
         }
         let flat = detail_volume(card, 0.);
-        assert!(flat.front.horizontal.length() < 0.01);
-        assert!(flat.face.horizontal.y.abs() < 0.01);
+        // 平铺态四角 = card 四角（axis-aligned、无书脊）。
+        for (u, vv) in [(0., 0.), (1., 0.), (1., 1.), (0., 1.)] {
+            let expect = pos2(card.left() + card.width() * u, card.top() + card.height() * vv);
+            assert!(flat.cover.point(u, vv).distance(expect) < 0.5, "flat cover corner ({u},{vv})");
+        }
+        assert!(flat.face.skew.length() < 0.01, "flat face axis aligned");
+        assert!(flat.thickness < 0.01, "no spine at rest");
+        // 铰链线钉在 card 左缘/底边（crop(0,·) 是铰链侧）。
+        assert!((flat.cover.point(0., 1.).x - card.left()).abs() < 0.5, "hinge x");
+        assert!((flat.cover.point(0., 1.).y - card.bottom()).abs() < 0.5, "hinge bottom");
+        // crop ⊂ face：纸张留白边框在四角内侧。
+        assert!(flat.face.origin.x < flat.cover.origin.x, "paper margin left");
+        // 裁切比例不随 morph 变化：face_size 即裁后宽高，全程等于 card 尺寸。
         let solid = detail_volume(card, 1.);
-        // morph 1: spine on the left, face slanting up-right at ~13°.
-        assert!(solid.front.horizontal.x > 10., "{:?}", solid.front);
-        let slope = -solid.face.horizontal.y / solid.face.horizontal.x;
-        assert!(slope > 0.17 && slope < 0.31, "slope {slope}");
-        // Mid morph interpolates the spine thickness linearly.
+        for m in [0., 0.5, 1.] {
+            let v = detail_volume(card, m);
+            assert!((v.face_size.x - card.width()).abs() < 0.01, "constant width m={m}");
+            assert!((v.face_size.y - card.height()).abs() < 0.01, "constant height m={m}");
+        }
+        // morph 1：单点透视远去边向视平线收拢（skew 非零），
+        // 书脊真实厚度 D=.145W·sin(.24) 可见且随 morph 生长。
+        assert!(solid.face.skew.length() > 1., "converging far edge");
+        assert!(solid.thickness > 5., "spine visible {:?}", solid.thickness);
         let mid = detail_volume(card, 0.5);
-        assert!((mid.thickness - solid.thickness * 0.5).abs() < 0.5);
-        assert!(mid.front.horizontal.x > 5.);
+        assert!(mid.thickness < solid.thickness && mid.thickness > 0., "morph grows thickness");
+        // morph 全程几何连续：相邻步四角位移有界。
+        for mstep in 0..20 {
+            let a = detail_volume(card, mstep as f32 / 20.);
+            let b = detail_volume(card, (mstep + 1) as f32 / 20.);
+            for (u, vv) in [(0., 0.), (1., 0.), (1., 1.), (0., 1.)] {
+                assert!(a.face.point(u, vv).distance(b.face.point(u, vv)) < 30., "continuous m={mstep}");
+            }
+        }
     }
     #[test]
     fn cover_mip_tiers_halve_until_sixty_four() {
