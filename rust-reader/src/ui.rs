@@ -3343,8 +3343,31 @@ impl ReaderApp {
         // 直接立在统一的暖白纸面上；分屏不再出现割裂的色带（旧
         // stage_color 226,224,213/35,38,34 硬编码已移除）。
         // 右侧栏与竖分隔线已下线：书架占满，信息改到底部展签。
-        let volumes =
+        let mut volumes =
             shelf::geometry_wide(shelf_area, books.len(), self.motion.focus, entrance, layout.wide);
+        // 飞行书的离架相位：与 paint_flight 同一 progress（返架 1-t），
+        // 原位首帧/回架末帧 detached=0，自然无硬切；depart 窗口内整副
+        // 骨架（纸底/书脊/顶口/接触影）随飞行连续淡出再淡回。body 与
+        // floor 阴影共用同一 detached 值，阴影跟着书一起收。
+        if let Some((flying_id, started, returning)) = self
+            .flight
+            .as_ref()
+            .map(|f| (f.id.clone(), f.started, f.returning))
+        {
+            if let Some(volume) = volumes.iter_mut().find(|v| {
+                v.lane == self.motion.focus.round() as i32
+                    && self.cover_id(&books[v.index].id) == flying_id
+            }) {
+                let duration = if returning {
+                    motion::close_travel_seconds()
+                } else {
+                    motion::OPEN
+                };
+                let t = ((now - started) / duration).clamp(0., 1.) as f32;
+                let progress = if returning { 1. - t } else { t };
+                volume.detached = motion::smooth(((progress - 0.02) / 0.32).clamp(0., 1.));
+            }
+        }
         self.rendered_book_nodes = volumes.len();
         let mut keep = HashSet::new();
         for volume in &volumes {
@@ -3412,29 +3435,6 @@ impl ReaderApp {
             if is_central {
                 self.hitboxes.insert("shelf-center".into(), volume.bounds());
             }
-        }
-        // The row is an endless shelf, so spines must dissolve into the page
-        // instead of ending on a hard clip line.
-        {
-            // 舞台色块下线后，左右渐隐带统一溶解进纸面底色（S2b）。
-            let background = self.colors().0;
-            let clear =
-                Color32::from_rgba_unmultiplied(background.r(), background.g(), background.b(), 0);
-            let fade = 30.;
-            let mut mesh = egui::Mesh::default();
-            mesh.colored_vertex(pos2(shelf_area.left(), shelf_area.top()), background);
-            mesh.colored_vertex(pos2(shelf_area.left() + fade, shelf_area.top()), clear);
-            mesh.colored_vertex(pos2(shelf_area.left() + fade, shelf_area.bottom()), clear);
-            mesh.colored_vertex(pos2(shelf_area.left(), shelf_area.bottom()), background);
-            mesh.add_triangle(0, 1, 2);
-            mesh.add_triangle(0, 2, 3);
-            mesh.colored_vertex(pos2(shelf_area.right() - fade, shelf_area.top()), clear);
-            mesh.colored_vertex(pos2(shelf_area.right(), shelf_area.top()), background);
-            mesh.colored_vertex(pos2(shelf_area.right(), shelf_area.bottom()), background);
-            mesh.colored_vertex(pos2(shelf_area.right() - fade, shelf_area.bottom()), clear);
-            mesh.add_triangle(4, 5, 6);
-            mesh.add_triangle(4, 6, 7);
-            ui.painter().add(Shape::mesh(mesh));
         }
         let gesture = ui.interact(
             shelf_area,
@@ -4027,7 +4027,7 @@ fn library_thumbnails(
             // flat landing card (morph 0) to a ~12 deg oblique book (morph 1)
             // along the same spread_progress, so thickness, spine and page
             // cap grow during the sweep instead of popping in at p=1.
-            // Shelf furniture (lane index / NO.xxx / selection dot) is off,
+            // Shelf furniture (spine number / selection dot) is off,
             // the spine title stays. morph smooths the endpoints so the last
             // stretch eases into place rather than snapping.
             let morph = motion::smooth(spread);

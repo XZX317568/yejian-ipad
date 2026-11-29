@@ -162,6 +162,10 @@ pub struct Volume {
     fade: f32,
     lift: f32,
     pub distance: f32,
+    /// 飞行脱离系数（0=在架整画，1=完全离架）：书体骨架（纸底/书脊/顶口）
+    /// 与接触影按它连续淡出，返架同相位倒放——不引入硬切换。命中与
+    /// bounds 不读它，槽位交互不受影响。静止书恒为 0。
+    pub detached: f32,
 }
 impl Volume {
     pub fn bounds(&self) -> Rect {
@@ -266,6 +270,7 @@ pub fn detail_volume(card: Rect, morph: f32) -> Volume {
         fade: 1.,
         lift: 0.,
         distance: 0.,
+        detached: 0.,
     }
 }
 
@@ -277,66 +282,6 @@ pub fn shelf_scale(area: Rect) -> f32 {
 
 
 
-// R1c 暂留：以下旧斜轴测 helper 已无调用方，下一段随余量删除。
-#[allow(dead_code)] // R1c 暂留
-pub fn lane_pitch(area: Rect) -> f32 {
-    let scale = shelf_scale(area);
-    ((area.width() / scale * 0.043).clamp(14., 18.) + 11.) * scale
-}
-
-#[allow(dead_code)]
-pub fn lane_pitch_for(area: Rect, count: usize) -> f32 {
-    let base = lane_pitch(area);
-    if (2..=9).contains(&count) {
-        (area.width() / (count as f32 + 3.5)).clamp(base, base * 2.)
-    } else {
-        base
-    }
-}
-
-/// P0-1 横屏大档扇形槽距：上限从 2× 放宽到 4×，小书架（≤9 本）
-/// 在宽舞台上摊得更开，焦点书左右不再各挂一段空廊道。
-#[allow(dead_code)]
-pub fn lane_pitch_wide(area: Rect, count: usize) -> f32 {
-    let base = lane_pitch(area);
-    if (2..=9).contains(&count) {
-        (area.width() / (count as f32 + 3.5)).clamp(base, base * 4.)
-    } else {
-        base
-    }
-}
-
-/// 按距焦点的槽位数缩小整本书：±1 槽 0.90x、±2 槽 0.82x，
-/// 之后每退一槽再乘 0.92（下限 0.55）。边缘书"退到背景"而不只是变暗。
-/// 用连续 distance 而不是取整槽号，拖动中途形变保持平滑。
-#[allow(dead_code)]
-fn slot_shrink(distance: f32) -> f32 {
-    let d = distance.abs();
-    if d <= 1. {
-        1. - 0.10 * d
-    } else if d <= 2. {
-        0.90 - 0.08 * (d - 1.)
-    } else {
-        (0.82 * 0.92_f32.powf(d - 2.)).max(0.55)
-    }
-}
-
-/// 反透视深度压缩：斜轴测投影下厚度方向（书脊 spine 宽 + 封面 depth 向量）
-/// 不随距离衰减会显得远端书一样厚。分段线性插值、基线 0.65：
-/// d=0 → 1.00，±1 ≈ 0.82，±2 → 0.70，±3 及以外 → 0.65（真实厚度的 0.6–0.7）。
-/// 只压"厚度轴"的模长不改方向，书高与书宽(封面面内)不动，
-/// 远处书更扁、焦点书更立体；distance 连续，拖动中途不跳变。
-#[allow(dead_code)]
-fn depth_squeeze(distance: f32) -> f32 {
-    let d = distance.abs();
-    if d <= 1. {
-        1. - 0.18 * d
-    } else if d <= 2. {
-        0.82 - 0.12 * (d - 1.)
-    } else {
-        (0.70 - 0.05 * (d - 2.)).max(0.65)
-    }
-}
 /// 书靠近 shelf_area 左右边缘 0..band 时按 smoothstep 渐隐，
 /// 取代之前被 painter clip 硬裁的生硬边缘。band = min(48, 宽度 5%, 书宽/2)。
 /// 以书"靠内"的边衡量：从左侧滑入的书在左缘离开左 band 后即全亮——
@@ -427,6 +372,7 @@ pub fn geometry_wide(
                 fade: 1.,
                 lift: weight,
                 distance,
+                detached: 0.,
             };
             // 焦点槽位不渐隐（|distance|<=0.5）：书群居中时焦点书永远在
             // 带内；拖飞/归位途中 focus 未取整时仍按焦点书对待。
@@ -711,7 +657,17 @@ pub fn paint_floor(p: &Painter, volumes: &[Volume], dark: bool, ledge: Option<(f
     }
 }
 
-fn radial_glow(p: &Painter, center: Pos2, rx: f32, ry: f32, rgb: [u8; 3], center_a: f32, mid_a: f32) {
+/// 两环辐向光晕网格。`cap_top` 给头顶固定夜灯用：向上半轴收缩到
+/// `min(radii.y, center.y − clip.top())`，外环顶点恰好落在裁线上（本就
+/// 全透明），clip 硬裁处画面从零起步不留水平线——稀疏网格顶点羽化
+/// 约束不了三角形内部插值（S1-R5 证伪反例）。其余调用传 `f32::INFINITY`，
+/// 向上半径不受影响，光斑位置/色/强度不变；向下始终用原半径。
+fn radial_glow(p: &Painter, center: Pos2, radii: Vec2, cap_top: f32, rgb: [u8; 3], center_a: f32, mid_a: f32) {
+    let ry_up = if cap_top.is_finite() {
+        radii.y.min((center.y - cap_top).max(0.))
+    } else {
+        radii.y
+    };
     let color = |a: f32| Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], (a * 255.).round() as u8);
     const SEGMENTS: u32 = 32;
     let mut mesh = Mesh::default();
@@ -720,7 +676,9 @@ fn radial_glow(p: &Painter, center: Pos2, rx: f32, ry: f32, rgb: [u8; 3], center
         let (scale, tint) = if ring == 0 { (0.45, color(mid_a)) } else { (1.0, Color32::TRANSPARENT) };
         for i in 0..SEGMENTS {
             let angle = i as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
-            mesh.colored_vertex(center + vec2(rx * scale * angle.cos(), ry * scale * angle.sin()), tint);
+            let sin = angle.sin();
+            let ry_dir = if sin < 0. { ry_up } else { radii.y };
+            mesh.colored_vertex(center + vec2(radii.x * scale * angle.cos(), ry_dir * scale * sin), tint);
         }
     }
     for i in 0..SEGMENTS {
@@ -759,19 +717,20 @@ pub fn paint_stage_atmosphere(bg: &Painter, p: &Painter, area: Rect, volumes: &[
         pos2(area.right() - area.width() * 0.03, ledge_bottom),
     );
     if dark {
-        radial_glow(bg, pos2(focus_x, ledge_y - area.height() * 0.34), (area.width() * 0.44).max(180.), (area.height() * 0.46).max(150.), aura, 0.30, 0.12);
-        radial_glow(bg, pos2(focus_x, area.top() + 8.), (area.width() * 0.32).max(140.), (area.height() * 0.38).max(130.), [255, 226, 184], 0.14, 0.05);
+        radial_glow(bg, pos2(focus_x, ledge_y - area.height() * 0.34), vec2((area.width() * 0.44).max(180.), (area.height() * 0.46).max(150.)), f32::INFINITY, aura, 0.30, 0.12);
+        radial_glow(bg, pos2(focus_x, area.top() + 8.), vec2((area.width() * 0.32).max(140.), (area.height() * 0.38).max(130.)), bg.clip_rect().top(), [255, 226, 184], 0.14, 0.05);
         p.rect_filled(ledge_rect, 4., Color32::from_rgb(24, 21, 18));
         vertical_gradient_rect(p, ledge_rect, Color32::from_rgb(32, 28, 24), Color32::from_rgb(15, 13, 11));
         let clipped = p.with_clip_rect(ledge_rect);
-        radial_glow(&clipped, pos2(focus_x, ledge_rect.top() + 6.), (area.width() * 0.30).max(110.), 16., aura, 0.32, 0.10);
+        radial_glow(&clipped, pos2(focus_x, ledge_rect.top() + 6.), vec2((area.width() * 0.30).max(110.), 16.), f32::INFINITY, aura, 0.32, 0.10);
         p.line_segment(
             [ledge_rect.left_top(), ledge_rect.right_top()],
             Stroke::new(1.0, Color32::from_rgba_unmultiplied(aura[0], aura[1], aura[2], 68)),
         );
     } else {
-        radial_glow(bg, pos2(focus_x, ledge_y - area.height() * 0.32), (area.width() * 0.40).max(160.), (area.height() * 0.42).max(140.), aura, 0.11, 0.04);
-        radial_glow(bg, pos2(area.right() - area.width() * 0.22, area.top() + 24.), (area.width() * 0.45).max(180.), (area.height() * 0.40).max(140.), [255, 248, 232], 0.24, 0.08);
+        // 昼间只留封面取色的 aura——右上固定 (255,248,232) 亮斑与书无关，
+        // 拖架时停在原位像屏幕脏点（S1-R5 清理）。
+        radial_glow(bg, pos2(focus_x, ledge_y - area.height() * 0.32), vec2((area.width() * 0.40).max(160.), (area.height() * 0.42).max(140.)), f32::INFINITY, aura, 0.11, 0.04);
         vertical_fade_rect(p, Rect::from_min_max(
             pos2(ledge_rect.left() + 8., ledge_rect.bottom()),
             pos2(ledge_rect.right() - 8., ledge_rect.bottom() + 18.),
@@ -813,7 +772,8 @@ pub fn paint_floor_one(p: &Painter, volume: &Volume, dark: bool) {
         let focus = if volume.distance.abs() <= 0.5 { 1.18 } else { 1. };
         // 与 paint_body 同款的景深衰减：每退一槽阴影也淡 13%。
         let dim = 1. - 0.13 * volume.distance.abs().min(3.);
-        let alpha = volume.opacity * volume.fade * dim;
+        // 飞行书的接触/环境影跟骨架同一 detached 曲线淡出，槽位不留孤影。
+        let alpha = volume.opacity * volume.fade * dim * (1. - volume.detached.clamp(0., 1.));
         // 阴影锚真实底缘（foot_quad 底边求值），随 pull/lift 跟书走。
         // 双层阴影（全部屏幕空间）：
         // ①接触影：贴书底缘 2–3.5pt·scale 的最实窄带，随 lift 变薄变淡；
@@ -1201,7 +1161,7 @@ pub fn paint_volume(
 }
 
 /// P1-6: detail-page cover paints the same solid book. Shelf furniture
-/// (NO.xxx index, spine number, selection dot, distance dimming) is
+/// (spine number, selection dot, distance dimming) is
 /// omitted; the vertical spine title stays so the book reads as the same
 /// volume pulled off the shelf.
 pub fn paint_detail_volume(
@@ -1228,8 +1188,8 @@ pub fn paint_detail_volume(
 /// face (paper frame + cover art / ink fallback), cap top (gradient +
 /// page striations), front spine (lit ridge, gutter line, vertical title)
 /// — one shared draw path for the shelf and the detail page.
-/// shelf_furniture enables shelf-only furniture: lane index, NO.xxx,
-/// selection dot, distance dimming.
+/// shelf_furniture enables shelf-only furniture: spine number, selection dot,
+/// distance dimming.
 fn paint_body(
     p: &Painter,
     volume: &Volume,
@@ -1247,7 +1207,6 @@ fn paint_body(
     // face_size 是 .94/.96 裁后尺寸，整面排印坐标按未裁全幅还原。
     let fw = (volume.face_size.x / 0.94).max(1.);
     let fh = (volume.face_size.y / 0.96).max(1.);
-    let face_unit = vec2(fw, fh);
     let sw = (fw * 0.145).max(1.);
     let spine_unit = vec2(sw, fh);
     let ink = if dark {
@@ -1299,6 +1258,12 @@ fn paint_body(
             Stroke::new(0.9, color),
         );
     };
+    // 离架短窗：飞行中的书按 detachment 把纸底/书脊/顶口整副骨架连续
+    // 淡出（0=在架完整，1=完全离架），槽位不留孤影；返架同曲线倒放。
+    // 命中、floor 阴影与 bounds 走平面几何，不读这层绘制透明度。
+    let mut faded = p.clone();
+    faded.multiply_opacity(1. - volume.detached.clamp(0., 1.));
+    let p = &faded;
     flat(p, volume.face, paper);
     lit_edges(p, volume.face, true, ridge_paper);
     let mut print = p.clone();
@@ -1343,25 +1308,8 @@ fn paint_body(
             }
         }
     }
-    // Below ~0.72 the engraved index would render as ≈4px noise, so tiny
-    // shelves swap both numbers for one quiet tick instead.
+    // Below ~0.72 the spine number/striations would render as noise.
     let tiny = scale < 0.72;
-    if tiny && shelf_furniture {
-        let a = volume.face.point(0.08 / fw, 0.07 / fh);
-        let b = volume.face.point(0.30 / fw, 0.07 / fh);
-        p.line_segment([a, b], Stroke::new(1., muted.gamma_multiply(0.6)));
-    } else if shelf_furniture {
-        affine_text(
-            &print,
-            volume.face,
-            face_unit,
-            pos2(10., 9.),
-            &format!("NO.{:03}", volume.index + 1),
-            8.,
-            muted,
-            true,
-        );
-    }
     let edge = if dark {
         Color32::from_gray(60)
     } else {
@@ -2200,25 +2148,6 @@ mod tests {
     }
 
 
-
-    // R1c 暂留：旧 depth_squeeze 测试随 helper 一并保留，下一段同删。
-    #[test]
-    fn depth_squeeze_hits_the_spec_anchors() {
-        // STATE.md 规格第 3 条：焦点槽 1.0，±1 ≈ 0.82，±2 ≈ 0.70，
-        // ±3 及以外压在基线 0.65（真实厚度的 0.6–0.7，永不更薄）。
-        assert_eq!(depth_squeeze(0.), 1.);
-        assert!((depth_squeeze(1.) - 0.82).abs() < 1e-6);
-        assert!((depth_squeeze(-2.) - 0.70).abs() < 1e-6);
-        assert!((depth_squeeze(3.) - 0.65).abs() < 1e-6);
-        assert_eq!(depth_squeeze(7.), 0.65, "far lanes floor at baseline");
-        // 连续性：相邻采样单调递减且无跳变。
-        let mut prev = depth_squeeze(0.);
-        for i in 1..=400 {
-            let s = depth_squeeze(i as f32 * 0.02);
-            assert!(s <= prev && s >= 0.65, "monotone, floored at {i}");
-            prev = s;
-        }
-    }
 
     // ===== S1-R1a · Plane 双线性/凸四边形命中边界测试 =====
 
