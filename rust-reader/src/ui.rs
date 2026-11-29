@@ -250,6 +250,9 @@ pub struct ReaderApp {
     /// 详情页内联章节卡的排序偏好：false=正序（从头），true=倒序（最新）。
     detail_desc: bool,
     ready: bool,
+    /// The one-shot V5 migration of visible library works into follows has
+    /// been recorded; later downloads are never auto-followed.
+    shelf_migrated: bool,
     startup_error: Option<String>,
     query: String,
     search: bool,
@@ -397,6 +400,7 @@ impl ReaderApp {
             chapter_dialog: None,
             detail_desc: false,
             ready: false,
+            shelf_migrated: false,
             startup_error: None,
             query: String::new(),
             search: false,
@@ -1452,7 +1456,24 @@ impl ReaderApp {
                                     .unwrap_or(crate::sources::DEFAULT_FOLLOW_INTERVAL_MIN);
                                 self.sources.set_follow_interval(minutes);
                             }
+                            // Only the exact completion marker counts.
+                            "shelf-v5-migrated" => self.shelf_migrated = value == "true",
                             _ => {}
+                        }
+                    }
+                    if !self.shelf_migrated {
+                        let library: Vec<_> =
+                            self.chapters.iter().map(|link| link.metadata.clone()).collect();
+                        // Follows must reach disk before the flag does; a
+                        // failed save retries on the next launch.
+                        match self.sources.migrate_library_follows(&library) {
+                            Ok(()) => {
+                                self.shelf_migrated = true;
+                                self.setting("shelf-v5-migrated", "true".into());
+                            }
+                            Err(error) => {
+                                self.error = Some(format!("追更迁移未完成，下次启动会重试：{error:#}"));
+                            }
                         }
                     }
                 }
@@ -7451,6 +7472,70 @@ mod tests {
             if rtl { assert_eq!(singleton[0].1.left(), center + app.spread_gap()); }
             else { assert_eq!(singleton[0].1.right(), center - app.spread_gap()); }
         } }
+    }
+    #[test]
+    fn migration_once_follows_only_legacy_linked_works() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        let archive = |name: &str| {
+            let path = tmp.path().join(name);
+            let mut png = std::io::Cursor::new(Vec::new());
+            let pixel = [name.as_bytes()[0], 75, 95];
+            image::RgbImage::from_pixel(4, 4, image::Rgb(pixel)).write_to(&mut png, image::ImageFormat::Png).unwrap();
+            let mut writer = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            writer.start_file(format!("{name}.png"), zip::write::SimpleFileOptions::default()).unwrap();
+            writer.write_all(png.get_ref()).unwrap();
+            writer.finish().unwrap();
+            path
+        };
+        let library = yejian_core::Library::open(&root).unwrap();
+        let linked_book = library.import(&archive("linked.cbz")).unwrap();
+        let foreign_book = library.import(&archive("foreign.cbz")).unwrap();
+        let local_book = library.import(&archive("local.cbz")).unwrap();
+        assert_ne!(linked_book.id, foreign_book.id, "imports must be distinct books");
+        assert_ne!(linked_book.id, local_book.id);
+        assert_ne!(foreign_book.id, local_book.id);
+        let metadata = |manga: &str| ChapterMetadata {
+            source_id: "source.a".into(), manga_id: manga.into(), manga_title: manga.into(),
+            chapter_id: "c1".into(), chapter_title: "c1".into(),
+            chapter_number: Some(1.), volume_number: None,
+        };
+        library.link_chapter(&linked_book.id, &metadata("legacy")).unwrap();
+        drop(library);
+        let ctx = Context::default();
+        let mut app = ReaderApp::new(root.clone(), ctx.clone());
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(820., 1180.));
+        let started = std::time::Instant::now();
+        loop {
+            ctx.run_ui(RawInput { screen_rect: Some(area), ..Default::default() }, |ui| app.draw(ui))
+                .drop_without_applying_deltas();
+            let migrated = yejian_core::Library::open(&root).unwrap()
+                .get_setting("shelf-v5-migrated").unwrap().as_deref() == Some("true");
+            if migrated || started.elapsed() > std::time::Duration::from_secs(10) { break; }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(yejian_core::Library::open(&root).unwrap()
+            .get_setting("shelf-v5-migrated").unwrap().as_deref() == Some("true"),
+            "the migration marker must reach disk");
+        let follows = crate::follows::load(&root).unwrap();
+        assert_eq!(follows.len(), 1, "only the pre-migration linked work is followed");
+        assert_eq!(follows[0].manga_id, "legacy");
+        // Linking another work after the marker must not follow it.
+        yejian_core::Library::open(&root).unwrap()
+            .link_chapter(&foreign_book.id, &metadata("newer")).unwrap();
+        drop(app);
+        let mut reopened = ReaderApp::new(root.clone(), ctx.clone());
+        while !reopened.ready && started.elapsed() < std::time::Duration::from_secs(20) {
+            ctx.run_ui(RawInput { screen_rect: Some(area), ..Default::default() }, |ui| reopened.draw(ui))
+                .drop_without_applying_deltas();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(reopened.ready, "the reopened app must receive Ready");
+        let follows = crate::follows::load(&root).unwrap();
+        assert_eq!(follows.len(), 1, "works linked after the migration are never followed");
+        assert_eq!(follows[0].manga_id, "legacy");
+        let _ = local_book;
     }
     #[test]
     fn bookmarks_follow_chapters_and_vertical_anchor_across_restart() {

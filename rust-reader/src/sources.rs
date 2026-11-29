@@ -2852,6 +2852,75 @@ impl Sources {
         Ok(manga)
     }
 
+    /// One-shot V5 migration: visible linked library works become follows, one
+    /// per `(source_id, manga_id)`; existing follows are untouched. Survivors
+    /// save first; `Err` means work was skipped or the save failed — retry.
+    pub fn migrate_library_follows(&mut self, library: &[ChapterMetadata]) -> anyhow::Result<()> {
+        // A store the app cannot parse must never be overwritten.
+        if let Err(error) = follows::load(&self.root) {
+            return Err(error.context("追更列表损坏，迁移已中止"));
+        }
+        let mut works: Vec<&ChapterMetadata> = Vec::new();
+        for metadata in library {
+            if works.iter().any(|m| m.source_id == metadata.source_id && m.manga_id == metadata.manga_id) { continue; }
+            works.push(metadata);
+        }
+        let mut added = 0;
+        let mut failures = 0;
+        for metadata in works {
+            if self.follow_index(&metadata.source_id, &metadata.manga_id).is_some() { continue; }
+            let key = manga_snapshot_key(&metadata.source_id, &metadata.manga_id);
+            // `key` comes from `identity_id`, so its path always validates.
+            let path = manga_snapshot_path(&self.root, &key)?;
+            let snapshot = if path.is_file() {
+                match std::fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| Manga::from_postcard_bytes(&bytes).ok())
+                {
+                    Some(_) => key.clone(),
+                    // A corrupt snapshot is never overwritten; this work
+                    // stays unfollowed.
+                    None => {
+                        self.status = format!("《{}》的漫画快照已损坏，未加入追更", metadata.manga_title);
+                        failures += 1;
+                        continue;
+                    }
+                }
+            } else {
+                // No snapshot survived: rebuild the key/title record the
+                // update worker refreshes.
+                let mut manga = Manga {
+                    key: metadata.manga_id.clone(),
+                    title: metadata.manga_title.clone(),
+                    ..Default::default()
+                };
+                manga.source_key = metadata.source_id.clone();
+                match save_manga_snapshot(&self.root, &manga) {
+                    Ok(key) => key,
+                    Err(error) => {
+                        self.status = format!("《{}》的漫画信息保存失败，未加入追更：{error:#}", metadata.manga_title);
+                        failures += 1;
+                        continue;
+                    }
+                }
+            };
+            self.follows.push(Follow {
+                source_id: metadata.source_id.clone(),
+                manga_id: metadata.manga_id.clone(),
+                title: metadata.manga_title.clone(),
+                snapshot,
+                ..Default::default()
+            });
+            added += 1;
+        }
+        follows::save(&self.root, &self.follows)?;
+        anyhow::ensure!(failures == 0, "{failures} 部作品迁移失败，稍后可重试");
+        if added > 0 {
+            self.status = format!("已将书架上的 {added} 部作品加入追更");
+        }
+        Ok(())
+    }
+
     fn open_follow(&mut self, index: usize) {
         let Some(follow) = self.follows.get(index).cloned() else {
             return;
@@ -3153,11 +3222,23 @@ impl Sources {
             let follow = &mut self.follows[index];
             match chapters {
                 Ok(keys) => {
-                    follow.apply_check(&keys, follows::now());
+                    if follow.checked_at.is_none() {
+                        // No check ever succeeded: published chapters are
+                        // baseline, not news. A completed baseline — even an
+                        // empty one — carries `checked_at` and counts additions.
+                        follow.mark_seen(&keys);
+                        follow.checked_at = Some(follows::now());
+                    } else {
+                        follow.apply_check(&keys, follows::now());
+                    }
                 }
                 Err(error) => {
                     follow.error = Some(error);
-                    follow.checked_at = Some(follows::now());
+                    // A failure before the first success leaves no timestamp,
+                    // so it cannot consume the pending baseline.
+                    if follow.checked_at.is_some() {
+                        follow.checked_at = Some(follows::now());
+                    }
                 }
             }
         }
@@ -9039,6 +9120,131 @@ mod tests {
         sources.poll_follow_schedule();
         assert!(sources.follow_next_due.is_none());
         assert_eq!(sources.checking, 0);
+    }
+    // V5 shelf migration: visible library works become follows once.
+    fn link(source: &str, manga: &str, title: &str) -> ChapterMetadata {
+        ChapterMetadata {
+            source_id: source.into(), manga_id: manga.into(), manga_title: title.into(),
+            chapter_id: "c1".into(), chapter_title: "c1".into(),
+            chapter_number: Some(1.), volume_number: None,
+        }
+    }
+    #[test]
+    fn migration_adds_one_follow_per_work_even_with_two_chapters() {
+        let root = tempfile::tempdir().unwrap();
+        let mut sources = test_sources(root.path());
+        let two = link("source.a", "m", "Two Chapters");
+        let mut other = two.clone();
+        other.chapter_id = "c2".into();
+        other.chapter_number = Some(2.);
+        let library = vec![two.clone(), other];
+        sources.migrate_library_follows(&library).unwrap();
+        assert_eq!(sources.follows.len(), 1);
+        assert_eq!((sources.follows[0].manga_id.as_str(), sources.follows[0].title.as_str()), ("m", "Two Chapters"));
+        // A valid key/title snapshot exists so the update worker can refresh.
+        let path = manga_snapshot_path(root.path(), &sources.follows[0].snapshot).unwrap();
+        let restored = Manga::from_postcard_bytes(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!((restored.key.as_str(), restored.title.as_str()), ("m", "Two Chapters"));
+        assert!(follows::load(root.path()).unwrap().len() == 1);
+        // Re-running never duplicates a work; the Ready gate itself is
+        // covered by the ui integration test.
+        sources.migrate_library_follows(&library).unwrap();
+        assert_eq!(sources.follows.len(), 1);
+    }
+    #[test]
+    fn migration_keeps_same_name_distinct_ids_and_preserves_fresh_follows() {
+        let root = tempfile::tempdir().unwrap();
+        let mut sources = test_sources(root.path());
+        let book = manga("source.a", "already");
+        sources.chapters = vec![Chapter { key: "c1".into(), ..Default::default() }];
+        sources.toggle_follow(&book);
+        sources.handle_update(UpdateEvent { source: "source.a".into(), manga: "already".into(),
+            chapters: Some(Ok(vec!["c1".into(), "c2".into()])), cover: None });
+        let library = vec![
+            link("source.a", "one", "同名"), link("source.a", "two", "同名"), link("source.a", "already", "Already"),
+        ];
+        sources.migrate_library_follows(&library).unwrap();
+        assert_eq!(sources.follows.len(), 3);
+        let kept = sources.follows.iter().find(|f| f.manga_id == "already").unwrap();
+        assert_eq!(kept.fresh, vec!["c2".to_string()], "existing fresh entries survive");
+        assert_eq!(kept.known, vec!["c1".to_string()]);
+        assert!(sources.follows.iter().any(|f| f.manga_id == "one") && sources.follows.iter().any(|f| f.manga_id == "two"));
+    }
+    #[test]
+    fn migration_aborts_on_corrupt_store_and_skips_corrupt_snapshots() {
+        let root = tempfile::tempdir().unwrap();
+        let mut sources = test_sources(root.path());
+        let key = manga_snapshot_key("source.a", "broken");
+        let path = manga_snapshot_path(root.path(), &key).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"not-a-manga").unwrap();
+        let library = vec![link("source.a", "broken", "Broken"), link("source.a", "fine", "Fine")];
+        assert!(sources.migrate_library_follows(&library).is_err(), "a skipped work is not a success");
+        assert_eq!(sources.follows.len(), 1);
+        assert_eq!(sources.follows[0].manga_id, "fine", "only the valid work migrates");
+        assert_eq!(std::fs::read(&path).unwrap(), b"not-a-manga", "corrupt snapshot untouched");
+        // A store that cannot even be parsed fails the migration: the
+        // damaged file is never overwritten.
+        std::fs::write(root.path().join("follows.json"), b"{").unwrap();
+        let mut broken = test_sources(root.path());
+        assert!(broken.migrate_library_follows(&library).is_err());
+        assert_eq!(std::fs::read(root.path().join("follows.json")).unwrap(), b"{");
+        // An unwritable snapshot directory also fails every work, so the
+        // caller cannot write `shelf-v5-migrated` either.
+        let root2 = tempfile::tempdir().unwrap();
+        let snapshots = root2.path().join("download-work").join("snapshots");
+        std::fs::create_dir_all(snapshots.parent().unwrap()).unwrap();
+        std::fs::write(&snapshots, b"blocked").unwrap();
+        let mut blocked = test_sources(root2.path());
+        assert!(blocked.migrate_library_follows(&[link("source.a", "m", "M")]).is_err());
+    }
+    fn check_event(chapters: anyhow::Result<Vec<String>, String>) -> UpdateEvent {
+        UpdateEvent { source: "source.a".into(), manga: "m".into(), chapters: Some(chapters), cover: None }
+    }
+    fn keys(list: &[&str]) -> anyhow::Result<Vec<String>, String> {
+        Ok(list.iter().map(|k| k.to_string()).collect())
+    }
+    #[test]
+    fn first_successful_check_only_builds_the_baseline() {
+        let root = tempfile::tempdir().unwrap();
+        let mut sources = test_sources(root.path());
+        sources.migrate_library_follows(&[link("source.a", "m", "M")]).unwrap();
+        sources.checking = 1;
+        // A failure before the first success does not consume the baseline.
+        sources.handle_update(check_event(Err("offline".into())));
+        assert!(sources.follows[0].known.is_empty() && sources.follows[0].error.is_some());
+        assert_eq!(sources.follows[0].checked_at, None);
+        sources.checking = 1;
+        sources.handle_update(check_event(keys(&["c1", "c2"])));
+        assert!(sources.follows[0].fresh.is_empty(), "old chapters are not news");
+        // The second check counts genuinely new chapters.
+        sources.checking = 1;
+        sources.handle_update(check_event(keys(&["c1", "c2", "c3"])));
+        assert_eq!(sources.follows[0].fresh, vec!["c3".to_string()]);
+    }
+    #[test]
+    fn empty_first_success_still_completes_the_baseline() {
+        let root = tempfile::tempdir().unwrap();
+        let mut sources = test_sources(root.path());
+        sources.migrate_library_follows(&[link("source.a", "m", "M")]).unwrap();
+        // An empty first list is a real baseline: the next chapter is news.
+        sources.checking = 1;
+        sources.handle_update(check_event(keys(&[])));
+        assert!(sources.follows[0].checked_at.is_some());
+        sources.checking = 1;
+        sources.handle_update(check_event(keys(&["c1"])));
+        assert_eq!(sources.follows[0].fresh, vec!["c1".to_string()]);
+        // A normal follow of an empty source counts additions the same way.
+        let book = manga("source.a", "empty");
+        sources.chapters = Vec::new();
+        sources.toggle_follow(&book);
+        sources.checking = 1;
+        sources.handle_update(UpdateEvent {
+            source: "source.a".into(), manga: "empty".into(),
+            chapters: Some(Ok(vec!["n1".to_string()])), cover: None,
+        });
+        let followed = sources.follows.iter().find(|f| f.manga_id == "empty").unwrap();
+        assert_eq!(followed.fresh, vec!["n1".to_string()]);
     }
     #[test]
     fn background_check_completion_goes_to_notice_not_status() {
