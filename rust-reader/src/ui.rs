@@ -1993,8 +1993,14 @@ impl ReaderApp {
     /// `frame_is_animating` false and the repaint delay long.
     fn animating(&self, now: f64, entrance: f32) -> bool {
         let entry_active = self.reader_entry.is_some_and(|t| {
-            t.is_infinite()
-                || now - t < crate::params::params().flip.entry_ms.max(0.) as f64 / 1000.
+            // Detail 承接路径等待中的无限哨兵不算活动：纹理未就绪时它
+            // 停在起始态，没有画面在动——worker 事件自会唤醒那一帧。
+            // 普通入口保持原有策略（INFINITY 视为活动，首帧即起钟）。
+            let waiting = t.is_infinite()
+                && matches!(&self.screen, Screen::Reader(current) if self.entry_continuation_path(current));
+            !waiting
+                && (t.is_infinite()
+                    || now - t < crate::params::params().flip.entry_ms.max(0.) as f64 / 1000.)
         });
         let reader_motion = matches!(self.screen, Screen::Reader(_))
             && (self.page_slide.active(now)
@@ -2444,6 +2450,38 @@ impl ReaderApp {
     fn detail_side_by_side(area: Rect) -> bool {
         area.height() < 600. && area.width() >= 480. && area.width() > area.height()
     }
+    /// 详情立体封面的纯绘制：阴影、mip 选取与正面裁切与 detail_ui 同源，
+    /// 无任何控件/状态/网络副作用。Detail 屏每帧与阅读器进场承接共用
+    /// 这一个出口——第一进场帧与上一帧详情逐像素同构只能靠同一函数。
+    fn paint_detail_cover(&self, painter: &Painter, card: Rect, title: &str, cover_id: &str, morph: f32) {
+        let volume = shelf::detail_volume(card, morph);
+        crate::shelf::paint_floor_one(painter, &volume, self.dark);
+        let texture = shelf::cover_pick(
+            self.cover_mips.get(cover_id),
+            self.covers.get(cover_id),
+            volume.cover,
+            volume.face_size,
+            painter.ctx().pixels_per_point(),
+        );
+        shelf::paint_detail_volume(painter, &volume, title, texture, self.dark);
+    }
+    /// detail_ui 在 draw 里吃的内容矩形（rail 偏移不能丢）——reader_ui
+    /// 从 full 复算同一布局，承接卡才落在上一帧完全相同的位置。
+    fn detail_content_rect(&self, full: Rect) -> Rect {
+        if Self::side_navigation(full) {
+            let rail_width = if full.width() >= 1400. { 176. } else { 96. };
+            Rect::from_min_max(full.min + vec2(rail_width, 0.), full.max)
+        } else {
+            full
+        }
+    }
+    /// Detail→分页承接路径：返回点精确匹配同 id 的 Detail 且非竖滚。
+    /// 等待门（真实纹理起钟）、失败退出承接与 animating 的哨兵排除
+    /// 全部只看这一个条件——书架/历史直入、章间等普通入口走原有
+    /// 时序（首帧照旧起钟、错误路径不动），装载节奏不受影响。
+    fn entry_continuation_path(&self, id: &str) -> bool {
+        !self.vertical && matches!(&self.reader_return, Screen::Detail(returned) if returned == id)
+    }
     /// iPad-sized detail page with a separate column beside the cover.
     fn detail_wide(area: Rect) -> bool {
         area.width() >= 1100. && area.height() >= 620.
@@ -2591,14 +2629,10 @@ impl ReaderApp {
         let (background, ink, _) = self.colors();
         ui.painter().rect_filled(full, 0., background);
         let tablet = Self::side_navigation(full);
-        let rail_width = if full.width() >= 1400. { 176. } else { 96. };
-        let content = if tablet {
-            Rect::from_min_max(full.min + vec2(rail_width, 0.), full.max)
-        } else {
-            // 竖屏底栏盖住内容区底部；书架舞台在 shelf_layout 里单独让位，
-            // 其余页沿用与旧浮标胶囊相同的滚动覆盖范围。
-            full
-        };
+        // detail_content_rect 是 detail/reader 承接共用布局的唯一出处。
+        // 竖屏底栏盖住内容区底部；书架舞台在 shelf_layout 里单独让位，
+        // 其余页沿用与旧浮标胶囊相同的滚动覆盖范围。
+        let content = self.detail_content_rect(full);
         let system_back = yejian_platform::take_back_requested()
             || ctx.input(|i| i.key_pressed(Key::BrowserBack));
         if system_back || ctx.input(|i| i.key_pressed(Key::Escape)) {
@@ -3988,10 +4022,6 @@ fn library_thumbnails(
         let spread = reveal.map_or(1., motion::spread_progress);
         if spread > 0.0005 {
             let dir = crate::params::params().spread.dir;
-            let texture = self.covers.get(&cover_id);
-            let mips = self.cover_mips.get(&cover_id);
-            let ppp = ui.ctx().pixels_per_point();
-            let dark = self.dark;
             // P1-6: the detail cover is the same solid book as on the shelf
             // — shelf::detail_volume interpolates Volume geometry from the
             // flat landing card (morph 0) to a ~12 deg oblique book (morph 1)
@@ -4003,17 +4033,7 @@ fn library_thumbnails(
             let morph = motion::smooth(spread);
             let title_str = book.title.clone();
             shelf::paint_spread(ui.painter(), area, spread, dir, |p, shift| {
-                let card = cover.translate(shift);
-                let volume = shelf::detail_volume(card, morph);
-                crate::shelf::paint_floor_one(p, &volume, dark);
-                let texture = shelf::cover_pick(
-                    mips,
-                    texture,
-                    volume.cover,
-                    volume.face_size,
-                    ppp,
-                );
-                shelf::paint_detail_volume(p, &volume, &title_str, texture, dark);
+                self.paint_detail_cover(p, cover.translate(shift), &title_str, &cover_id, morph);
             });
         }
         let (_, ink, muted) = self.colors();
@@ -4686,7 +4706,6 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
             return;
         };
         let ctx = ui.ctx().clone();
-        ui.painter().rect_filled(area, 0., self.reader_canvas_color());
         self.ask_page(id, self.page);
         let step: i32 = if self.spread && !self.vertical && area.width() > 700. {
             if self.spread_offset && self.page == 0 {
@@ -4986,24 +5005,67 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
         // here — outside the textured-page branch — so vertical or
         // not-yet-decoded readers still finish the entry and stop painting.
         let flip = crate::params::params().flip.clone();
+        // S1-R4 就绪门控：仅 Detail 承接路径在页纹理真实就绪前保持起始态
+        // ——哨兵曾在页图之前就起钟，第一读帧只剩 OLED 画布和控件（B 档
+        // frame-0206 整块黑）。等待期不逐帧空转：animating 对承接路径的
+        // 等待哨兵不报活动，纹理由 worker 事件唤醒；普通入口（书架/历史
+        // 直入、章间）首帧照旧起钟、错误时序不动，装载节奏保持原样。
+        let continuation_path = self.entry_continuation_path(id);
         let entry_p = if let Some(start) = self.reader_entry {
-            let started = if start.is_infinite() {
-                self.reader_entry = Some(now);
-                now
-            } else {
-                start
-            };
-            let p = motion::flip_entry_ease(
-                ((now - started) / (flip.entry_ms as f64 / 1000.).max(0.001)).clamp(0., 1.)
-                    as f32,
-            );
-            if p >= 1. {
+            if continuation_path && self.page_errors.contains_key(&(id.into(), self.page)) {
+                // 解码失败：退出承接直接展示可重试错误——不启动没有页图
+                // 的 peel（否则出场帧无内容斜扫还会再跳一次）。等待期间的
+                // 承接封面随 entry 关闭由 canvas 整幅接替，错误界面完整可读。
+                // 仅 Detail 承接路径；普通入口的错误时序保持原样。
                 self.reader_entry = None;
+                1.
+            } else {
+                let started = if start.is_infinite() {
+                    // 等待门只在 Detail 承接路径：页纹理真实就绪才起钟。
+                    // 普通入口首帧照旧 discharge（原有装载时序不变）。
+                    if !continuation_path
+                        || self.pages.contains_key(&(id.into(), self.page))
+                    {
+                        self.reader_entry = Some(now);
+                        // animating() 在 reader_ui 之前已经算过：承接路径
+                        // 此刻它还是非活动，不显式唤醒 peel 会冻在第一帧——
+                        // worker 事件只送一帧，时间推进要靠自己申请。
+                        ctx.request_repaint();
+                        now
+                    } else {
+                        f64::INFINITY
+                    }
+                } else {
+                    start
+                };
+                let p = motion::flip_entry_ease(
+                    ((now - started) / (flip.entry_ms as f64 / 1000.).max(0.001)).clamp(0., 1.)
+                        as f32,
+                );
+                if p >= 1. {
+                    self.reader_entry = None;
+                }
+                p
             }
-            p
         } else {
             1.
         };
+        // S1-R4 v2 承接（同帧决策）：只有从匹配的 Screen::Detail 进入的
+        // 分页 peel 且本帧进度未满时，未揭示区域保留真实详情封面——
+        // 与 detail_ui 同一 paint_detail_cover、同一内容矩形、morph=1。
+        // p≥1 的当帧、错误退出帧一律整幅 canvas 接手，封面/底色不会
+        // 残留到下一帧。其他入口保持原样的整幅预刷。
+        let entry_active = self.reader_entry.is_some() && entry_p < 1. && continuation_path;
+        if !entry_active {
+            ui.painter().rect_filled(area, 0., self.reader_canvas_color());
+        }
+        if entry_active {
+            let content = self.detail_content_rect(area);
+            let card = self.detail_cover_rect(content);
+            let title = book.title.clone();
+            let cover = self.cover_id(id);
+            self.paint_detail_cover(ui.painter(), card, &title, &cover, 1.);
+        }
         if self.vertical {
             self.vertical_ui(ui, page_viewport, id, book.page_count, now, &gesture);
         } else if let Some(error) = self.page_errors.get(&(id.into(), self.page)).cloned() {
@@ -5177,7 +5239,10 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
                             self.prefetch_blocked.remove(&(id.to_string(), partner));
                             self.ask_page(id, partner);
                         }
-                    } else {
+                    } else if !entry_active {
+                        // entry_active 承接阶段跳过：该提示直接画在 ui painter
+                        // 上、不受 bands clip，会越过未揭示区叠到承接封面
+                        // （partner 未解码时首帧即出现）。稳态行为不变。
                         ui.painter().text(
                             second_center,
                             Align2::CENTER_CENTER,
@@ -5253,8 +5318,30 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
                 let dir = if self.rtl { -1. } else { 1. };
                 let (dx, dy) = motion::spread_offset(entry_p);
                 let shift = vec2(dx * dir, dy);
-                for band in shelf::spread_clip(page_viewport, entry_p, dir) {
-                    let clipped = painter.with_clip_rect(band);
+                let canvas = self.reader_canvas_color();
+                // S1-R4 v2 双层 clip：承接进场 canvas 占满整个 area，
+                // bands 按 area 取、clip 落在未裁的 ui painter 上（painter
+                // 已裁 page_viewport，with_clip_rect 只会相交、扩不出 8pt
+                // 边）。band 全幅 canvas 先行，页图/页细节/滤镜在其
+                // page_viewport 子 clip 内合成——揭示带内任何位置都不可能
+                // 露出底下承接封面。非承接入口保持旧的 viewport bands 与
+                // 旧的整幅滤镜，逐像素行为不变。
+                let continuation = entry_active;
+                let band_host = if continuation { area } else { page_viewport };
+                for band in shelf::spread_clip(band_host, entry_p, dir) {
+                    let band_clip = if continuation {
+                        ui.painter().with_clip_rect(band)
+                    } else {
+                        painter.with_clip_rect(band)
+                    };
+                    if continuation {
+                        band_clip.rect_filled(band, 0., canvas);
+                    }
+                    let clipped = if continuation {
+                        band_clip.with_clip_rect(band.intersect(page_viewport))
+                    } else {
+                        band_clip.clone()
+                    };
                     for (page, target, mirror) in &queue {
                         if let Some(tex) = self.pages.get(&(id.into(), *page)) {
                             tex.paint_flip(
@@ -5267,19 +5354,55 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
                         }
                     }
                     self.paint_page_details(&clipped, id, &queue, pair, shift, (1. - entry_p).max(phase));
+                    if continuation {
+                        self.paint_reader_filter(&clipped, band.intersect(page_viewport));
+                    }
                 }
             }
         } else {
             let text = self
                 .stream_waiting_text(id, self.page)
                 .unwrap_or_else(|| "正在打开这一页…".into());
-            ui.put(
-                Rect::from_center_size(
-                    page_viewport.center(),
-                    vec2(page_viewport.width() - 40., 120.),
-                ),
-                Label::new(RichText::new(text).size(15.).color(Color32::LIGHT_GRAY)).wrap(),
-            );
+            if entry_active {
+                // 承接阶段：加载反馈不能写在封面上（首帧 ROI 必须像素级
+                // 等于详情帧）。位置复用详情信息列的真实布局：竖屏在卡
+                // 下方、宽屏在卡右侧、并排小屏在屏幕中部文本列——与详情
+                // 页本来的排印同一处，天然不盖卡。底部控制台让位；
+                // 用主题墨色（纸底可读），长状态文本按可用宽换行。
+                // 非承接入口位置/色保持原样。
+                let (_, ink, _) = self.colors();
+                let content = self.detail_content_rect(area);
+                let card = self.detail_cover_rect(content);
+                let console_top = if self.controls { page_fit.bottom() + 8. } else { content.bottom() };
+                let (x, top, width) = if Self::detail_side_by_side(content) {
+                    (
+                        content.center().x,
+                        (content.top() + 68.).min(console_top - 56.).max(content.top() + 8.),
+                        (content.right() - 24. - content.center().x).max(200.),
+                    )
+                } else if Self::detail_wide(content) {
+                    (card.right() + 72., card.top() + card.height() * 0.15, 392.)
+                } else {
+                    (
+                        content.left() + 24.,
+                        (card.bottom() + 16.).min(console_top - 56.).max(content.top() + 8.),
+                        (card.width() + 48.).min(content.width() - 48.),
+                    )
+                };
+                let width = width.min((content.right() - 24. - x).max(160.));
+                ui.put(
+                    Rect::from_min_size(pos2(x, top), vec2(width, 120.)),
+                    Label::new(RichText::new(text).size(15.).color(ink)).wrap(),
+                );
+            } else {
+                ui.put(
+                    Rect::from_center_size(
+                        page_viewport.center(),
+                        vec2(page_viewport.width() - 40., 120.),
+                    ),
+                    Label::new(RichText::new(text).size(15.).color(Color32::LIGHT_GRAY)).wrap(),
+                );
+            }
         }
         // Dragging past the chapter's first or last page surfaces a quiet
         // boundary hint at the edge being pulled open.
@@ -5334,7 +5457,12 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
                 );
             }
         }
-        self.paint_reader_filter(ui.painter(), page_viewport);
+        // 承接进场期间滤镜已随 bands 逐带合成（揭示带内的暖色/调光），
+        // 这里再整幅叠加会弄脏未揭示区的承接封面。非承接路径保持原样
+        // 的整幅滤镜；收尾（entry_p≥1）后与原先完全一致。
+        if !entry_active {
+            self.paint_reader_filter(ui.painter(), page_viewport);
+        }
         if entry_p >= 1. { self.paint_corner_hud(ui.painter(), area, &book, id); }
         if !matches!(&self.screen, Screen::Reader(current) if current == id) {
             return;

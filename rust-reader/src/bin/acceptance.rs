@@ -3187,7 +3187,52 @@ fn main() -> Result<()> {
     h.wait(ReaderApp::covers_loaded)?;
     h.click("open-book")?;
     h.frames(65)?;
+    // S1-R4 v2 黑帧回归断言（像素级）：稳定详情帧与第一进场帧在封面卡
+    // 中央 ROI 必须逐像素一致——反例 B/continuous/frame-0206 是整块
+    // OLED 黑（exact match 0.0）。ROI 取卡内 25%..75% × 20%..80%：
+    // 远离圆角/描边/发线；斜扫前沿要 spread≈.35（约 9 帧）才扫到这一带，
+    // 早帧无论解码多快都落在未揭示区，承接帧必须就是详情原样。近似
+    // 阈值（网格占比/颜色比例）不够格，这里逐字节比 RGB。
+    h.frame(vec![], Some("reader-entry-detail-before"))?;
     h.read_from_beginning()?;
+    anyhow::ensure!(
+        h.app.screen_name() == "reader",
+        "reader entry: first frame is not the reader (got {}) — wrong comparison target",
+        h.app.screen_name()
+    );
+    h.frame(vec![], Some("reader-entry-first"))?;
+    {
+        let before = h.captured_pixels("reader-entry-detail-before")?;
+        let first = h.captured_pixels("reader-entry-first")?;
+        let (w, _) = (h.size[0] as usize, h.size[1] as usize);
+        let hgt_f = h.size[1] as f32 - 24. - 20.;
+        let (card_left, card_top, card_w, card_h) = detail_card_rect(h.size[0] as f32, hgt_f);
+        let (x0, x1) = (
+            (card_left + card_w * 0.25) as usize,
+            (card_left + card_w * 0.75) as usize,
+        );
+        let (y0, y1) = (
+            // card_top 已含顶部 insets（与 ui 的 detail_cover_rect 同一坐标系），
+            // 不能再加——spread_mid_check 的采样行同样是直接用。
+            (card_top + card_h * 0.20) as usize,
+            (card_top + card_h * 0.80) as usize,
+        );
+        let (mut same, mut n) = (0u32, 0u32);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = (y * w + x) * 4;
+                n += 1;
+                if before[i..i + 3] == first[i..i + 3] {
+                    same += 1;
+                }
+            }
+        }
+        let frac = same as f64 / n as f64;
+        anyhow::ensure!(
+            frac > 0.98,
+            "reader entry: first-frame cover ROI exact-match {frac:.3} vs detail (black-canvas/regression) — want ≈1.0"
+        );
+    }
     h.wait(ReaderApp::page_loaded)?;
     // Prefetch the second page before checking the two-page arrangement.
     h.frames(10)?;
