@@ -15,6 +15,7 @@ mod ui;
 mod vertical;
 mod worker;
 pub use ui::ReaderApp;
+pub use sources::cover_key;
 
 /// floorscan 阴影开/关对照（验收专用，产品恒 true）。
 pub static FLOOR_SHADOW_ENABLED: &std::sync::atomic::AtomicBool = &shelf::FLOOR_SHADOW_ENABLED;

@@ -1247,6 +1247,41 @@ impl ReaderApp {
             })
             .collect()
     }
+    fn follow_entry(title: String, snapshot: String) -> Book {
+        Book { id: format!("follow:{snapshot}"), title, ..Default::default() }
+    }
+    fn follow_book_by_id(&self, id: &str) -> Option<Book> {
+        let snapshot = id.strip_prefix("follow:")?;
+        self.sources
+            .shelf_follows()
+            .into_iter()
+            .find(|(_, _, _, key)| key == snapshot)
+            .map(|(_, _, title, key)| Self::follow_entry(title, key))
+    }
+    /// Virtual follow:<snapshot> entries for follows without a local chapter.
+    fn virtual_follow_books(&self) -> Vec<Book> {
+        self.sources
+            .shelf_follows()
+            .into_iter()
+            .filter(|(source, manga, _, _)| {
+                !self.chapters.iter().any(|link| link.metadata.source_id == *source && link.metadata.manga_id == *manga)
+            })
+            .filter(|(_, _, title, _)| {
+                // Uncategorised entries only show in the unfiltered shelf.
+                if !self.category.is_empty() {
+                    return false;
+                }
+                let query = self.query.trim().to_lowercase();
+                query.is_empty() || title.to_lowercase().contains(&query)
+            })
+            .map(|(_, _, title, snapshot)| Self::follow_entry(title, snapshot))
+            .collect()
+    }
+    fn shelf_books(&self) -> Vec<Book> {
+        let mut books = self.visible_books();
+        books.extend(self.virtual_follow_books());
+        books
+    }
     fn chapter(&self, id: &str) -> Option<&ChapterMetadata> {
         self.chapter_indices
             .get(id)
@@ -1377,7 +1412,7 @@ impl ReaderApp {
             .collect()
     }
     fn replace_books(&mut self, books: Vec<Book>) {
-        let previous = self.visible_books();
+        let previous = self.shelf_books();
         let selected = if previous.is_empty() {
             None
         } else {
@@ -1389,7 +1424,7 @@ impl ReaderApp {
             )
         };
         self.books = books;
-        let visible = self.visible_books();
+        let visible = self.shelf_books();
         if let Some(id) = selected {
             if let Some(i) = visible.iter().position(|b| self.same_series(&b.id, &id)) {
                 self.motion.focus = i as f32;
@@ -1694,6 +1729,10 @@ impl ReaderApp {
         self.visible_covers.insert(id.into());
         self.cover_clock += 1;
         self.cover_usage.insert(id.into(), self.cover_clock);
+        // Virtual covers arrive through the source-covers pipeline, not the file worker.
+        if id.starts_with("follow:") {
+            return;
+        }
         if !self.covers.contains_key(id)
             && !self.cover_failed.contains(id)
             && self.cover_pending.insert(id.into())
@@ -1907,6 +1946,13 @@ impl ReaderApp {
         self.setting("reader-spread-offset", self.spread_offset.to_string());
     }
     fn open_reader(&mut self, book: &Book) {
+        if let Some(snapshot) = book.id.strip_prefix("follow:") {
+            self.flight = None;
+            self.tab = Tab::Sources;
+            self.screen = Screen::Library;
+            self.sources.open_follow_snapshot(&snapshot.to_string());
+            return;
+        }
         self.flush_position();
         self.apply_reader_prefs(book);
         if !matches!(self.screen, Screen::Reader(_)) {
@@ -2086,7 +2132,7 @@ impl ReaderApp {
                 self.send(Command::Refresh);
             }
             Screen::Detail(id) => {
-                let books = self.visible_books();
+                let books = self.shelf_books();
                 self.shelf_viewport = area;
                 let shifted = area.translate(vec2(0., self.shelf_shift));
                 let layout = self.shelf_layout(shifted);
@@ -2954,6 +3000,27 @@ impl ReaderApp {
             }
         }
         self.dialogs(&ctx);
+        self.sources.retry_failed_covers();
+        let mut want = Vec::new();
+        for (source, _, _, snapshot) in self.sources.shelf_follows() {
+            let id = format!("follow:{snapshot}");
+            if !self.visible_covers.contains(&id) || self.cover_mips.contains_key(&id) {
+                continue;
+            }
+            let Some(url) = self.sources.follow_snapshot_cover(&snapshot) else { continue };
+            let key = crate::sources::cover_key(&source, &url);
+            match self.sources.take_cover_image(&key) {
+                Some(image) => {
+                    self.cover_mips.insert(id.clone(), shelf::CoverMips::upload(&ctx, &format!("cover-{id}"), &image));
+                    self.covers.insert(id.clone(), ctx.load_texture(format!("cover-{id}"), image, TextureOptions::LINEAR));
+                    ctx.request_repaint();
+                }
+                None => want.push(crate::sources::CoverReq { key, source, url }),
+            }
+        }
+        if !want.is_empty() {
+            self.sources.want_covers(want);
+        }
         self.trim_covers();
         self.frame_is_animating = self.animating(now, entrance);
         if self.frame_is_animating {
@@ -3169,7 +3236,7 @@ impl ReaderApp {
         // 会用虚拟总高做居中基准，把「清除搜索」按钮压出视口（hitbox 照
         // 常登记但 ui.interact 被裁剪，点击落空）——回归
         // 「clear search did not restore the shelf」的根因。
-        if self.startup_error.is_some() || !self.ready || self.visible_books().is_empty() {
+        if self.startup_error.is_some() || !self.ready || self.shelf_books().is_empty() {
             self.shelf_shift = 0.;
             self.library_ui(ui, area, now, entrance);
             return;
@@ -3297,7 +3364,7 @@ impl ReaderApp {
             );
             return;
         }
-        let books = self.visible_books();
+        let books = self.shelf_books();
         if books.len() <= 1 {
             self.motion.select(0., now, true);
         }
@@ -3703,6 +3770,8 @@ impl ReaderApp {
                 action,
                 if has_progress {
                     "继续阅读"
+                } else if book.id.starts_with("follow:") {
+                    "在书源中打开"
                 } else {
                     "开始阅读"
                 },
@@ -3998,7 +4067,9 @@ fn library_thumbnails(
         }
     }
     fn detail_ui(&mut self, ui: &mut Ui, area: Rect, id: &str) {
-        let Some(book) = self.books.iter().find(|b| b.id == id).cloned() else {
+        let Some(book) = self
+            .books.iter().find(|b| b.id == id).cloned().or_else(|| self.follow_book_by_id(id))
+        else {
             return;
         };
         let cover_id = self.cover_id(id);
@@ -4064,6 +4135,13 @@ fn library_thumbnails(
             .unwrap_or_else(|| book.title.clone());
         let text = if let Some(chapter) = self.chapter(id) {
             format!("{} · {} 页", chapter.chapter_title, book.page_count)
+        } else if let Some(snapshot) = id.strip_prefix("follow:") {
+            match self.sources.follow_stats(snapshot) {
+                Some((fresh, _, _)) if fresh > 0 => format!("追更中 · {fresh} 话更新"),
+                Some((_, total, true)) => format!("追更中 · 检查失败 · 共 {total} 话"),
+                Some((_, total, _)) => format!("追更中 · 共 {total} 话"),
+                None => "追更中".into(),
+            }
         } else if book.author.is_empty() {
             format!(
                 "{} 页 · {}",
@@ -4126,7 +4204,9 @@ fn library_thumbnails(
         let can_restart = book.current_page > 0 || book.page_fraction > 0.;
         let width = width.min(ui.available_width());
         let (rect, _) = ui.allocate_exact_size(vec2(width, primary_height), Sense::hover());
-        let action = if book.last_read_at.is_some() {
+        let action = if id.starts_with("follow:") {
+            "在书源中打开".to_string()
+        } else if book.last_read_at.is_some() {
             format!("继续阅读 · 第 {} 页", book.current_page + 1)
         } else {
             "开始阅读".to_string()
@@ -4134,6 +4214,10 @@ fn library_thumbnails(
         if self.button(ui, "read", rect, &action, true) {
             self.flight = None;
             self.open_reader(book);
+        }
+        // A virtual follow must never bind tracking to the fake book:follow key.
+        if id.starts_with("follow:") {
+            return;
         }
         let mut row: Vec<(&str, String)> = Vec::new();
         if can_restart {
@@ -4259,6 +4343,10 @@ fn detail_column(ui: &mut Ui, app: &mut ReaderApp, book: &Book, id: &str, title:
 /// 内联分组卡：≥2 章渲染章节列表（正/倒序胶囊 + 前 6 章 + 查看全部）；
 /// 单卷本地书退化为阅读进度与卷宗概览（栏宽由 detail_column 钉死）。
 fn detail_card(ui: &mut Ui, app: &mut ReaderApp, book: &Book, id: &str, siblings: &mut Vec<(Book, String)>) {
+    // Follow-only entries have no local volume: no 0/0 progress card. S3 adds metadata.
+    if id.starts_with("follow:") {
+        return;
+    }
     let p = crate::design::palette(app.dark);
     crate::design::grouped_card(ui, p, |ui| {
         ui.set_width(ui.available_width());
@@ -7331,7 +7419,7 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
     }
     /// 书架焦点书的 id。藏书一览网格下线后，验收用它在「书架 → 详情 → 阅读」链路里核对身份。
     pub fn shelf_focus_book_id(&self) -> Option<String> {
-        let books = self.visible_books();
+        let books = self.shelf_books();
         if books.is_empty() {
             return None;
         }
@@ -7340,7 +7428,7 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
     }
     /// 焦点书标题。验收用它核对详情页标题，不再靠"第一行大字"猜。
     pub fn shelf_focus_book_title(&self) -> Option<String> {
-        let books = self.visible_books();
+        let books = self.shelf_books();
         if books.is_empty() {
             return None;
         }
@@ -7363,7 +7451,7 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
         }
     }
     pub fn shelf_book_count(&self) -> usize {
-        self.visible_books().len()
+        self.shelf_books().len()
     }
     /// 当前连续焦点槽位（拖动/吸附动画进行中为小数）。验收用来
     /// 钉半槽跨越的确切帧号。
@@ -7425,6 +7513,51 @@ impl eframe::App for ReaderApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn seed_follow(root: &std::path::Path, source: &str, manga: &str, snapshot: &str) {
+        let json = format!(r#"{{"follows":[{{"source_id":"{source}","manga_id":"{manga}","title":"T-{manga}","snapshot":"{snapshot}","known":[],"fresh":[],"total":0}}]}}"#);
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::write(root.join("follows.json"), json).unwrap();
+    }
+    #[test]
+    fn follow_only_works_join_the_shelf_and_open_in_the_source() {
+        let root = tempfile::tempdir().unwrap();
+        seed_follow(root.path(), "source.a", "story", "snap1");
+        let ctx = Context::default();
+        let mut app = ReaderApp::new(root.path().into(), ctx.clone());
+        assert_eq!(app.shelf_books().len(), 1);
+        assert_eq!(app.shelf_books()[0].id, "follow:snap1");
+        // Category filters hide uncategorised virtual entries entirely.
+        app.category = "已完结".into();
+        assert!(app.virtual_follow_books().is_empty());
+        app.category.clear();
+        // The file worker never receives virtual cover requests.
+        app.ask_cover("follow:snap1");
+        assert!(!app.cover_pending.iter().any(|id| id.starts_with("follow:")));
+        // A same-named local book on another source never merges.
+        let mut foreign = linked("local", "c1");
+        foreign.metadata.manga_id = "story".into();
+        foreign.metadata.source_id = "source.b".into();
+        app.books = vec![book("local")];
+        app.replace_links(vec![foreign]);
+        assert_eq!(app.shelf_books().len(), 2, "same manga id on another source stays separate: one local + one virtual");
+        // A local chapter of the same work folds the virtual into one entry.
+        app.replace_links(vec![linked("local", "c1")]);
+        let books = app.shelf_books();
+        assert_eq!(books.len(), 1, "virtual and local merge into one entry");
+        assert_eq!(books[0].id, "local");
+        // An open detail survives the merge: it keeps resolving the follow.
+        assert_eq!(app.follow_book_by_id("follow:snap1").map(|b| b.title), Some("T-story".to_string()));
+        app.replace_links(vec![]);
+        app.books = vec![];
+        // open_reader itself routes virtual ids: source browser, no reader.
+        let pages_before = app.page_pending.len();
+        let virtual_book = app.shelf_books().remove(0);
+        app.open_reader(&virtual_book);
+        assert!(!matches!(app.screen, Screen::Reader(_)));
+        assert_eq!(app.page_pending.len(), pages_before);
+        assert!(matches!(app.screen, Screen::Library) && app.tab == Tab::Sources);
+    }
 
     #[test]
     fn reader_tap_presets_and_instant_turn_preserve_navigation() {

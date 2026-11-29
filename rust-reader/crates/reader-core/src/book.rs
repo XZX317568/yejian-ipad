@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 /// of the viewport relative to the full image height, clamped to `0.0..=1.0`.
 /// It makes tall, continuously scrolled pages reopen where the reader left
 /// off. Values written by readers that predate this field decode as `0.0`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Book {
     pub id: String,
     pub title: String,

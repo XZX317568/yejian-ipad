@@ -2587,6 +2587,83 @@ fn record_pass(h: &mut Harness) -> Result<()> {
     Ok(())
 }
 
+/// S2b: a follow-only work is one virtual shelf entry, opens its detail, and
+/// its primary action routes to the source browser — never the archive reader.
+fn follows_pass(output: &Path, data: &Path) -> Result<()> {
+    let fixture_write = |root: &Path, rel: String, bytes: &[u8]| -> Result<()> {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().context("dir")?)?;
+        Ok(std::fs::write(path, bytes)?)
+    };
+    let root = data.join("follows-library");
+    let snapshot = "00000000000000f1";
+    let url = "https://offline.invalid/cover.png".to_string();
+    let manga = yejian_sources::Manga { source_key: "local.filter-acceptance".into(), key: "follow-manga".into(), title: "追更样书".into(), cover: Some(url.clone()), ..Default::default() };
+    fixture_write(&root, format!("download-work/snapshots/{snapshot}.manga"), manga.to_postcard_bytes().as_slice())?;
+    let cover_key = yejian::cover_key("local.filter-acceptance", &url);
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(8, 12, image::Rgb([120, 60, 30])).write_to(&mut png, image::ImageFormat::Png)?;
+    fixture_write(&root, format!("source-covers/{cover_key}.img"), &png.into_inner())?;
+    std::fs::write(root.join("follows.json"), serde_json::to_vec(&serde_json::json!({
+        "follows": [{"source_id": "local.filter-acceptance", "manga_id": "follow-manga",
+            "title": "追更样书", "snapshot": snapshot, "known": [], "fresh": [], "total": 0}]
+    }))?)?;
+    let mut h = Harness::new(root, output.to_path_buf())?;
+    h.size = [834, 1194];
+    h.wait(ReaderApp::ready)?;
+    h.app.prepare_source_acceptance("browse")?;
+    h.wait(ReaderApp::source_browser_ready)?;
+    h.click("nav-library")?;
+    h.frames(30)?;
+    anyhow::ensure!(
+        h.app.shelf_focus_book_title().as_deref() == Some("追更样书")
+            && h.app.shelf_focus_book_id().is_some_and(|id| id.starts_with("follow:")),
+        "follows: the follow-only work is not on the shelf: {:?}",
+        h.app.shelf_focus_book_title()
+    );
+    // The shelf's own read button must take the same source-browser route, never the archive.
+    h.click("shelf-read")?;
+    h.frames(6)?;
+    anyhow::ensure!(
+        h.app.screen_name() == "library" && h.app.detail_book_id().is_none() && h.app.current_book_id().is_none(),
+        "follows: shelf-read opened a reader or detail for a virtual entry"
+    );
+    h.wait(|app| app.source_browser_report()["busy"] == false)?;
+    h.click("nav-library")?;
+    h.frames(6)?;
+    h.click("shelf-center")?;
+    h.frames(60)?;
+    anyhow::ensure!(
+        h.app.screen_name() == "detail" && h.app.detail_book_id().is_some_and(|id| id.starts_with("follow:")),
+        "follows: tapping the entry did not open its detail: {}",
+        h.app.screen_name()
+    );
+    h.frame(vec![], Some("follow-detail"))?;
+    anyhow::ensure!(h.texts.iter().any(|(text, _)| text.contains("追更")), "follows: detail text missing");
+    anyhow::ensure!(!h.painted_images.is_empty(), "follows: detail has no rendered cover");
+    h.click("read")?;
+    h.frames(8)?;
+    // The selected source proves nothing — prepare already set it; chapters must load.
+    h.wait(|app| {
+        let report = app.source_browser_report();
+        report["source"] == "local.filter-acceptance" && report["loaded"] == true && report["busy"] == false
+    })?;
+    anyhow::ensure!(
+        h.app.screen_name() == "library" && h.app.detail_book_id().is_none(),
+        "follows: the primary action did not leave the detail for the source browser"
+    );
+    anyhow::ensure!(h.app.screen_name() != "reader", "follows: virtual entries never open the archive reader");
+    h.frames(4)?;
+    h.frame(vec![], Some("follow-source-browser"))?;
+    scroll_page(&mut h, -320.)?;
+    anyhow::ensure!(
+        h.texts.iter().any(|(text, _)| text == "第 2 话"),
+        "follows: the followed work's chapter list did not load"
+    );
+    println!("FOLLOWS: virtual entry -> detail -> source browser PASS");
+    Ok(())
+}
+
 fn reader_hud_pass(output: &Path, data: &Path) -> Result<()> {
     // Separate fixture library: HUD preference changes must not override
     // the main acceptance scenarios that deliberately test global defaults.
@@ -3628,6 +3705,7 @@ fn main() -> Result<()> {
         std::thread::sleep(Duration::from_millis(15));
     }
     h.frame(vec![], Some("download-recovery-retry"))?;
+    follows_pass(&output, &data)?;
     reader_hud_pass(&output, &data)?;
     println!(
         "PASS: import, cover open/return, single-book drag and interrupted flight, one-tap start/resume/back at phone and large text, paged/spread, continuous seams and fractional restore, grouped chapters, recoverable queue, idle stops. Captures at {}",

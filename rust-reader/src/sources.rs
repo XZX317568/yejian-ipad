@@ -783,10 +783,10 @@ pub(crate) const FOLLOW_INTERVAL_CHOICES: &[(u64, &str)] = &[
 /// One cover the results grid wants on screen.
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct CoverReq {
-    key: String,
-    source: String,
-    url: String,
+pub struct CoverReq {
+    pub key: String,
+    pub source: String,
+    pub url: String,
 }
 /// `CoverReq` resolved through the source's interpreter, ready for raw HTTP on
 
@@ -1685,7 +1685,7 @@ pub struct Sources {
     /// URLs that failed once this session; placeholders render instead of
 
     /// hammering a dead image host every frame.
-    cover_failed: HashSet<String>,
+    cover_failed: std::collections::HashMap<String, std::time::Instant>,
     cover_ready: std::collections::HashMap<String, Option<ColorImage>>,
     cover_missing_disk: HashSet<String>,
     cover_textures: std::collections::HashMap<String, TextureHandle>,
@@ -1970,7 +1970,7 @@ fn follow_cover_path(root: &Path, snapshot: &str) -> anyhow::Result<PathBuf> {
 
 /// image shared by two manga is fetched and cached once.
 
-fn cover_key(source: &str, url: &str) -> String {
+pub fn cover_key(source: &str, url: &str) -> String {
     identity_id(source, url, "cover")
 }
 fn source_cover_path(root: &Path, key: &str) -> anyhow::Result<PathBuf> {
@@ -2703,7 +2703,7 @@ impl Sources {
             cover_queue: VecDeque::new(),
             cover_inflight: HashSet::new(),
             cover_outstanding: 0,
-            cover_failed: HashSet::new(),
+            cover_failed: Default::default(),
             cover_ready: Default::default(),
             cover_missing_disk: HashSet::new(),
             cover_textures: Default::default(),
@@ -2969,6 +2969,50 @@ impl Sources {
         url
     }
 
+    /// `(source_id, manga_id, title, snapshot_key)` per follow.
+    pub fn shelf_follows(&self) -> Vec<(String, String, String, String)> {
+        self.follows.iter().map(|f| (f.source_id.clone(), f.manga_id.clone(), f.title.clone(), f.snapshot.clone())).collect()
+    }
+    pub fn follow_snapshot_cover(&mut self, snapshot: &str) -> Option<String> {
+        let index = self.follows.iter().position(|f| f.snapshot == snapshot)?;
+        self.follow_cover_url(index)
+    }
+    pub fn take_cover_image(&mut self, key: &str) -> Option<ColorImage> {
+        if let Some(ready) = self.cover_ready.remove(key) {
+            return ready;
+        }
+        if self.cover_missing_disk.contains(key) {
+            return None;
+        }
+        let image = source_cover_path(&self.root, key)
+            .ok()
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| image::load_from_memory(&bytes).ok())
+            .map(|image| {
+                let rgba = image.to_rgba8();
+                ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw())
+            });
+        if image.is_none() {
+            self.cover_missing_disk.insert(key.to_string());
+        }
+        image
+    }
+    pub fn want_covers(&mut self, want: Vec<CoverReq>) {
+        self.plan_covers(want);
+    }
+    pub fn open_follow_snapshot(&mut self, snapshot: &str) {
+        if let Some(index) = self.follows.iter().position(|f| f.snapshot == snapshot) {
+            self.open_follow(index);
+        }
+    }
+    pub fn follow_stats(&self, snapshot: &str) -> Option<(usize, usize, bool)> {
+        self.follows.iter().find(|f| f.snapshot == snapshot).map(|f| (f.fresh.len(), f.total, f.error.is_some()))
+    }
+    pub fn retry_failed_covers(&mut self) {
+        let cutoff = std::time::Instant::now() - std::time::Duration::from_secs(30);
+        self.cover_failed.retain(|_, failed| *failed > cutoff);
+    }
+
     fn cover_texture(&mut self, ctx: &Context, snapshot: &str) -> Option<TextureHandle> {
         // Covers saved before the `source-covers` unification stay readable;
 
@@ -3064,7 +3108,7 @@ impl Sources {
         let skip: HashSet<String> = self
             .cover_inflight
             .iter()
-            .chain(self.cover_failed.iter())
+            .chain(self.cover_failed.keys())
             .cloned()
             .collect();
         plan_covers(&mut self.cover_queue, want, &skip);
@@ -4335,7 +4379,7 @@ impl Sources {
             self.cover_outstanding = self.cover_outstanding.saturating_sub(1);
             self.cover_inflight.remove(&done.key);
             if done.image.is_none() {
-                self.cover_failed.insert(done.key.clone());
+                self.cover_failed.insert(done.key.clone(), std::time::Instant::now());
             }
             self.cover_ready.insert(done.key, done.image);
         }
@@ -6885,7 +6929,7 @@ mod tests {
             cover_queue: VecDeque::new(),
             cover_inflight: HashSet::new(),
             cover_outstanding: 0,
-            cover_failed: HashSet::new(),
+            cover_failed: Default::default(),
             cover_ready: Default::default(),
             cover_missing_disk: HashSet::new(),
             cover_textures: Default::default(),
