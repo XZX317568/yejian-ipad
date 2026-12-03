@@ -67,6 +67,17 @@ pub enum PageAnim {
     None,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WorkResume {
+    pub chapter_id: String,
+    pub page: usize,
+    #[serde(default)]
+    pub fraction: f32,
+    #[serde(default)]
+    pub page_count: usize,
+    #[serde(default)]
+    pub read_at: i64,
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReaderPrefs {
     pub mode: Mode,
@@ -153,26 +164,38 @@ pub fn key_for(metadata: Option<&ChapterMetadata>, book_id: &str) -> String {
 }
 
 #[derive(Default, Serialize, Deserialize)]
-struct Store {
-    prefs: HashMap<String, ReaderPrefs>,
+pub struct ReaderPrefsFile {
+    #[serde(default)]
+    pub prefs: HashMap<String, ReaderPrefs>,
+    #[serde(default)]
+    pub work_resume: HashMap<String, WorkResume>,
 }
 
 const FILE: &str = "reader-prefs.json";
 
-pub fn load(root: &Path) -> anyhow::Result<HashMap<String, ReaderPrefs>> {
+pub fn load_all(root: &Path) -> anyhow::Result<(HashMap<String, ReaderPrefs>, HashMap<String, WorkResume>)> {
     let path = root.join(FILE);
     match std::fs::read(&path) {
-        Ok(bytes) => Ok(serde_json::from_slice::<Store>(&bytes)
-            .map_err(|error| anyhow::anyhow!("阅读设置损坏：{error}"))?
-            .prefs),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+        Ok(bytes) => {
+            let store = serde_json::from_slice::<ReaderPrefsFile>(&bytes)
+                .map_err(|error| anyhow::anyhow!("阅读设置损坏：{error}"))?;
+            Ok((store.prefs, store.work_resume))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok((HashMap::new(), HashMap::new()))
+        }
         Err(error) => Err(anyhow::anyhow!("读取 {} 失败：{error}", path.display())),
     }
 }
 
-pub fn save(root: &Path, prefs: &HashMap<String, ReaderPrefs>) -> anyhow::Result<()> {
-    let bytes = serde_json::to_vec(&Store {
+pub fn save_all(
+    root: &Path,
+    prefs: &HashMap<String, ReaderPrefs>,
+    resumes: &HashMap<String, WorkResume>,
+) -> anyhow::Result<()> {
+    let bytes = serde_json::to_vec(&ReaderPrefsFile {
         prefs: prefs.clone(),
+        work_resume: resumes.clone(),
     })?;
     std::fs::create_dir_all(root)?;
     let path = root.join(FILE);
@@ -182,6 +205,17 @@ pub fn save(root: &Path, prefs: &HashMap<String, ReaderPrefs>) -> anyhow::Result
         let _ = std::fs::remove_file(&tmp);
         anyhow::anyhow!("写入 {} 失败：{error}", path.display())
     })
+}
+
+#[allow(dead_code)]
+pub fn load(root: &Path) -> anyhow::Result<HashMap<String, ReaderPrefs>> {
+    load_all(root).map(|(prefs, _)| prefs)
+}
+
+#[allow(dead_code)]
+pub fn save(root: &Path, prefs: &HashMap<String, ReaderPrefs>) -> anyhow::Result<()> {
+    let (_, resumes) = load_all(root).unwrap_or_default();
+    save_all(root, prefs, &resumes)
 }
 
 #[cfg(test)]
@@ -281,5 +315,30 @@ mod tests {
         assert_eq!(loaded["k"].bookmarks, vec![1, 3, 4]);
         assert!(loaded["k"].is_bookmarked(3));
         assert!(!loaded["k"].is_bookmarked(2));
+    }
+
+    #[test]
+    fn work_resumes_persist_independently_of_prefs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut resumes = HashMap::new();
+        resumes.insert(
+            "source:src\x1fmanga".into(),
+            WorkResume {
+                chapter_id: "c2".into(),
+                page: 5,
+                fraction: 0.25,
+                page_count: 10,
+                read_at: 123456,
+            },
+        );
+        let prefs = HashMap::new();
+        save_all(dir.path(), &prefs, &resumes).unwrap();
+
+        let (loaded_prefs, loaded_resumes) = load_all(dir.path()).unwrap();
+        assert!(loaded_prefs.is_empty());
+        assert_eq!(loaded_resumes.len(), 1);
+        assert_eq!(loaded_resumes["source:src\x1fmanga"].chapter_id, "c2");
+        assert_eq!(loaded_resumes["source:src\x1fmanga"].page, 5);
+        assert!((loaded_resumes["source:src\x1fmanga"].fraction - 0.25).abs() < 0.001);
     }
 }

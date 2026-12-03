@@ -555,6 +555,7 @@ pub struct DownloadedChapter {
     pub metadata: ChapterMetadata,
     /// Page reached while reading online, carried into the library book.
     pub read_page: Option<usize>,
+    pub read_fraction: f32,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum DownloadStatus {
@@ -621,6 +622,8 @@ struct DownloadTask {
 
     #[serde(default)]
     read_page: Option<usize>,
+    #[serde(default)]
+    read_fraction: f32,
     /// When `read_page` last moved; lets 继续阅读 pick the most recently read
 
     /// chapter across library books and online streams.
@@ -670,6 +673,7 @@ impl DownloadTask {
             manga_snapshot: None,
             chapter_snapshot: Some(chapter.to_postcard_bytes()),
             read_page: None,
+            read_fraction: 0.,
             read_at: None,
             status: DownloadStatus::Queued,
             error: None,
@@ -1017,6 +1021,7 @@ pub struct StreamState {
     pub signature: Option<String>,
     /// Where the user left off in this chapter, kept across app restarts.
     pub page: Option<usize>,
+    pub fraction: f32,
 }
 /// Task ids are always the 16 lowercase hex digits produced by `identity_id`.
 
@@ -2815,6 +2820,7 @@ impl Sources {
                 path,
                 metadata: task.metadata(),
                 read_page: task.read_page,
+                read_fraction: task.read_fraction,
             });
         }
         None
@@ -3572,7 +3578,22 @@ impl Sources {
             stopped,
             signature: task.pages_signature.clone(),
             page: task.read_page,
+            fraction: task.read_fraction,
         })
+    }
+    pub fn set_stream_position(&mut self, id: &str, page: usize, fraction: f32) {
+        let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) else {
+            return;
+        };
+        if task.read_page == Some(page) && (task.read_fraction - fraction).abs() < 0.0001 {
+            return;
+        }
+        task.read_page = Some(page);
+        task.read_fraction = fraction;
+        task.read_at = Some(follows::now() as i64);
+        if let Err(error) = self.persist() {
+            self.status = format!("阅读位置保存失败：{error:#}");
+        }
     }
     /// Remembers the page of a chapter read online so it reopens there.
 

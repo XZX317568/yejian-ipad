@@ -19,6 +19,7 @@ pub enum Command {
         path: PathBuf,
         metadata: ChapterMetadata,
         read_page: Option<usize>,
+        read_fraction: f32,
     },
     Image {
         id: String,
@@ -229,12 +230,13 @@ impl Worker {
                                 path,
                                 metadata,
                                 read_page,
+                                read_fraction,
                             } => {
                                 let result=(||->anyhow::Result<()> {
                                     let book=library.import(&path)?;
                                     library.link_chapter(&book.id,&metadata)?;
                                     if let Some(page)=read_page.filter(|_| book.current_page==0) {
-                                        library.save_progress(&book.id,page.min(book.page_count.saturating_sub(1)),false)?;
+                                        library.save_position(&book.id,page.min(book.page_count.saturating_sub(1)),read_fraction,false)?;
                                     }
                                     Ok(())
                                 })();
@@ -1067,6 +1069,7 @@ mod tests {
                 path: tmp.path().join("missing.cbz"),
                 metadata: metadata.clone(),
                 read_page: None,
+                read_fraction: 0.,
             })
             .unwrap();
         assert!(
@@ -1078,6 +1081,7 @@ mod tests {
                 path: archive.clone(),
                 metadata,
                 read_page: None,
+                read_fraction: 0.,
             })
             .unwrap();
         assert!(

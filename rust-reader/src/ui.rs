@@ -352,6 +352,7 @@ pub struct ReaderApp {
     bookmarks: Vec<usize>,
     reader_globals: crate::reader_prefs::ReaderPrefs,
     reader_prefs: HashMap<String, crate::reader_prefs::ReaderPrefs>,
+    work_resumes: HashMap<String, crate::reader_prefs::WorkResume>,
     dark: bool,
     reduced: bool,
     theme: String,
@@ -387,7 +388,7 @@ pub struct ReaderApp {
 impl ReaderApp {
     pub fn new(root: PathBuf, ctx: Context) -> Self {
         let backup_path = root.join("backup.yejian.zip").to_string_lossy().to_string();
-        let reader_prefs = crate::reader_prefs::load(&root).unwrap_or_default();
+        let (reader_prefs, work_resumes) = crate::reader_prefs::load_all(&root).unwrap_or_default();
         let reader_defaults = crate::reader_prefs::ReaderPrefs::default();
         let (shelf_prompted, shelf_prompt_store_corrupt) = match crate::follows::load_prompted(&root) {
             Ok(set) => (set, false),
@@ -495,6 +496,7 @@ impl ReaderApp {
             bookmarks: reader_defaults.bookmarks.clone(),
             reader_globals: reader_defaults,
             reader_prefs,
+            work_resumes,
             dark: false,
             reduced: false,
             theme: "system".into(),
@@ -719,6 +721,7 @@ impl ReaderApp {
             state.page.unwrap_or(0)
         };
         let resume = (state.total == 0 && wanted > 0).then_some(wanted);
+        let fraction = if chapter.from_end { 0. } else { state.fraction };
         let book = Book {
             id: id.clone(),
             title: format!(
@@ -730,7 +733,7 @@ impl ReaderApp {
             cover_path: None,
             page_count: state.total.max(1),
             current_page: wanted.min(state.total.saturating_sub(1)),
-            page_fraction: 0.,
+            page_fraction: fraction,
             updated_at: 0,
             last_read_at: None,
             category: String::new(),
@@ -1037,7 +1040,8 @@ impl ReaderApp {
             && !self.stream.as_ref().is_some_and(|s| s.book.id == id)
         {
             if !self.private {
-                self.sources.set_stream_page(&id[STREAM_PREFIX.len()..], local);
+                self.sources
+                    .set_stream_position(&id[STREAM_PREFIX.len()..], local, fraction);
             }
         } else {
             self.record_position(id, local, fraction);
@@ -1058,7 +1062,7 @@ impl ReaderApp {
                 } else {
                     let mut book = book;
                     book.current_page = self.page.min(book.page_count.saturating_sub(1));
-                    book.page_fraction = 0.;
+                    book.page_fraction = self.vertical_reader.fraction;
                     self.open_reader(&book);
                 }
             } else {
@@ -1093,7 +1097,7 @@ impl ReaderApp {
                     if let Some(wanted) = stream.resume.filter(|_| state.total > 0) {
                         stream.resume = None;
                         stream.book.current_page = wanted.min(state.total - 1);
-                        stream.book.page_fraction = 0.;
+                        stream.book.page_fraction = state.fraction;
                         let book = stream.book.clone();
                         self.open_reader(&book);
                         return;
@@ -1768,8 +1772,28 @@ impl ReaderApp {
             stream.book.page_fraction = fraction;
             if stream.resume.is_none() && !self.private {
                 let task = stream.task.clone();
-                self.sources.set_stream_page(&task, page);
+                self.sources.set_stream_position(&task, page, fraction);
             }
+            return;
+        }
+        if !self.private {
+            if let Some(metadata) = self.reading_metadata(id) {
+                let key = crate::reader_prefs::key_for(Some(&metadata), id);
+                let page_count = self.reader_book(id).map_or(0, |b| b.page_count);
+                self.work_resumes.insert(key, crate::reader_prefs::WorkResume {
+                    chapter_id: metadata.chapter_id,
+                    page,
+                    fraction,
+                    page_count,
+                    read_at: crate::follows::now() as i64,
+                });
+                // Avoid saving on every scroll frame; flush_position / page turns save.
+                if fraction == 0. {
+                    let _ = crate::reader_prefs::save_all(&self.root, &self.reader_prefs, &self.work_resumes);
+                }
+            }
+        }
+        if self.stream.as_ref().is_some_and(|stream| stream.book.id == id) {
             return;
         }
         self.send(Command::Progress {
@@ -1990,7 +2014,7 @@ impl ReaderApp {
         };
         let key = crate::reader_prefs::key_for(self.reading_metadata(&id).as_ref(), &id);
         self.reader_prefs.insert(key, self.current_prefs());
-        if let Err(error) = crate::reader_prefs::save(&self.root, &self.reader_prefs) {
+        if let Err(error) = crate::reader_prefs::save_all(&self.root, &self.reader_prefs, &self.work_resumes) {
             self.error = Some(format!("阅读设置保存失败：{error:#}"));
         }
     }
@@ -2015,6 +2039,77 @@ impl ReaderApp {
         self.setting("reader-fit", self.fit_width.to_string());
         self.setting("reader-brightness", self.brightness.to_string());
         self.setting("reader-spread-offset", self.spread_offset.to_string());
+    }
+    fn open_work_resume(&mut self, book: &Book) {
+        let Some(meta) = self.chapter(&book.id).cloned() else {
+            self.open_reader(book);
+            return;
+        };
+        let key = crate::reader_prefs::key_for(Some(&meta), &book.id);
+        let resume = self.work_resumes.get(&key).cloned();
+        let local_best = self
+            .chapters_for(&book.id)
+            .into_iter()
+            .filter(|b| b.last_read_at.is_some())
+            .max_by_key(|b| b.last_read_at);
+
+        let use_resume = match (&resume, &local_best) {
+            (Some(res), Some(local)) => res.read_at.saturating_mul(1000) >= local.last_read_at.unwrap_or(0),
+            (Some(_), None) => true,
+            _ => false,
+        };
+
+        let (target_id, target_ch, target_page, target_frac, page_count) = if use_resume {
+            let res = resume.unwrap();
+            (None, res.chapter_id, res.page, res.fraction, res.page_count)
+        } else if let Some(local) = local_best {
+            let ch_id = self.chapter(&local.id).map(|m| m.chapter_id.clone()).unwrap_or_default();
+            (Some(local.id), ch_id, local.current_page, local.page_fraction, local.page_count)
+        } else {
+            self.open_reader(book);
+            return;
+        };
+
+        if page_count > 0 && target_page + 1 >= page_count {
+            let cur_id = target_id.or_else(|| {
+                self.chapters_for(&book.id)
+                    .into_iter()
+                    .find(|b| self.chapter(&b.id).is_some_and(|m| m.chapter_id == target_ch))
+                    .map(|b| b.id)
+            });
+            if let Some(cur_id) = cur_id.as_deref() {
+                if let Some(mut next) = self.adjacent_chapter(cur_id, 1) {
+                    next.current_page = 0;
+                    next.page_fraction = 0.;
+                    self.open_reader(&next);
+                    return;
+                }
+            }
+            let mut search_meta = meta.clone();
+            search_meta.chapter_id = target_ch.clone();
+            if let Some(next_key) = self.sources.adjacent_online_key(&search_meta, 1) {
+                if let Some(mut local) = self.chapters_for(&book.id).into_iter().find(|b| self.chapter(&b.id).is_some_and(|m| m.chapter_id == next_key)) {
+                    local.current_page = 0;
+                    local.page_fraction = 0.;
+                    self.open_reader(&local);
+                    return;
+                }
+                if self.sources.open_work_chapter(&meta.source_id, &meta.manga_id, &next_key, false) {
+                    return;
+                }
+            }
+        }
+
+        if let Some(mut local) = self.chapters_for(&book.id).into_iter().find(|b| self.chapter(&b.id).is_some_and(|m| m.chapter_id == target_ch)) {
+            local.current_page = target_page;
+            local.page_fraction = target_frac;
+            self.open_reader(&local);
+            return;
+        }
+        if self.sources.open_work_chapter(&meta.source_id, &meta.manga_id, &target_ch, false) {
+            return;
+        }
+        self.open_reader(book);
     }
     fn open_reader(&mut self, book: &Book) {
         if let Some(snapshot) = book.id.strip_prefix("follow:") {
@@ -2748,6 +2843,7 @@ impl ReaderApp {
                 path: chapter.path,
                 metadata: chapter.metadata,
                 read_page: chapter.read_page,
+                read_fraction: chapter.read_fraction,
             }) {
                 self.sources.import_failed(&id, &error);
                 self.error = Some(error);
@@ -3908,7 +4004,11 @@ impl ReaderApp {
                 true,
             )
         {
-            self.open_reader(book);
+            if book.id.starts_with("follow:") {
+                self.open_reader(book);
+            } else {
+                self.open_work_resume(book);
+            }
         }
         // 分页器只留一种语义：所有档位都锚在舞台右上角（P1-5）。
         // 此前窄屏把它挪到卡片右下，切档时同一控件满屏漂移。
@@ -4428,12 +4528,16 @@ fn library_thumbnails(
         let follow_meta = id.strip_prefix("follow:").and_then(|snap| {
             self.sources.shelf_follows().into_iter().find(|(_, _, _, k)| k == snap)
         });
+        let work_key = self.reading_metadata(id).map(|m| crate::reader_prefs::key_for(Some(&m), id));
+        let resume = work_key.as_ref().and_then(|k| self.work_resumes.get(k)).cloned();
         let action = if let Some((ref src, ref manga, _, _)) = follow_meta {
             if self.sources.work_chapters(src, manga).is_some() {
                 "开始阅读".to_string()
             } else {
                 "在书源中打开".to_string()
             }
+        } else if let Some(ref res) = resume {
+            format!("继续阅读 · 第 {} 页", res.page + 1)
         } else if book.last_read_at.is_some() {
             format!("继续阅读 · 第 {} 页", book.current_page + 1)
         } else {
@@ -4447,6 +4551,8 @@ fn library_thumbnails(
                 } else {
                     self.open_reader(book);
                 }
+            } else if book.last_read_at.is_some() || resume.is_some() {
+                self.open_work_resume(book);
             } else {
                 self.open_reader(book);
             }
@@ -8142,6 +8248,7 @@ mod tests {
             path: archive(tmp.path(), "manga-downloaded.cbz"),
             metadata: metadata("source.a", "downloaded", "c1"),
             read_page: None,
+            read_fraction: 0.,
         });
         app.send_restore(backup.clone());
         let deadline = std::time::Instant::now();
@@ -8691,7 +8798,6 @@ mod tests {
     #[test]
     fn unfollowed_source_downloads_stay_off_shelf_while_local_and_followed_stay() {
         let root = tempfile::tempdir().unwrap();
-        let root = tempfile::tempdir().unwrap();
         let ctx = Context::default();
         seed_follow(root.path(), "source.a", "followed", "sf");
         let mut app = ReaderApp::new(root.path().into(), ctx);
@@ -8711,6 +8817,73 @@ mod tests {
         assert!(app.sources.unfollow_work("source.a", "followed").unwrap());
         assert_eq!(app.shelf_books().len(), 1);
         assert_eq!(app.books.len(), 4);
+    }
+    #[test]
+    fn work_resume_advances_to_next_chapter_after_finish_and_skips_private() {
+        let root = tempfile::tempdir().unwrap();
+        let task_id = "fedcba9876543210";
+        let task_json = serde_json::json!({
+            "tasks": [{
+                "id": task_id,
+                "source_id": "source.a",
+                "manga_id": "story",
+                "manga_title": "Story",
+                "chapter_id": "stream_ch",
+                "chapter_title": "Stream Chapter",
+                "status": "Paused",
+                "pages_done": 5,
+                "pages_total": 10,
+                "read_page": 1,
+                "read_fraction": 0.42,
+            }]
+        });
+        std::fs::write(
+            root.path().join("download-tasks.json"),
+            serde_json::to_vec(&task_json).unwrap(),
+        )
+        .unwrap();
+
+        let mut app = ReaderApp::new(root.path().into(), Context::default());
+        let mut ch1 = book("ch1");
+        ch1.page_count = 3;
+        let mut ch2 = book("ch2");
+        ch2.page_count = 5;
+        app.books = vec![ch1.clone(), ch2.clone()];
+        app.replace_links(vec![linked("ch1", "c1"), linked("ch2", "c2")]);
+
+        // 1. In private mode, no resume is saved and no reader_prefs entry is created.
+        app.private = true;
+        app.open_reader(&ch1);
+        app.record_position("ch1", 2, 0.5);
+        let key = crate::reader_prefs::key_for(app.reading_metadata("ch1").as_ref(), "ch1");
+        assert!(app.work_resumes.get(&key).is_none());
+        assert!(app.reader_prefs.get(&key).is_none());
+
+        // 2. Normal mode saves into work_resumes without creating a fake reader_prefs entry.
+        app.private = false;
+        app.saved_position = None;
+        app.record_position("ch1", 2, 0.5);
+        assert!(app.reader_prefs.get(&key).is_none(), "record_position must not shadow global reading mode!");
+        let resume = app.work_resumes.get(&key).unwrap();
+        assert_eq!((resume.chapter_id.as_str(), resume.page, resume.page_count), ("c1", 2, 3));
+        assert!((resume.fraction - 0.5).abs() < 0.001);
+
+        // 3. Since page 2 is the last page (page_count=3), open_work_resume advances to ch2 at page 0.
+        app.open_work_resume(&ch1);
+        assert_eq!(app.current_book_id(), Some("ch2"));
+        assert_eq!(app.page, 0);
+
+        // 4. Stream handover preserves read_fraction.
+        let mut meta = app.reading_metadata("ch1").unwrap();
+        meta.chapter_id = "stream_ch".into();
+        app.sources.set_stream_position(task_id, 1, 0.42);
+        app.open_stream(crate::sources::StreamChapter {
+            id: task_id.into(),
+            metadata: meta,
+            from_end: false,
+        });
+        assert_eq!(app.page, 1);
+        assert!((app.vertical_reader.fraction - 0.42).abs() < 0.001);
     }
     #[test]
     fn shelf_grid_flight_starts_from_cover_rect_and_persists_setting() {
