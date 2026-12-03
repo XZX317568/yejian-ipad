@@ -2886,6 +2886,39 @@ impl Sources {
         self.check_follows(&[0], false);
     }
 
+    pub fn follow_work_from_metadata(&mut self, meta: &ChapterMetadata) -> anyhow::Result<bool> {
+        if self.follow_index(&meta.source_id, &meta.manga_id).is_some() {
+            return Ok(false);
+        }
+        follows::load(&self.root).map_err(|e| e.context("追更列表损坏，未加入书架"))?;
+        let key = manga_snapshot_key(&meta.source_id, &meta.manga_id);
+        let path = manga_snapshot_path(&self.root, &key)?;
+        let snapshot = if path.is_file() {
+            key
+        } else {
+            let mut manga = Manga {
+                key: meta.manga_id.clone(),
+                title: meta.manga_title.clone(),
+                ..Default::default()
+            };
+            manga.source_key = meta.source_id.clone();
+            save_manga_snapshot(&self.root, &manga)?
+        };
+        self.follows.insert(0, Follow {
+            source_id: meta.source_id.clone(),
+            manga_id: meta.manga_id.clone(),
+            title: meta.manga_title.clone(),
+            snapshot,
+            ..Default::default()
+        });
+        if let Err(error) = follows::save(&self.root, &self.follows) {
+            self.follows.remove(0);
+            return Err(error);
+        }
+        self.status = "已加入书架，有新章节会自动提醒".into();
+        Ok(true)
+    }
+
     fn follow_manga(&self, follow: &Follow) -> anyhow::Result<Manga> {
         let bytes = std::fs::read(manga_snapshot_path(&self.root, &follow.snapshot)?)?;
         let mut manga = Manga::from_postcard_bytes(&bytes)

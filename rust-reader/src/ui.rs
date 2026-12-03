@@ -358,6 +358,10 @@ pub struct ReaderApp {
     notice: Option<(String, f64)>,
     pending_notice: Option<String>,
     confirm_remove: bool,
+    shelf_prompted: HashSet<(String, String)>,
+    shelf_prompt_store_corrupt: bool,
+    reached_chapter_end: Option<ChapterMetadata>,
+    shelf_prompt: Option<ChapterMetadata>,
     import_text: String,
     backup_path: String,
     sources: crate::sources::Sources,
@@ -382,6 +386,10 @@ impl ReaderApp {
         let backup_path = root.join("backup.yejian.zip").to_string_lossy().to_string();
         let reader_prefs = crate::reader_prefs::load(&root).unwrap_or_default();
         let reader_defaults = crate::reader_prefs::ReaderPrefs::default();
+        let (shelf_prompted, shelf_prompt_store_corrupt) = match crate::follows::load_prompted(&root) {
+            Ok(set) => (set, false),
+            Err(_) => (HashSet::new(), true),
+        };
         Self {
             worker: Worker::start(root.clone(), ctx.clone()),
             sync: crate::sync::ProgressSync::new(root.clone(), ctx.clone()),
@@ -490,6 +498,10 @@ impl ReaderApp {
             notice: None,
             pending_notice: None,
             confirm_remove: false,
+            shelf_prompted,
+            shelf_prompt_store_corrupt,
+            reached_chapter_end: None,
+            shelf_prompt: None,
             import_text: String::new(),
             backup_path,
             hitboxes: BTreeMap::new(),
@@ -1009,6 +1021,7 @@ impl ReaderApp {
         self.vertical_reader.page = global - prev_count;
         self.prefetch_blocked.clear();
         self.record_position(&next_id, local, self.vertical_reader.fraction);
+        self.promote_shelf_prompt_for(Some(&old_id));
         (next_id, next_count)
     }
     /// Saves the strip anchor's position for whichever chapter holds it.
@@ -1701,6 +1714,28 @@ impl ReaderApp {
                 .reader_book(id)
                 .map(|book| book.page_count.saturating_sub(1))
                 .unwrap_or(usize::MAX);
+            let known_pages = self
+                .stream
+                .as_ref()
+                .filter(|s| s.book.id == id)
+                .map_or_else(
+                    || self.reader_book(id).is_some_and(|b| b.page_count > 0),
+                    |s| self.sources.stream_state(&s.task).is_some_and(|st| st.total > 0),
+                );
+            let at_end = if self.spread && !self.vertical {
+                let base = if page == 0 { 0 } else { page - ((page - 1) % 2) };
+                base + 1 >= last
+            } else {
+                page >= last
+            };
+            if known_pages && at_end {
+                if let Some(metadata) = self.reading_metadata(id) {
+                    let key = (metadata.source_id.clone(), metadata.manga_id.clone());
+                    if !self.sources.is_followed(&key.0, &key.1) && !self.shelf_prompted.contains(&key) {
+                        self.reached_chapter_end = Some(metadata);
+                    }
+                }
+            }
             if page >= last {
                 if let Some(metadata) = self.reading_metadata(id) {
                     let key = crate::trackers::binding_key(
@@ -2040,6 +2075,9 @@ impl ReaderApp {
             .as_ref()
             .is_some_and(|stream| stream.book.id == id && stream.done == 0 && book.page_count <= 1);
         if (target < 0 || target >= book.page_count as i64) && !streaming_unknown {
+            if target >= book.page_count as i64 {
+                self.promote_shelf_prompt_for(Some(id));
+            }
             if self.open_neighbor(id, if target < 0 { -1 } else { 1 }) {
                 return;
             }
@@ -2156,8 +2194,9 @@ impl ReaderApp {
                 self.reader_exit = if self.reduced || self.vertical {
                     None
                 } else {
-                    Some((f64::INFINITY, id))
+                    Some((f64::INFINITY, id.clone()))
                 };
+                self.promote_shelf_prompt_for(Some(&id));
                 self.send(Command::Refresh);
             }
             Screen::Detail(id) => {
@@ -2224,6 +2263,10 @@ impl ReaderApp {
     }
     fn request_back(&mut self, now: f64, area: Rect, system: bool) {
         if self.error.take().is_some() {
+            return;
+        }
+        if self.shelf_prompt.is_some() {
+            self.resolve_shelf_prompt(false);
             return;
         }
         if self.confirm_remove {
@@ -4480,10 +4523,48 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
 }
 
 
+    fn promote_shelf_prompt_for(&mut self, id: Option<&str>) {
+        if self.private || self.shelf_prompt.is_some() {
+            return;
+        }
+        let Some(end) = self.reached_chapter_end.take() else {
+            return;
+        };
+        if let Some(id) = id
+            && let Some(cur) = self.reading_metadata(id)
+            && (cur.source_id != end.source_id || cur.manga_id != end.manga_id)
+        {
+            return;
+        }
+        let key = (end.source_id.clone(), end.manga_id.clone());
+        if !self.sources.is_followed(&key.0, &key.1) && !self.shelf_prompted.contains(&key) {
+            self.shelf_prompt = Some(end);
+        }
+    }
+    fn resolve_shelf_prompt(&mut self, add: bool) {
+        let Some(meta) = self.shelf_prompt.take() else {
+            return;
+        };
+        let key = (meta.source_id.clone(), meta.manga_id.clone());
+        self.shelf_prompted.insert(key);
+        if !self.shelf_prompt_store_corrupt {
+            if let Err(err) = crate::follows::save_prompted(&self.root, &self.shelf_prompted) {
+                self.pending_notice = Some(format!("书架询问记录保存失败：{err:#}"));
+            }
+        }
+        if add {
+            match self.sources.follow_work_from_metadata(&meta) {
+                Ok(true) => self.pending_notice = Some(format!("已将《{}》加入书架", meta.manga_title)),
+                Ok(false) => {}
+                Err(err) => self.error = Some(format!("加入书架失败：{err:#}")),
+            }
+        }
+    }
     fn reader_input_blocked(&self) -> bool {
         self.reader_options
             || self.chapter_dialog.is_some()
             || self.track_panel.is_some()
+            || self.shelf_prompt.is_some()
             || self.error.is_some()
     }
     fn set_reading_mode(&mut self, mode: &str) {
@@ -7446,6 +7527,40 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
                 self.track_panel = None;
             }
         }
+        if self.reader_exit.is_none() && self.shelf_prompt.is_some() {
+            let title = self
+                .shelf_prompt
+                .as_ref()
+                .map(|m| if m.manga_title.trim().is_empty() { m.manga_id.as_str() } else { m.manga_title.as_str() })
+                .unwrap_or("")
+                .to_string();
+            let mut action = None;
+            let response = Modal::new(Id::unique("shelf-prompt")).show(ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 48.).clamp(220., 380.));
+                ui.heading(format!("是否将《{title}》加入书架？"));
+                ui.add_space(6.);
+                ui.label("加入后可在书架直接续读并接收更新提醒。");
+                ui.add_space(12.);
+                ui.horizontal(|ui| {
+                    let btn_w = ((ui.available_width() - 8.) / 2.).max(88.);
+                    let dismiss = ui.add_sized(vec2(btn_w, 44.), Button::new("暂不加入"));
+                    self.hitboxes.insert("shelf-prompt-dismiss".into(), dismiss.rect);
+                    if dismiss.clicked() {
+                        action = Some(false);
+                    }
+                    let add = ui.add_sized(vec2(btn_w, 44.), crate::design::primary("加入书架", self.dark));
+                    self.hitboxes.insert("shelf-prompt-add".into(), add.rect);
+                    if add.clicked() {
+                        action = Some(true);
+                    }
+                });
+            });
+            if let Some(add) = action {
+                self.resolve_shelf_prompt(add);
+            } else if response.should_close() {
+                self.resolve_shelf_prompt(false);
+            }
+        }
         self.sources.web_dialog(ctx);
     }
     pub fn ready(&self) -> bool {
@@ -7456,6 +7571,11 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
     }
     pub fn current_page(&self) -> usize {
         self.page
+    }
+    pub fn current_page_count(&self) -> usize {
+        self.current_book_id()
+            .and_then(|id| self.reader_book(id))
+            .map_or(0, |book| book.page_count)
     }
     pub fn current_fraction(&self) -> f32 {
         if self.vertical {
@@ -8315,7 +8435,53 @@ mod tests {
         assert!(!selected.contains(&"foreign".into()));
     }
     #[test]
+    fn finished_unfollowed_chapter_prompts_once_and_persists_across_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = ReaderApp::new(root.path().into(), ctx.clone());
+        let mut ch1 = book("ch1");
+        ch1.page_count = 3;
+        app.books = vec![ch1.clone()];
+        app.replace_links(vec![linked("ch1", "c1")]);
+        app.open_reader(&ch1);
+        app.record_position("ch1", 1, 0.);
+        assert!(app.reached_chapter_end.is_none());
+        app.record_position("ch1", 2, 0.);
+        assert!(app.reached_chapter_end.is_some());
+        app.promote_shelf_prompt_for(Some("ch1"));
+        assert!(app.shelf_prompt.is_some());
+        app.resolve_shelf_prompt(false);
+        assert!(app.shelf_prompt.is_none());
+        let mut reopened = ReaderApp::new(root.path().into(), ctx);
+        reopened.books = vec![ch1.clone()];
+        reopened.replace_links(vec![linked("ch1", "c1")]);
+        reopened.open_reader(&ch1);
+        reopened.record_position("ch1", 2, 0.);
+        assert!(reopened.reached_chapter_end.is_none());
+    }
+    #[test]
+    fn private_mode_and_accepting_shelf_prompt_respect_rules() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = ReaderApp::new(root.path().into(), Context::default());
+        let mut ch1 = book("ch1");
+        ch1.page_count = 2;
+        app.books = vec![ch1.clone()];
+        app.replace_links(vec![linked("ch1", "c1")]);
+        app.private = true;
+        app.open_reader(&ch1);
+        app.record_position("ch1", 1, 0.);
+        assert!(app.reached_chapter_end.is_none());
+        app.private = false;
+        app.saved_position = None;
+        app.record_position("ch1", 1, 0.);
+        app.promote_shelf_prompt_for(Some("ch1"));
+        app.resolve_shelf_prompt(true);
+        assert!(app.sources.is_followed("source.a", "story"));
+        assert_eq!(app.shelf_books().len(), 1);
+    }
+    #[test]
     fn unfollowed_source_downloads_stay_off_shelf_while_local_and_followed_stay() {
+        let root = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
         let ctx = Context::default();
         seed_follow(root.path(), "source.a", "followed", "sf");

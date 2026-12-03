@@ -1942,6 +1942,9 @@ fn daily_pass(h: &mut Harness, library_root: &Path) -> Result<()> {
         )?;
     }
     library.save_progress(&one.id, 1, false)?;
+    std::fs::write(library_root.join("follows.json"), serde_json::to_vec(&serde_json::json!({
+        "follows": [{"source_id": "local.filter-acceptance", "manga_id": "fx-pop-1", "title": "热门-第1页", "snapshot": "fx-pop-1", "known": [], "fresh": [], "total": 2}]
+    }))?)?;
     library.set_setting("reading-mode", "paged")?;
     library.set_setting("reading-direction", "ltr")?;
     library.set_setting("font-scale", "1")?;
@@ -3777,6 +3780,41 @@ fn main() -> Result<()> {
     };
     click_chapter(&mut h, one, &chapter_hitbox(one))?;
     click_chapter(&mut h, two, &chapter_hitbox(two))?;
+    // S2g: reading an unfollowed chapter to its last page and exiting prompts once;
+    // dismissing persists shelf-prompts.json so reopening never prompts again.
+    std::fs::remove_file(data.join("library/follows.json"))?;
+    h.app = ReaderApp::new(data.join("library"), h.ctx.clone());
+    h.wait(ReaderApp::ready)?;
+    h.frames(12)?;
+    h.click("nav-search")?;
+    h.frames(6)?;
+    if !h.app.hitboxes.contains_key(&chapter_hitbox(one)) {
+        h.click_text("fixture-a · 2 话")?;
+        h.wait(|app| app.hitboxes.contains_key(&chapter_hitbox(one)))?;
+        h.frames(15)?;
+    }
+    h.click(&chapter_hitbox(one))?;
+    h.wait(ReaderApp::page_loaded)?;
+    h.frames(4)?;
+    let last_page = h.app.current_page_count().saturating_sub(1);
+    while h.app.current_page() < last_page {
+        h.click("reader-next")?;
+        h.wait(ReaderApp::page_loaded)?;
+        h.frames(3)?;
+    }
+    h.click("reader-back")?;
+    h.frames(40)?;
+    h.wait(|app| app.hitboxes.contains_key("shelf-prompt-dismiss"))?;
+    design_touch(&mut h, "shelf-prompt-dismiss", None)?;
+    design_touch(&mut h, "shelf-prompt-add", None)?;
+    h.click("shelf-prompt-dismiss")?;
+    h.frames(4)?;
+    anyhow::ensure!(
+        !h.app.hitboxes.contains_key("shelf-prompt-dismiss")
+            && std::fs::read_to_string(data.join("library/shelf-prompts.json"))
+                .is_ok_and(|s| s.contains("fixture-a") && s.contains("shared-title")),
+        "S2g: dismissing shelf prompt did not persist shelf-prompts.json"
+    );
     h.size = [320, 1024];
     h.frames(5)?;
     h.frame(vec![], Some("downloaded-entry-320"))?;

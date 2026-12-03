@@ -51,6 +51,39 @@ struct Store {
 }
 
 const FILE: &str = "follows.json";
+const PROMPTS_FILE: &str = "shelf-prompts.json";
+
+#[derive(Default, Serialize, Deserialize)]
+struct PromptStore {
+    prompted: Vec<(String, String)>,
+}
+
+pub fn load_prompted(root: &Path) -> anyhow::Result<HashSet<(String, String)>> {
+    let path = root.join(PROMPTS_FILE);
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(serde_json::from_slice::<PromptStore>(&bytes)
+            .map_err(|error| anyhow::anyhow!("书架询问记录损坏：{error}"))?
+            .prompted
+            .into_iter()
+            .collect()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashSet::new()),
+        Err(error) => Err(anyhow::anyhow!("读取 {} 失败：{error}", path.display())),
+    }
+}
+
+pub fn save_prompted(root: &Path, prompted: &HashSet<(String, String)>) -> anyhow::Result<()> {
+    let mut list: Vec<(String, String)> = prompted.iter().cloned().collect();
+    list.sort();
+    let bytes = serde_json::to_vec(&PromptStore { prompted: list })?;
+    std::fs::create_dir_all(root)?;
+    let path = root.join(PROMPTS_FILE);
+    let tmp = root.join(format!("{PROMPTS_FILE}.tmp"));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, &path).map_err(|error| {
+        let _ = std::fs::remove_file(&tmp);
+        anyhow::anyhow!("写入 {} 失败：{error}", path.display())
+    })
+}
 
 pub fn load(root: &Path) -> anyhow::Result<Vec<Follow>> {
     let path = root.join(FILE);
