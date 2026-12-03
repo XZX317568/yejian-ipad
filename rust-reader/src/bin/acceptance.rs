@@ -2688,7 +2688,11 @@ fn follows_pass(output: &Path, data: &Path) -> Result<()> {
     h.frame(vec![], Some("follow-detail"))?;
     anyhow::ensure!(h.texts.iter().any(|(text, _)| text.contains("追更")), "follows: detail text missing");
     anyhow::ensure!(!h.painted_images.is_empty(), "follows: detail has no rendered cover");
-    h.click("read")?;
+    if h.app.hitboxes.contains_key("follow-open-source") {
+        h.click("follow-open-source")?;
+    } else {
+        h.click("read")?;
+    }
     h.frames(8)?;
     // The selected source proves nothing — prepare already set it; chapters must load.
     h.wait(|app| {

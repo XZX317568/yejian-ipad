@@ -2024,6 +2024,9 @@ impl ReaderApp {
             self.sources.open_follow_snapshot(&snapshot.to_string());
             return;
         }
+        if let Some(metadata) = self.reading_metadata(&book.id) {
+            self.sources.ensure_work_loaded(&metadata.source_id, &metadata.manga_id, &metadata.manga_title);
+        }
         self.flush_position();
         self.apply_reader_prefs(book);
         if !matches!(self.screen, Screen::Reader(_)) {
@@ -4283,6 +4286,13 @@ fn library_thumbnails(
         else {
             return;
         };
+        if let Some(ch) = self.chapter(id) {
+            self.sources.ensure_work_loaded(&ch.source_id.clone(), &ch.manga_id.clone(), &ch.manga_title.clone());
+        } else if let Some(snap) = id.strip_prefix("follow:") {
+            if let Some((src, manga, title, _)) = self.sources.shelf_follows().into_iter().find(|(_, _, _, k)| k == snap) {
+                self.sources.ensure_work_loaded(&src, &manga, &title);
+            }
+        }
         let cover_id = self.cover_id(id);
         self.ask_cover(&cover_id);
         let cover = self.detail_cover_rect(area);
@@ -4415,8 +4425,15 @@ fn library_thumbnails(
         let can_restart = book.current_page > 0 || book.page_fraction > 0.;
         let width = width.min(ui.available_width());
         let (rect, _) = ui.allocate_exact_size(vec2(width, primary_height), Sense::hover());
-        let action = if id.starts_with("follow:") {
-            "在书源中打开".to_string()
+        let follow_meta = id.strip_prefix("follow:").and_then(|snap| {
+            self.sources.shelf_follows().into_iter().find(|(_, _, _, k)| k == snap)
+        });
+        let action = if let Some((ref src, ref manga, _, _)) = follow_meta {
+            if self.sources.work_chapters(src, manga).is_some() {
+                "开始阅读".to_string()
+            } else {
+                "在书源中打开".to_string()
+            }
         } else if book.last_read_at.is_some() {
             format!("继续阅读 · 第 {} 页", book.current_page + 1)
         } else {
@@ -4424,17 +4441,32 @@ fn library_thumbnails(
         };
         if self.button(ui, "read", rect, &action, true) {
             self.flight = None;
-            self.open_reader(book);
+            if let Some((ref src, ref manga, _, _)) = follow_meta {
+                if let Some(first_key) = self.sources.work_chapters(src, manga).and_then(|c| c.iter().find(|ch| !ch.locked).map(|ch| ch.key.clone())) {
+                    self.sources.open_work_chapter(src, manga, &first_key, false);
+                } else {
+                    self.open_reader(book);
+                }
+            } else {
+                self.open_reader(book);
+            }
         }
         // A virtual follow must never bind tracking to the fake book:follow key.
-        if id.starts_with("follow:") {
+        if let Some((src, manga, _, _)) = follow_meta {
+            if self.sources.work_chapters(&src, &manga).is_some() {
+                ui.add_space(10.);
+                let (r2, _) = ui.allocate_exact_size(vec2(width.min(180.), 44.), Sense::hover());
+                if self.button(ui, "follow-open-source", r2, "在书源中打开", false) {
+                    self.open_reader(book);
+                }
+            }
             return;
         }
         let mut row: Vec<(&str, String)> = Vec::new();
         if can_restart {
             row.push(("read-start", "从第一页开始".into()));
         }
-        if self.chapter(id).is_some() {
+        if self.chapter(id).is_some() || self.reading_metadata(id).is_some() {
             row.push(("detail-chapters", "章节目录".into()));
         }
         let key = if let Some(chapter) = self.chapter(id) {
@@ -4761,7 +4793,7 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
         let back = Rect::from_min_size(top.min + vec2(4., 4.), vec2(44., 44.));
         let settings = Rect::from_min_size(pos2(top.right() - 48., top.top() + 4.), vec2(44., 44.));
         let chapters = settings.translate(vec2(-46., 0.));
-        let layout = settings.translate(vec2(if self.chapter(id).is_some() { -92. } else { -46. }, 0.));
+        let layout = settings.translate(vec2(if self.reading_metadata(id).is_some() { -92. } else { -46. }, 0.));
         let bookmark = layout.translate(vec2(-46., 0.));
         let mut top_right = top;
         if area.width() >= 560. {
@@ -4775,7 +4807,7 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
         let title_r = if area.width() >= 560. { top.right() - 4. } else { bookmark.left() - 4. };
         let title_btn = Rect::from_min_max(pos2(back.right() + 4., back.top()), pos2(title_r, back.bottom()));
         let mut title_clip = title_btn.shrink2(vec2(8., 0.));
-        if self.chapter(id).is_some() { title_clip.max.x -= 14.; }
+        if self.reading_metadata(id).is_some() { title_clip.max.x -= 14.; }
         let left = Rect::from_min_size(dock.min + vec2(8., 4.), vec2(44., 44.));
         let right = Rect::from_min_size(pos2(dock.right() - 52., dock.top() + 4.), vec2(44., 44.));
         let chapter_steps = two_rows.then_some([left, right]);
@@ -7548,39 +7580,63 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
             }
         }
         if let Some(id) = self.chapter_dialog.clone() {
-            let title = self
-                .chapter(&id)
+            let meta = self.reading_metadata(&id);
+            let title = meta
+                .as_ref()
                 .map(|m| m.manga_title.clone())
                 .unwrap_or_else(|| "已下载章节".into());
             let chapters = self.chapters_for(&id);
+            let work_chapters = meta
+                .as_ref()
+                .and_then(|m| self.sources.work_chapters(&m.source_id, &m.manga_id))
+                .map(|c| c.to_vec());
             let response = Modal::new(Id::unique("chapter-picker")).show(ctx, |ui| {
                 ui.set_width((ctx.content_rect().width() - 56.).clamp(200., 460.));
                 ui.heading(title);
                 ScrollArea::vertical().max_height(380.).show(ui, |ui| {
-                    for book in chapters {
-                        let name = self
-                            .chapter(&book.id)
-                            .map(|m| m.chapter_title.clone())
-                            .unwrap_or_else(|| book.title.clone());
-                        let label = format!(
-                            "{}{}\n第 {} / {} 页",
-                            if book.id == id {
-                                "正在阅读 · "
-                            } else {
-                                ""
-                            },
-                            name,
-                            book.current_page + 1,
-                            book.page_count
-                        );
-                        let response = ui.add_sized(
-                            [ui.available_width(), 58. * self.font_scale.sqrt()],
-                            Button::new(label).wrap(),
-                        );
-                        self.hitboxes
-                            .insert(format!("chapter-{}", book.id), response.rect);
-                        if response.clicked() {
-                            self.open_reader(&book);
+                    if let (Some(meta), Some(online)) = (meta.as_ref(), work_chapters.as_ref()) {
+                        for ch in online {
+                            let local = chapters.iter().find(|b| self.chapter(&b.id).is_some_and(|m| m.chapter_id == ch.key));
+                            let ch_name = if ch.title.as_deref().unwrap_or("").is_empty() { ch.key.clone() } else { ch.title.clone().unwrap_or_default() };
+                            let current = meta.chapter_id == ch.key;
+                            let state = if current { "正在阅读 · " } else if local.is_some() { "已下载 · " } else { "在线 · " };
+                            let response = ui.add_sized(
+                                [ui.available_width(), 52. * self.font_scale.sqrt()],
+                                Button::new(format!("{state}{ch_name}")).wrap(),
+                            );
+                            if let Some(b) = local {
+                                self.hitboxes.insert(format!("chapter-{}", b.id), response.rect);
+                            }
+                            if response.clicked() {
+                                if let Some(b) = local {
+                                    self.open_reader(b);
+                                } else {
+                                    self.sources.open_work_chapter(&meta.source_id, &meta.manga_id, &ch.key, false);
+                                    self.chapter_dialog = None;
+                                }
+                            }
+                        }
+                    } else {
+                        for book in chapters {
+                            let name = self
+                                .chapter(&book.id)
+                                .map(|m| m.chapter_title.clone())
+                                .unwrap_or_else(|| book.title.clone());
+                            let label = format!(
+                                "{}{}\n第 {} / {} 页",
+                                if book.id == id { "正在阅读 · " } else { "" },
+                                name,
+                                book.current_page + 1,
+                                book.page_count
+                            );
+                            let response = ui.add_sized(
+                                [ui.available_width(), 58. * self.font_scale.sqrt()],
+                                Button::new(label).wrap(),
+                            );
+                            self.hitboxes.insert(format!("chapter-{}", book.id), response.rect);
+                            if response.clicked() {
+                                self.open_reader(&book);
+                            }
                         }
                     }
                 });

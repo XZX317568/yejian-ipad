@@ -223,6 +223,7 @@ enum Task {
         page: i32,
     },
     Chapters(String, Manga),
+    LoadWork(String, Manga),
     Login {
         source: String,
         key: String,
@@ -261,7 +262,17 @@ enum Reply {
         has_next: bool,
     },
     Chapters(String, Manga, Vec<Chapter>),
+    WorkLoaded {
+        source: String,
+        manga_id: String,
+        result: Result<(Manga, Vec<Chapter>), String>,
+    },
     Notified,
+}
+#[derive(Clone)]
+struct LoadedWork {
+    manga: Manga,
+    chapters: Vec<Chapter>,
 }
 #[derive(Default, Clone)]
 struct BrowseSession {
@@ -1607,6 +1618,9 @@ pub struct Sources {
     repository: Option<RepositoryIndex>,
     results: ResultsState,
     chapters: Vec<Chapter>,
+    work_cache: std::collections::HashMap<(String, String), LoadedWork>,
+    work_loading: HashSet<(String, String)>,
+    work_errors: std::collections::HashMap<(String, String), String>,
     chapter_query: String,
     chapters_newest_first: bool,
     open_chapter: Option<ChapterMetadata>,
@@ -2341,6 +2355,19 @@ impl Sources {
                                 let chapters = pollster::block_on(engine.chapters(&manga.key))?;
                                 Reply::Chapters(source, detail, chapters)
                             }
+                            Task::LoadWork(source, manga) => {
+                                let manga_id = manga.key.clone();
+                                let res = (|| -> anyhow::Result<(Manga, Vec<Chapter>)> {
+                                    if !engines.contains_key(&source) {
+                                        engines.insert(source.clone(), SourceEngine::load(&catalog, &source)?);
+                                    }
+                                    let engine = &engines[&source];
+                                    let detail = pollster::block_on(engine.manga_details(&manga_id))?;
+                                    let chapters = pollster::block_on(engine.chapters(&manga_id))?;
+                                    Ok((detail, chapters))
+                                })();
+                                Reply::WorkLoaded { source, manga_id, result: res.map_err(|e| format!("{e:#}")) }
+                            }
                             Task::Login {
                                 source,
                                 key,
@@ -2700,6 +2727,9 @@ impl Sources {
             stream_request: None,
             preempted: None,
             follows: Vec::new(),
+            work_cache: Default::default(),
+            work_loading: HashSet::new(),
+            work_errors: Default::default(),
             pending_open: None,
             checking: 0,
             checking_background: false,
@@ -3640,6 +3670,53 @@ impl Sources {
 
     /// list is the one currently loaded.
 
+    pub fn ensure_work_loaded(&mut self, source_id: &str, manga_id: &str, fallback_title: &str) {
+        let key = (source_id.to_string(), manga_id.to_string());
+        if self.work_cache.contains_key(&key) || self.work_loading.contains(&key) || self.work_errors.contains_key(&key) {
+            return;
+        }
+        if !self.installed.iter().any(|s| s.manifest.id == source_id) {
+            return;
+        }
+        let mut manga = manga_snapshot_path(&self.root, &manga_snapshot_key(source_id, manga_id))
+            .ok()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| Manga::from_postcard_bytes(&b).ok())
+            .unwrap_or_else(|| Manga { key: manga_id.into(), title: fallback_title.into(), ..Default::default() });
+        manga.source_key = source_id.into();
+        self.work_loading.insert(key);
+        let id = self.request_id.wrapping_add(1);
+        let _ = self.tx.send((id, Task::LoadWork(source_id.into(), manga)));
+    }
+    pub fn work_chapters(&self, source_id: &str, manga_id: &str) -> Option<&[Chapter]> {
+        self.work_cache.get(&(source_id.to_string(), manga_id.to_string())).map(|w| w.chapters.as_slice())
+    }
+    pub fn work_loading(&self, source_id: &str, manga_id: &str) -> bool {
+        self.work_loading.contains(&(source_id.to_string(), manga_id.to_string()))
+    }
+    pub fn open_work_chapter(&mut self, source_id: &str, manga_id: &str, chapter_key: &str, from_end: bool) -> bool {
+        let Some(work) = self.work_cache.get(&(source_id.to_string(), manga_id.to_string())).cloned() else {
+            return false;
+        };
+        let Some(chapter) = work.chapters.iter().find(|c| c.key == chapter_key).cloned() else {
+            return false;
+        };
+        if chapter.locked {
+            return false;
+        }
+        self.read_online(&work.manga, &chapter, from_end);
+        true
+    }
+    fn work_for(&self, source: &str, manga: &str) -> Option<(Manga, &[Chapter])> {
+        if let Some(work) = self.work_cache.get(&(source.to_string(), manga.to_string())) {
+            return Some((work.manga.clone(), work.chapters.as_slice()));
+        }
+        let selected = self.selected_manga.as_ref()?;
+        if selected.key == manga && self.source_for(selected) == source {
+            return Some((selected.clone(), self.chapters.as_slice()));
+        }
+        None
+    }
     fn adjacent_online(
         &self,
         source: &str,
@@ -3647,11 +3724,8 @@ impl Sources {
         chapter: &str,
         delta: i32,
     ) -> Option<Chapter> {
-        let selected = self.selected_manga.as_ref()?;
-        if selected.key != manga || self.source_for(selected) != source {
-            return None;
-        }
-        let chapters = chapter_list(&self.chapters, "", false);
+        let (_, list) = self.work_for(source, manga)?;
+        let chapters = chapter_list(list, "", false);
         let index = chapters.iter().position(|item| item.key == chapter)? as i64 + delta as i64;
         usize::try_from(index)
             .ok()
@@ -3708,9 +3782,7 @@ impl Sources {
             return None;
         }
         if self.chapter_needs_download(&metadata.source_id, &metadata.manga_id, &chapter) {
-            let manga = self.selected_manga.clone().filter(|manga| {
-                self.source_for(manga) == metadata.source_id && manga.key == metadata.manga_id
-            })?;
+            let (manga, _) = self.work_for(&metadata.source_id, &metadata.manga_id)?;
             let status = std::mem::take(&mut self.status);
             self.enqueue_chapter(&manga, &chapter);
             self.status = status;
@@ -3774,10 +3846,8 @@ impl Sources {
 
     pub fn viewer_hint(&self, source_id: &str, manga_id: &str) -> Option<Viewer> {
         let viewer = self
-            .selected_manga
-            .as_ref()
-            .filter(|manga| self.source_for(manga) == source_id && manga.key == manga_id)
-            .map(|manga| manga.viewer)
+            .work_for(source_id, manga_id)
+            .map(|(manga, _)| manga.viewer)
             .or_else(|| {
                 let path =
                     manga_snapshot_path(&self.root, &manga_snapshot_key(source_id, manga_id))
@@ -3805,7 +3875,7 @@ impl Sources {
         if chapter.locked {
             return false;
         }
-        let Some(manga) = self.selected_manga.clone() else {
+        let Some((manga, _)) = self.work_for(&metadata.source_id, &metadata.manga_id) else {
             return false;
         };
         self.read_online(&manga, &chapter, delta < 0);
@@ -4686,6 +4756,15 @@ impl Sources {
                     }
                 }
                 Reply::Chapters(source, manga, list) => {
+                    let key = (source.clone(), manga.key.clone());
+                    let mut cached_manga = manga.clone();
+                    cached_manga.source_key = source.clone();
+                    if self.work_cache.len() >= 24 && !self.work_cache.contains_key(&key)
+                        && let Some(evict) = self.work_cache.keys().next().cloned()
+                    {
+                        self.work_cache.remove(&evict);
+                    }
+                    self.work_cache.insert(key, LoadedWork { manga: cached_manga, chapters: list.clone() });
                     if source == self.selected_source {
                         if let Some(index) = self.follow_index(&source, &manga.key) {
                             let keys: Vec<String> =
@@ -4697,6 +4776,26 @@ impl Sources {
                         self.selected_manga = Some(manga);
                         self.chapters = list;
                         self.status.clear();
+                    }
+                }
+                Reply::WorkLoaded { source, manga_id, result } => {
+                    let key = (source.clone(), manga_id);
+                    self.work_loading.remove(&key);
+                    match result {
+                        Ok((mut manga, chapters)) => {
+                            manga.source_key = source;
+                            let _ = save_manga_snapshot(&self.root, &manga);
+                            self.work_errors.remove(&key);
+                            if self.work_cache.len() >= 24 && !self.work_cache.contains_key(&key)
+                                && let Some(evict) = self.work_cache.keys().next().cloned()
+                            {
+                                self.work_cache.remove(&evict);
+                            }
+                            self.work_cache.insert(key, LoadedWork { manga, chapters });
+                        }
+                        Err(err) => {
+                            self.work_errors.insert(key, err);
+                        }
                     }
                 }
                 Reply::Notified => {
@@ -7039,6 +7138,9 @@ mod tests {
             stream_request: None,
             preempted: None,
             follows: Vec::new(),
+            work_cache: Default::default(),
+            work_loading: HashSet::new(),
+            work_errors: Default::default(),
             pending_open: None,
             checking: 0,
             checking_background: false,
@@ -9617,6 +9719,23 @@ mod tests {
         sources.retry_failed_covers();
         assert!(sources.cover_failed.contains_key("recent"));
         assert!(!sources.cover_failed.contains_key("expired"));
+    }
+    #[test]
+    fn ensure_work_loaded_populates_cache_without_opening_source_tab() {
+        let root = tempfile::tempdir().unwrap();
+        let mut sources = test_sources(root.path());
+        let mut m = manga("source.a", "m1");
+        let chs = vec![
+            Chapter { key: "c1".into(), title: Some("第 1 话".into()), chapter_number: Some(1.), ..Default::default() },
+            Chapter { key: "c2".into(), title: Some("第 2 话".into()), chapter_number: Some(2.), ..Default::default() },
+        ];
+        m.source_key = "source.a".into();
+        sources.work_cache.insert(("source.a".into(), "m1".into()), LoadedWork { manga: m, chapters: chs });
+        let meta = ChapterMetadata { source_id: "source.a".into(), manga_id: "m1".into(), manga_title: "T".into(), chapter_id: "c1".into(), chapter_title: "第 1 话".into(), chapter_number: Some(1.), volume_number: None };
+        assert!(sources.selected_manga.is_none());
+        assert_eq!(sources.adjacent_online_key(&meta, 1).as_deref(), Some("c2"));
+        assert!(sources.open_adjacent_online(&meta, 1));
+        assert!(sources.take_stream().is_some());
     }
     #[test]
     fn sources_root_ui_hides_follows_section_while_keeping_follows_state() {
