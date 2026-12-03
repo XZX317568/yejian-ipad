@@ -1677,6 +1677,7 @@ pub struct Sources {
     up_tx: mpsc::Sender<Vec<(String, Manga)>>,
     up_rx: mpsc::Receiver<UpdateEvent>,
     /// Decoded follow covers by snapshot key; `None` means not on disk yet.
+    #[cfg(test)]
     covers: std::collections::HashMap<String, Option<TextureHandle>>,
     /// Each followed manga's cover URL resolved from its snapshot, once per
 
@@ -2709,6 +2710,7 @@ impl Sources {
             follow_notice: None,
             up_tx,
             up_rx,
+            #[cfg(test)]
             covers: Default::default(),
             follow_cover_urls: Default::default(),
             cover_req_tx,
@@ -2878,9 +2880,9 @@ impl Sources {
             return;
         }
         self.status = if has_local {
-            "已加入追更，有新章节会在书源页顶部提示".into()
+            "已加入追更，有新章节会自动提醒".into()
         } else {
-            "已加入书架，有新章节会在书源页顶部提示".into()
+            "已加入书架，有新章节会自动提醒".into()
         };
         // Fetches the cover right away; the chapter list is already known.
         self.check_follows(&[0], false);
@@ -3073,6 +3075,25 @@ impl Sources {
         let index = self.follows.iter().position(|f| f.snapshot == snapshot)?;
         self.follow_cover_url(index)
     }
+    pub fn follow_count(&self) -> usize {
+        self.follows.len()
+    }
+    pub fn is_checking_updates(&self) -> bool {
+        self.checking > 0
+    }
+    pub fn take_follow_cover_image(&mut self, snapshot: &str, key: &str) -> Option<ColorImage> {
+        if let Some(image) = self.take_cover_image(key) {
+            return Some(image);
+        }
+        follow_cover_path(&self.root, snapshot)
+            .ok()
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| image::load_from_memory(&bytes).ok())
+            .map(|image| {
+                let rgba = image.to_rgba8();
+                ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw())
+            })
+    }
     pub fn take_cover_image(&mut self, key: &str) -> Option<ColorImage> {
         if let Some(ready) = self.cover_ready.remove(key) {
             return ready;
@@ -3109,6 +3130,7 @@ impl Sources {
         self.cover_failed.retain(|_, failed| *failed > cutoff);
     }
 
+    #[cfg(test)]
     fn cover_texture(&mut self, ctx: &Context, snapshot: &str) -> Option<TextureHandle> {
         // Covers saved before the `source-covers` unification stay readable;
 
@@ -3499,110 +3521,6 @@ impl Sources {
         ui.add_space(8.);
     }
 
-    fn follows_ui(&mut self, ui: &mut Ui) {
-        if self.follows.is_empty() {
-            return;
-        }
-        let palette = design::palette(ui.visuals().dark_mode);
-        let now = ui.ctx().input(|i| i.time);
-        design::section(ui, &format!("我的追更 · {}", self.follows.len()));
-        let checking = self.checking > 0;
-        if ui
-            .add_enabled(
-                !checking,
-                quiet_action(if checking {
-                    "正在检查更新…"
-                } else {
-                    "检查更新"
-                }),
-            )
-            .clicked()
-        {
-            self.check_updates(false);
-        }
-        let mut order: Vec<usize> = (0..self.follows.len()).collect();
-        order.sort_by_key(|&index| std::cmp::Reverse(self.follows[index].fresh.len()));
-        let mut open = None;
-        let mut want_covers = Vec::new();
-        for index in order {
-            let follow = &self.follows[index];
-            let source = self
-                .installed
-                .iter()
-                .find(|source| source.manifest.id == follow.source_id)
-                .map_or_else(
-                    || follow.source_id.clone(),
-                    |source| source.manifest.name.clone(),
-                );
-            let detail = if let Some(error) = &follow.error {
-                format!("{source} · 检查失败：{error}")
-            } else if !follow.fresh.is_empty() {
-                format!("{source} · {} 话更新", follow.fresh.len())
-            } else {
-                format!("{source} · 共 {} 话", follow.total)
-            };
-            let snapshot = follow.snapshot.clone();
-            let top = ui.cursor().top();
-            let left = ui.cursor().left();
-            if source_item(ui, ("follow", index), &follow.title, &detail, true, true, true) {
-                open = Some(index);
-            }
-            let bottom = ui.min_rect().bottom();
-            // Follow covers share the grid's `source-covers` pipeline: the
-
-            // manga snapshot supplies the URL, the FNV key and LRU texture
-
-            // path are the same, and `plan_covers` fetches what's missing.
-            let source_id = follow.source_id.clone();
-            let cover_url = self.follow_cover_url(index);
-            let texture = match &cover_url {
-                Some(url) => self.cover_image(ui.ctx(), &source_id, url),
-                None => None,
-            };
-            let (texture, alpha) = match texture {
-                Some(texture) => {
-                    let alpha = cover_url
-                        .as_ref()
-                        .map_or(1., |url| self.cover_alpha(&cover_key(&source_id, url), now));
-                    (Some(texture), alpha)
-                }
-                None => (
-                    self.cover_texture(ui.ctx(), &snapshot),
-                    self.cover_alpha(&snapshot, now),
-                ),
-            };
-            if let Some(url) = cover_url {
-                want_covers.push(CoverReq {
-                    key: cover_key(&source_id, &url),
-                    source: source_id,
-                    url,
-                });
-            }
-            if let Some(texture) = texture {
-                let cover =
-                    Rect::from_center_size(pos2(left + 18., (top + bottom) / 2.), vec2(40., 54.));
-                crate::shelf::paint_art_alpha(
-                    ui.painter(),
-                    crate::shelf::Plane::rect(cover),
-                    cover.size(),
-                    &texture,
-                    palette.accent_soft,
-                    alpha,
-                );
-                ui.painter().rect_stroke(
-                    cover,
-                    8.,
-                    Stroke::new(1., palette.line),
-                    StrokeKind::Inside,
-                );
-            }
-        }
-        if let Some(index) = open {
-            self.open_follow(index);
-        }
-        self.plan_covers(want_covers);
-        ui.add_space(20.);
-    }
     /// Pops a chapter the user started reading online.
 
     pub fn take_stream(&mut self) -> Option<StreamChapter> {
@@ -6645,7 +6563,6 @@ impl Sources {
                     }
                     if self.selected_source.is_empty() {
                         self.downloaded_ui(ui);
-                        self.follows_ui(ui);
                         self.repository_ui(ui);
                     }
                     if !self.results.entries.is_empty() {
@@ -7139,6 +7056,7 @@ mod tests {
                 tx
             },
             up_rx: mpsc::channel().1,
+            #[cfg(test)]
             covers: Default::default(),
             follow_cover_urls: Default::default(),
             cover_req_tx: mpsc::channel().0,
@@ -9688,6 +9606,54 @@ mod tests {
         assert_eq!(sources.query, "");
         assert!(matches!(sources.failed.as_ref(), Some(Task::Search { query, .. }) if query.is_empty()));
         assert_eq!(sources.request_id, 1, "an empty query is still a real search");
+    }
+    #[test]
+    fn retry_failed_covers_respects_thirty_second_cooldown() {
+        let root = tempfile::tempdir().unwrap();
+        let mut sources = test_sources(root.path());
+        let now = std::time::Instant::now();
+        sources.cover_failed.insert("recent".into(), now - std::time::Duration::from_secs(10));
+        sources.cover_failed.insert("expired".into(), now - std::time::Duration::from_secs(35));
+        sources.retry_failed_covers();
+        assert!(sources.cover_failed.contains_key("recent"));
+        assert!(!sources.cover_failed.contains_key("expired"));
+    }
+    #[test]
+    fn sources_root_ui_hides_follows_section_while_keeping_follows_state() {
+        let root = tempfile::tempdir().unwrap();
+        let mut sources = test_sources(root.path());
+        sources.follows.push(Follow {
+            source_id: "source.a".into(),
+            manga_id: "m1".into(),
+            title: "追更样书".into(),
+            snapshot: "snap1".into(),
+            ..Default::default()
+        });
+        let ctx = Context::default();
+        let mut texts = Vec::new();
+        let raw = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 900.))),
+            ..Default::default()
+        };
+        let mut first = ctx.run_ui(raw(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                sources.ui(ui);
+            });
+        });
+        first.textures_delta.clear();
+        let mut full = ctx.run_ui(raw(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                sources.ui(ui);
+            });
+        });
+        full.textures_delta.clear();
+        for shape in full.shapes {
+            if let egui::epaint::ClippedShape { shape: egui::Shape::Text(t), .. } = shape {
+                texts.push(t.galley.job.text.clone());
+            }
+        }
+        assert!(!texts.iter().any(|t| t.contains("我的追更")));
+        assert_eq!(sources.shelf_follows().len(), 1);
     }
     #[test]
     fn library_groups_separate_sources_keep_order_and_clear() {

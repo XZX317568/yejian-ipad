@@ -3079,9 +3079,16 @@ impl ReaderApp {
             if !self.visible_covers.contains(&id) || self.cover_mips.contains_key(&id) {
                 continue;
             }
-            let Some(url) = self.sources.follow_snapshot_cover(&snapshot) else { continue };
+            let Some(url) = self.sources.follow_snapshot_cover(&snapshot) else {
+                if let Some(image) = self.sources.take_follow_cover_image(&snapshot, "") {
+                    self.cover_mips.insert(id.clone(), shelf::CoverMips::upload(&ctx, &format!("cover-{id}"), &image));
+                    self.covers.insert(id.clone(), ctx.load_texture(format!("cover-{id}"), image, TextureOptions::LINEAR));
+                    ctx.request_repaint();
+                }
+                continue;
+            };
             let key = crate::sources::cover_key(&source, &url);
-            match self.sources.take_cover_image(&key) {
+            match self.sources.take_follow_cover_image(&snapshot, &key) {
                 Some(image) => {
                     self.cover_mips.insert(id.clone(), shelf::CoverMips::upload(&ctx, &format!("cover-{id}"), &image));
                     self.covers.insert(id.clone(), ctx.load_texture(format!("cover-{id}"), image, TextureOptions::LINEAR));
@@ -3217,7 +3224,7 @@ impl ReaderApp {
             };
             let clicked = self.icon(ui, &format!("nav-{kind}"), icon_rect, kind, label);
             self.hitboxes.insert(format!("nav-{kind}"), rect);
-            let fresh = if tab == Tab::Sources { self.sources.fresh_follows() } else { 0 };
+            let fresh = if tab == Tab::Library { self.sources.fresh_follows() } else { 0 };
             if fresh > 0 {
                 let badge = Rect::from_center_size(icon_rect.right_top() + vec2(2., 2.), vec2(20., 18.));
                 ui.painter().rect_filled(badge, 9., Color32::from_rgb(214, 69, 65));
@@ -6430,6 +6437,20 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
                             if chosen != interval {
                                 self.sources.set_follow_interval(chosen);
                                 self.setting("follow-interval", chosen.to_string());
+                            }
+                            ui.add_space(10.);
+                            let follow_count = self.sources.follow_count();
+                            let checking = self.sources.is_checking_updates();
+                            let btn_label = if checking { "正在检查更新…" } else { "立即检查更新" };
+                            let btn = ui.add_enabled(
+                                follow_count > 0 && !checking,
+                                Button::new(btn_label)
+                                    .min_size(vec2(ui.available_width().min(220.), 44.))
+                                    .wrap(),
+                            );
+                            self.hitboxes.insert("settings-check-updates".into(), btn.rect);
+                            if btn.clicked() {
+                                self.sources.check_updates(false);
                             }
                         });
                     ui.add_space(14.);

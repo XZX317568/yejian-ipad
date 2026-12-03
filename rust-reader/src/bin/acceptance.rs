@@ -2730,6 +2730,17 @@ fn follows_pass(output: &Path, data: &Path) -> Result<()> {
         serde_json::from_slice::<serde_json::Value>(&stored)?["follows"].as_array().is_some_and(|f| f.len() == 1),
         "follows: the store does not hold exactly the original seed follow"
     );
+    h.click("nav-search")?;
+    h.frames(4)?;
+    h.click("source-detail-back")?;
+    h.frames(4)?;
+    anyhow::ensure!(
+        !h.texts.iter().any(|(text, _)| text.contains("我的追更")),
+        "follows: sources root still renders standalone 我的追更 section"
+    );
+    h.click("nav-settings")?;
+    h.frames(6)?;
+    design_touch(&mut h, "settings-check-updates", None)?;
     println!("FOLLOWS: virtual entry -> detail -> source browser, add/remove shelf PASS");
     Ok(())
 }
