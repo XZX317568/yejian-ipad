@@ -843,6 +843,47 @@ fn design_reveal_read(h: &mut Harness) -> Result<()> {
 /// A small visual review set with real library, pointer and WASM behavior.
 /// This supplements the existing reader and iPad suites; it is not a device
 /// frame-rate, UIKit or file-picker test.
+fn shelf_grid_pass(h: &mut Harness) -> Result<()> {
+    h.click("nav-library")?;
+    h.frames(6)?;
+    h.click("shelf-view-toggle")?;
+    h.frames(6)?;
+    let row_cols = |h: &Harness| -> usize {
+        let mut rects: Vec<Rect> = h.app.hitboxes.iter().filter(|(k, _)| k.starts_with("shelf-grid-")).map(|(_, r)| *r).collect();
+        rects.sort_by(|a, b| a.top().total_cmp(&b.top()));
+        rects.first().map(|first| rects.iter().filter(|r| (r.top() - first.top()).abs() < 4.).count()).unwrap_or(0)
+    };
+    let total = h.app.shelf_book_count();
+    h.size = [320, 1024];
+    h.frames(4)?;
+    anyhow::ensure!(row_cols(h) == 3.min(total), "grid narrow cols != {}: {}", 3.min(total), row_cols(h));
+    let viewport = design_safe_rect(h).expand(0.5);
+    for text in &h.painted_text {
+        if !text.text.is_empty() {
+            anyhow::ensure!(text.bounds.is_finite() && text.bounds.left() >= viewport.left() && text.bounds.right() <= viewport.right(), "grid 320pt overflow: {}", text.text);
+        }
+    }
+    h.size = [820, 1180];
+    h.frames(4)?;
+    anyhow::ensure!(row_cols(h) == 5.min(total), "grid portrait cols != {}: {}", 5.min(total), row_cols(h));
+    h.frame(vec![], Some("shelf-grid-air5-portrait"))?;
+    h.size = [1180, 820];
+    h.frames(4)?;
+    anyhow::ensure!(row_cols(h) == 6.min(total), "grid landscape cols != {}: {}", 6.min(total), row_cols(h));
+    h.frame(vec![], Some("shelf-grid-air5-landscape"))?;
+    anyhow::ensure!(!h.app.frame_is_animating && h.repaint_delay >= Duration::from_secs(1), "grid repaints at rest");
+    let first_id = h.app.hitboxes.keys().find(|k| k.starts_with("shelf-grid-")).cloned().unwrap();
+    h.click(&first_id)?;
+    h.frames(40)?;
+    anyhow::ensure!(h.app.screen_name() == "detail", "grid click did not open detail");
+    h.key(Key::BrowserBack)?;
+    h.frames(40)?;
+    anyhow::ensure!(h.app.screen_name() == "library", "grid back did not return to library");
+    h.click("shelf-view-toggle")?;
+    h.frames(4)?;
+    Ok(())
+}
+
 fn design_pass(h: &mut Harness, library_root: &Path) -> Result<()> {
     use yejian_platform::{Insets, set_insets_override};
     struct ResetInsets;
@@ -3924,6 +3965,9 @@ fn main() -> Result<()> {
         "PASS: import, cover open/return, single-book drag and interrupted flight, one-tap start/resume/back at phone and large text, paged/spread, continuous seams and fractional restore, grouped chapters, recoverable queue, idle stops. Captures at {}",
         output.display()
     );
+    if std::env::var_os("YEJIAN_IPAD_ONLY").is_none() {
+        shelf_grid_pass(&mut h)?;
+    }
     std::fs::write(
         output.join("acceptance-result.txt"),
         format!(

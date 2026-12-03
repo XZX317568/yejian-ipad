@@ -272,6 +272,9 @@ pub struct ReaderApp {
     first_frame: Option<f64>,
     shelf_viewport: Rect,
     shelf_shift: f32,
+    shelf_grid: bool,
+    grid_cover_rects: HashMap<String, Rect>,
+    grid_viewport: Rect,
     flight: Option<Flight>,
     covers: HashMap<String, TextureHandle>,
     /// CPU mip tiers per cover (see `shelf::CoverMips`): the oblique shelf
@@ -428,6 +431,9 @@ impl ReaderApp {
             first_frame: None,
             shelf_viewport: Rect::NOTHING,
             shelf_shift: 0.,
+            shelf_grid: false,
+            grid_cover_rects: HashMap::new(),
+            grid_viewport: Rect::NOTHING,
             flight: None,
             covers: HashMap::new(),
             cover_mips: HashMap::new(),
@@ -1511,6 +1517,7 @@ impl ReaderApp {
                             }
                             // Only the exact completion marker counts.
                             "shelf-v5-migrated" => self.shelf_migrated = value == "true",
+                            "shelf-view" => self.shelf_grid = value == "grid",
                             _ => {}
                         }
                     }
@@ -2202,6 +2209,27 @@ impl ReaderApp {
             Screen::Detail(id) => {
                 let books = self.shelf_books();
                 self.shelf_viewport = area;
+                if let Some(index) = books.iter().position(|b| self.same_series(&b.id, &id)) {
+                    self.motion.select(index as f32, now, true);
+                }
+                if self.tab == Tab::Library && self.shelf_grid {
+                    if !self.reduced && self.covers.contains_key(&self.cover_id(&id))
+                        && let Some(&rect) = self.grid_cover_rects.get(&id).filter(|r| self.grid_viewport.intersects(**r))
+                    {
+                        self.flight = Some(Flight {
+                            id: self.cover_id(&id),
+                            book_id: id.clone(),
+                            started: now,
+                            returning: true,
+                            from: shelf::Plane::rect(rect),
+                            from_face: rect.size(),
+                            to: shelf::detail_volume(self.detail_cover_rect(area), 0.).cover,
+                            clip: self.grid_viewport,
+                        });
+                    }
+                    self.screen = Screen::Library;
+                    return;
+                }
                 let shifted = area.translate(vec2(0., self.shelf_shift));
                 let layout = self.shelf_layout(shifted);
                 let shelf_area = self.shelf_paint_area(shifted);
@@ -2882,6 +2910,22 @@ impl ReaderApp {
                         if self.tab == Tab::Library
                             && self.icon(
                                 ui,
+                                "shelf-view-toggle",
+                                Rect::from_min_size(
+                                    pos2(content.right() - 172., content.top() + 16.),
+                                    vec2(44., 44.),
+                                ),
+                                if self.shelf_grid { "shelf3d" } else { "grid" },
+                                if self.shelf_grid { "立体书架" } else { "网格视图" },
+                            )
+                        {
+                            self.shelf_grid = !self.shelf_grid;
+                            self.flight = None;
+                            self.setting("shelf-view", if self.shelf_grid { "grid" } else { "3d" }.into());
+                        }
+                        if self.tab == Tab::Library
+                            && self.icon(
+                                ui,
                                 "search",
                                 Rect::from_min_size(
                                     pos2(content.right() - 68., content.top() + 16.),
@@ -3315,7 +3359,7 @@ impl ReaderApp {
         // 会用虚拟总高做居中基准，把「清除搜索」按钮压出视口（hitbox 照
         // 常登记但 ui.interact 被裁剪，点击落空）——回归
         // 「clear search did not restore the shelf」的根因。
-        if self.startup_error.is_some() || !self.ready || self.shelf_books().is_empty() {
+        if self.startup_error.is_some() || !self.ready || self.shelf_books().is_empty() || self.shelf_grid {
             self.shelf_shift = 0.;
             self.library_ui(ui, area, now, entrance);
             return;
@@ -3500,6 +3544,10 @@ impl ReaderApp {
                     self.search = false;
                 }
             });
+            return;
+        }
+        if self.shelf_grid {
+            self.library_grid_ui(ui, area, &books, now);
             return;
         }
         let layout = self.shelf_layout(area);
@@ -4126,10 +4174,13 @@ fn library_thumbnails(
         &mut self,
         book: &Book,
         volume: &shelf::Volume,
-        volumes: &[shelf::Volume],
+        _volumes: &[shelf::Volume],
         area: Rect,
         now: f64,
     ) {
+        self.open_detail_from(book, volume.cover, volume.face_size, self.shelf_area(area), now);
+    }
+    fn open_detail_from(&mut self, book: &Book, from: shelf::Plane, from_face: Vec2, clip: Rect, now: f64) {
         self.screen = Screen::Detail(book.id.clone());
         let cover = self.cover_id(&book.id);
         if !self.reduced && self.covers.contains_key(&cover) {
@@ -4138,11 +4189,92 @@ fn library_thumbnails(
                 book_id: book.id.clone(),
                 started: now,
                 returning: false,
-                from: volume.cover,
-                from_face: volume.face_size,
+                from,
+                from_face,
                 to: shelf::detail_volume(self.detail_cover_rect(self.shelf_viewport), 0.).cover,
-                clip: self.shelf_area(area),
+                clip,
             });
+        }
+    }
+    fn library_grid_ui(&mut self, ui: &mut Ui, area: Rect, books: &[Book], now: f64) {
+        let (_, ink, muted) = self.colors();
+        let palette = crate::design::palette(self.dark);
+        let bottom_gap = if Self::side_navigation(self.shelf_viewport) { 16. } else { Self::TAB_BAR_HEIGHT + 12. };
+        let grid_rect = Rect::from_min_max(pos2(area.left() + 20., area.top() + 138.), pos2(area.right() - 20., area.bottom() - bottom_gap));
+        self.grid_viewport = grid_rect;
+        self.grid_cover_rects.clear();
+        self.rendered_book_nodes = 0;
+        let cols = crate::params::grid_columns(grid_rect);
+        let gap = 14.;
+        let cell_w = ((grid_rect.width() - gap * (cols as f32 - 1.).max(0.)) / cols as f32).max(60.);
+        let cover_h = cell_w * 166. / 118.;
+        let font = FontId::proportional(13. * self.font_scale.min(1.3));
+        let title_h = font.size * 1.35;
+        let cell_h = cover_h + 6. + title_h + 8.;
+        let mut clicked_idx = None;
+        let mut selected_toggle = None;
+        ui.scope_builder(UiBuilder::new().max_rect(grid_rect), |ui| {
+            ScrollArea::vertical().id_salt("shelf-grid-scroll").show(ui, |ui| {
+                ui.set_width(grid_rect.width());
+                for (row_idx, row) in books.chunks(cols).enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for (col_idx, book) in row.iter().enumerate() {
+                            let idx = row_idx * cols + col_idx;
+                            ui.push_id(("shelf-grid-item", &book.id), |ui| {
+                                let (cell_rect, _) = ui.allocate_exact_size(vec2(cell_w, cell_h), Sense::hover());
+                                let cover_rect = Rect::from_min_size(cell_rect.min, vec2(cell_w, cover_h));
+                                self.grid_cover_rects.insert(book.id.clone(), cover_rect);
+                                self.hitboxes.insert(format!("shelf-grid-{}", book.id), cell_rect);
+                                let resp = ui.interact(cell_rect, ui.scope_id().with("card"), Sense::click());
+                                if ui.is_rect_visible(cell_rect) {
+                                    self.rendered_book_nodes += 1;
+                                    let cover_id = self.cover_id(&book.id);
+                                    self.ask_cover(&cover_id);
+                                    let flying = self.flight.as_ref().is_some_and(|f| f.book_id == book.id);
+                                    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(cell_rect));
+                                    if !flying {
+                                        crate::design::soft_shadow(&painter, cover_rect, 8., 0.6, self.dark);
+                                        let tex = shelf::cover_pick(self.cover_mips.get(&cover_id), self.covers.get(&cover_id), shelf::Plane::rect(cover_rect), cover_rect.size(), ui.ctx().pixels_per_point());
+                                        if let Some(tex) = tex {
+                                            shelf::paint_art(&painter, shelf::Plane::rect(cover_rect), cover_rect.size(), &tex, palette.soft);
+                                        } else {
+                                            painter.rect_filled(cover_rect, 8., palette.soft);
+                                        }
+                                        painter.rect_stroke(cover_rect, 8., Stroke::new(if self.selected.contains(&book.id) { 2. } else { 0.75 }, if self.selected.contains(&book.id) { palette.accent } else { palette.line }), StrokeKind::Inside);
+                                        if book.page_count > 0 && (book.last_read_at.is_some() || book.current_page > 0) {
+                                            let frac = ((book.current_page as f32 + book.page_fraction.clamp(0., 1.)) / book.page_count as f32).clamp(0., 1.);
+                                            let bar = Rect::from_min_size(pos2(cover_rect.left() + 4., cover_rect.bottom() - 6.), vec2((cover_rect.width() - 8.) * frac, 3.));
+                                            painter.rect_filled(bar, 1.5, palette.accent);
+                                        }
+                                    }
+                                    let mut job = egui::text::LayoutJob::simple(book.title.clone(), font.clone(), ink, cell_w.max(40.));
+                                    job.wrap.max_rows = 1;
+                                    job.wrap.overflow_character = Some('…');
+                                    let galley = painter.layout_job(job);
+                                    painter.galley(pos2(cell_rect.left(), cover_rect.bottom() + 6.), galley, ink);
+                                    let _ = muted;
+                                }
+                                if resp.secondary_clicked() || resp.long_touched() || (!self.selected.is_empty() && resp.clicked()) {
+                                    selected_toggle = Some(book.id.clone());
+                                } else if resp.clicked() {
+                                    clicked_idx = Some(idx);
+                                }
+                            });
+                        }
+                    });
+                    ui.add_space(10.);
+                }
+            });
+        });
+        if let Some(id) = selected_toggle {
+            if !self.selected.insert(id.clone()) { self.selected.remove(&id); }
+        } else if let Some(idx) = clicked_idx {
+            let book = &books[idx];
+            self.motion.select(idx as f32, now, true);
+            if let Some(&cover_rect) = self.grid_cover_rects.get(&book.id) {
+                self.open_detail_from(book, shelf::Plane::rect(cover_rect), cover_rect.size(), grid_rect, now);
+            }
         }
     }
     fn detail_ui(&mut self, ui: &mut Ui, area: Rect, id: &str) {
@@ -8523,6 +8655,21 @@ mod tests {
         assert!(app.sources.unfollow_work("source.a", "followed").unwrap());
         assert_eq!(app.shelf_books().len(), 1);
         assert_eq!(app.books.len(), 4);
+    }
+    #[test]
+    fn shelf_grid_flight_starts_from_cover_rect_and_persists_setting() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = ReaderApp::new(root.path().into(), ctx.clone());
+        let b = book("g1");
+        let cover_rect = Rect::from_min_size(pos2(40., 180.), vec2(118., 166.));
+        app.covers.insert("g1".into(), ctx.load_texture("g1", ColorImage::filled([2, 2], Color32::WHITE), TextureOptions::LINEAR));
+        app.shelf_grid = true;
+        app.shelf_viewport = Rect::from_min_size(Pos2::ZERO, vec2(820., 1180.));
+        app.open_detail_from(&b, shelf::Plane::rect(cover_rect), cover_rect.size(), app.shelf_viewport, 1.0);
+        let flight = app.flight.as_ref().unwrap();
+        assert_eq!(flight.from.bounds(), cover_rect);
+        assert_eq!(flight.from_face, cover_rect.size());
     }
     #[test]
     fn reader_prefs_save_per_work_and_beat_the_viewer_hint() {

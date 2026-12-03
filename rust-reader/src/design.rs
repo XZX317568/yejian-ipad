@@ -684,6 +684,26 @@ pub(crate) fn draw_icon(p: &Painter, center: Pos2, kind: &str, color: Color32, a
             outline.push(points[0]);
             p.add(Shape::line(outline, stroke));
         }
+        "grid" => {
+            for (dx, dy) in [(-4.8, -4.8), (1.2, -4.8), (-4.8, 1.2), (1.2, 1.2)] {
+                p.rect_stroke(
+                    Rect::from_min_size(c + vec2(dx, dy), vec2(4.2, 4.2)),
+                    1.2,
+                    stroke,
+                    StrokeKind::Inside,
+                );
+            }
+        }
+        "shelf3d" => {
+            for (dx, w) in [(-6.5, 3.5), (-1.5, 4.0), (4.0, 3.5)] {
+                p.rect_stroke(
+                    Rect::from_center_size(c + vec2(dx, 0.), vec2(w, 13.)),
+                    1.0,
+                    stroke,
+                    StrokeKind::Inside,
+                );
+            }
+        }
         _ => {}
     }
 }

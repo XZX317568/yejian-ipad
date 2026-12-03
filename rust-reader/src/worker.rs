@@ -576,6 +576,7 @@ fn read_settings(library: &Library) -> anyhow::Result<Vec<(String, String)>> {
         "reader-spread-offset",
         "follow-interval",
         "shelf-v5-migrated",
+        "shelf-view",
     ] {
         if let Some(value) = library.get_setting(key)? {
             settings.push((key.to_string(), value));

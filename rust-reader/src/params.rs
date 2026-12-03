@@ -193,6 +193,9 @@ pub struct Shelf {
     pub yaw_side: f32,
     /// Focus-book yaw (radians) — `yaw = lerp(yaw_side, yaw_focus, weight)`。
     pub yaw_focus: f32,
+    pub grid_cols_narrow: usize,
+    pub grid_cols_portrait: usize,
+    pub grid_cols_landscape: usize,
 }
 
 impl Default for Shelf {
@@ -212,8 +215,32 @@ impl Default for Shelf {
             shade_gain: 0.012,
             yaw_side: 0.88,
             yaw_focus: 0.19,
+            grid_cols_narrow: 3,
+            grid_cols_portrait: 5,
+            grid_cols_landscape: 6,
         }
     }
+}
+
+pub fn grid_columns(area: egui::Rect) -> usize {
+    let variant = std::env::var("YEJIAN_GRID_VARIANT").ok();
+    let (narrow, portrait, landscape) = match variant.as_deref() {
+        Some("A") => (2, 4, 5),
+        Some("B") => (3, 5, 6),
+        Some("C") => (3, 6, 7),
+        _ => {
+            let s = &params().shelf;
+            (s.grid_cols_narrow, s.grid_cols_portrait, s.grid_cols_landscape)
+        }
+    };
+    let cols = if area.width() < 660. {
+        narrow
+    } else if area.width() <= area.height() {
+        portrait
+    } else {
+        landscape
+    };
+    cols.clamp(1, 10)
 }
 
 /// Page spread (摊开): the slanted-edge reveal that wipes the detail page
@@ -456,5 +483,14 @@ mod tests {
     fn unknown_keys_are_rejected() {
         let bad = r#"{"paper":{"nope":1}}"#;
         assert!(serde_json::from_str::<Params>(bad).is_err());
+    }
+
+    #[test]
+    fn grid_columns_match_narrow_portrait_landscape_defaults_and_override() {
+        assert_eq!(grid_columns(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 1024.))), 3);
+        assert_eq!(grid_columns(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(820., 1180.))), 5);
+        assert_eq!(grid_columns(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1180., 820.))), 6);
+        let legacy: Shelf = serde_json::from_str(r#"{"yaw_side":0.7}"#).unwrap();
+        assert_eq!((legacy.grid_cols_narrow, legacy.grid_cols_portrait, legacy.grid_cols_landscape), (3, 5, 6));
     }
 }
