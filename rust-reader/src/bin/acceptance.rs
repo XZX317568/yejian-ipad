@@ -3703,6 +3703,85 @@ fn main() -> Result<()> {
             && (closing_saved.page_fraction - closing_fraction).abs() < 0.0001,
         "normal exit returned before the final reading position was committed"
     );
+    // S2e: pure ChapterLink offline entry (no queue, no installed source).
+    h.app = ReaderApp::new(data.join("library"), h.ctx.clone());
+    h.wait(ReaderApp::ready)?;
+    h.frames(20)?;
+    h.click("nav-search")?;
+    h.frames(8)?;
+    anyhow::ensure!(
+        h.texts.iter().any(|(text, _)| text == "fixture-a · 2 话")
+            && h.texts.iter().any(|(text, _)| text == "fixture-b · 1 话"),
+        "same-titled works on different sources are not distinguished offline"
+    );
+    let chapter_hitbox = |book: &yejian_core::Book| format!("dl-chapter-{}", book.id);
+    // Whole header row toggles open/collapse/reopen; sibling fixture-b stays isolated.
+    h.click_text("fixture-a · 2 话")?;
+    h.wait(|app| {
+        app.hitboxes.contains_key(&chapter_hitbox(one))
+            && app.hitboxes.contains_key(&chapter_hitbox(two))
+    })?;
+    h.frames(15)?;
+    anyhow::ensure!(
+        h.app.hitboxes.contains_key(&chapter_hitbox(one))
+            && h.app.hitboxes.contains_key(&chapter_hitbox(two))
+            && !h.app.hitboxes.contains_key(&chapter_hitbox(foreign)),
+        "offline group isolation failed: {:?}",
+        h.app.hitboxes.keys().filter(|key| key.starts_with("dl-chapter-")).collect::<Vec<_>>()
+    );
+    h.click_text("fixture-a · 2 话")?;
+    h.frames(15)?;
+    anyhow::ensure!(!h.app.hitboxes.contains_key(&chapter_hitbox(one)), "offline group header does not collapse");
+    h.click_text("fixture-a · 2 话")?;
+    h.frames(15)?;
+    anyhow::ensure!(
+        h.app.hitboxes.contains_key(&chapter_hitbox(one)) && !h.app.hitboxes.contains_key(&chapter_hitbox(foreign)),
+        "offline group header does not reopen cleanly"
+    );
+    let offline_labels = ["已下载 · 2 部作品", "星河之间", "fixture-a · 2 话", "fixture-b · 1 话", "第 1 话", "第 2 话", "+", "−", "›"];
+    for label in offline_labels {
+        anyhow::ensure!(design_label_visible(&h, label), "offline entry text is clipped after expansion: {label}");
+    }
+    h.frame(vec![], Some("downloaded-entry"))?;
+    let click_chapter = |h: &mut Harness, book: &yejian_core::Book, hitbox: &str| -> Result<()> {
+        h.click(hitbox)?;
+        h.wait(ReaderApp::page_loaded)?;
+        h.wait(|app| app.rendered_page_nodes >= 1)?;
+        anyhow::ensure!(h.app.current_book_id() == Some(book.id.as_str()), "offline entry opened wrong chapter: {:?}", h.app.current_book_id());
+        h.key(Key::BrowserBack)?;
+        h.wait(ReaderApp::position_saved)?;
+        h.frames(6)?;
+        anyhow::ensure!(h.app.screen_name() == "library", "offline reading did not return to the entry list");
+        anyhow::ensure!(h.app.hitboxes.contains_key(&chapter_hitbox(one)), "the offline group collapsed after returning from reading");
+        Ok(())
+    };
+    click_chapter(&mut h, one, &chapter_hitbox(one))?;
+    click_chapter(&mut h, two, &chapter_hitbox(two))?;
+    h.size = [320, 1024];
+    h.frames(5)?;
+    h.frame(vec![], Some("downloaded-entry-320"))?;
+    for label in offline_labels {
+        anyhow::ensure!(design_label_visible(&h, label), "offline entry text clipped at 320pt: {label}");
+    }
+    let viewport = design_safe_rect(&h).expand(0.5);
+    for text in &h.painted_text {
+        if text.text.is_empty() {
+            continue;
+        }
+        let clip = text.clip.expand(0.5);
+        anyhow::ensure!(
+            text.bounds.is_finite()
+                && text.bounds.left() >= viewport.left()
+                && text.bounds.right() <= viewport.right()
+                && text.bounds.left() >= clip.left()
+                && text.bounds.right() <= clip.right(),
+            "offline entry text overflows horizontally at 320pt: {} {:?} clip {:?}",
+            text.text, text.bounds, text.clip
+        );
+    }
+    h.size = [390, 844];
+    h.frames(4)?;
+
     // A persisted, interrupted queue is visible without repeating a search.
     // These records are labelled fixture data; the queue execution itself is
     // covered by the real WASM/HTTP and recovery tests in sources.rs.

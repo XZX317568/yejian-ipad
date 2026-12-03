@@ -248,7 +248,7 @@ impl Worker {
                                     library.list_chapter_links()?,
                                 ));
                                 notify(Event::Notice(format!(
-                                    "已加入书架：{} · {}",
+                                    "已下载：{} · {}",
                                     metadata.manga_title, metadata.chapter_title
                                 )));
                             }

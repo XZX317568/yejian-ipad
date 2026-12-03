@@ -415,7 +415,7 @@ fn chapter_state_lines(
     if downloaded {
         lines.push("已下载".into());
     } else if can_import {
-        lines.push("待加入书架".into());
+        lines.push("待整理离线章节".into());
     } else if let Some(task) = task {
         match task.status {
             DownloadStatus::Failed => lines.push("失败 · 重试".into()),
@@ -845,6 +845,17 @@ const STOP_CANCEL: u8 = 2;
 /// the source/query/page that is still current, so a late reply from an
 
 /// abandoned search can never be shown under another source.
+struct LibraryWorkGroup {
+    source_id: String,
+    manga_id: String,
+    title: String,
+    chapters: Vec<ChapterLink>,
+}
+
+fn fallback_label<'a>(label: &'a str, fallback: &'a str) -> &'a str {
+    if label.trim().is_empty() { fallback } else { label }
+}
+
 #[derive(Default)]
 struct ResultsState {
     source: String,
@@ -1600,6 +1611,7 @@ pub struct Sources {
     chapters_newest_first: bool,
     open_chapter: Option<ChapterMetadata>,
     library_chapters: std::collections::HashMap<String, ChapterMetadata>,
+    library_groups: Vec<LibraryWorkGroup>,
     selected_source: String,
     selected_manga: Option<Manga>,
     url: String,
@@ -2654,6 +2666,7 @@ impl Sources {
             chapters_newest_first: true,
             open_chapter: None,
             library_chapters: Default::default(),
+            library_groups: Vec::new(),
             selected_source: String::new(),
             selected_manga: None,
             url: String::new(),
@@ -3337,6 +3350,101 @@ impl Sources {
         }
     }
 
+    /// Offline shelf of linked local chapters, grouped by source x work.
+    fn downloaded_ui(&mut self, ui: &mut Ui) {
+        if self.library_groups.is_empty() {
+            return;
+        }
+        let palette = design::palette(ui.visuals().dark_mode);
+        let body_size = TextStyle::Body.resolve(ui.style());
+        let sub_font = FontId::proportional(body_size.size * 0.85);
+        let glyph_font = FontId::proportional(body_size.size + 4.);
+        let one_line = |painter: &Painter, text: String, font: FontId, color: Color32, max_w: f32| {
+            let mut job = egui::text::LayoutJob::simple(text, font, color, max_w);
+            job.wrap.max_rows = 1;
+            job.wrap.overflow_character = Some('…');
+            painter.layout_job(job)
+        };
+        design::section(ui, &format!("已下载 · {} 部作品", self.library_groups.len()));
+        let mut open = None;
+        for group in &self.library_groups {
+            // Isolate per-group widget IDs from sibling collapse animations.
+            ui.push_id(("downloaded-work-group", &group.source_id, &group.manga_id), |ui| {
+                let mut state = collapsing_header::CollapsingState::load_with_default_open(
+                    ui.ctx(),
+                    ui.make_persistent_id(("downloaded-work", &group.source_id, &group.manga_id)),
+                    false,
+                );
+                let width = ui.available_width();
+                let text_w = (width - 44.).max(40.);
+                let title = fallback_label(&group.title, &group.manga_id);
+                let subtitle = format!("{} · {} 话", group.source_id, group.chapters.len());
+                let title_galley = one_line(ui.painter(), title.into(), body_size.clone(), palette.ink, text_w);
+                let sub_galley = one_line(ui.painter(), subtitle.clone(), sub_font.clone(), palette.muted, text_w);
+                let height = (title_galley.size().y + sub_galley.size().y + 22.).max(44.);
+                let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+                let mut response = ui.interact(rect, ui.scope_id().with("header"), Sense::click());
+                if response.clicked() {
+                    state.toggle(ui);
+                    response.mark_changed();
+                }
+                let label = format!("{title} · {subtitle}");
+                response.widget_info(|| WidgetInfo::labeled(Role::DisclosureTriangle, true, &label));
+                ui.ctx().accesskit_node_builder(response.id, |node| node.set_expanded(state.is_open()));
+                let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
+                painter.rect_filled(rect, 11., palette.soft);
+                painter.rect_stroke(rect, 11., Stroke::new(0.75, palette.line), StrokeKind::Inside);
+                let title_h = title_galley.size().y;
+                let text_top = rect.center().y - (title_h + 2. + sub_galley.size().y) / 2.;
+                painter.galley(pos2(rect.left() + 10., text_top), title_galley, palette.ink);
+                painter.galley(pos2(rect.left() + 10., text_top + title_h + 2.), sub_galley, palette.muted);
+                painter.text(
+                    rect.right_center() + vec2(-12., 0.),
+                    Align2::RIGHT_CENTER,
+                    if state.is_open() { "−" } else { "+" },
+                    glyph_font.clone(),
+                    palette.muted,
+                );
+                state.show_body_unindented(ui, |ui| {
+                    for link in &group.chapters {
+                        let metadata = &link.metadata;
+                        let ch_title = fallback_label(&metadata.chapter_title, &metadata.chapter_id);
+                        let width = ui.available_width();
+                        let mut job = egui::text::LayoutJob::simple(
+                            ch_title.into(),
+                            body_size.clone(),
+                            palette.ink,
+                            (width - 32.).max(40.),
+                        );
+                        job.wrap.max_rows = 2;
+                        job.wrap.overflow_character = Some('…');
+                        let galley = ui.painter().layout_job(job);
+                        let height = (galley.size().y + 20.).max(44.);
+                        let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+                        let response =
+                            ui.interact(rect, ui.scope_id().with(("dl-chapter", &link.book_id)), Sense::click());
+                        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, ch_title));
+                        let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
+                        if response.hovered() {
+                            painter.rect_filled(rect, 8., palette.accent_soft);
+                        }
+                        painter.galley(pos2(rect.left() + 8., rect.center().y - galley.size().y / 2.), galley, palette.ink);
+                        painter.text(rect.right_center() + vec2(-12., 0.), Align2::RIGHT_CENTER, "›", glyph_font.clone(), palette.muted);
+                        self.hitboxes.insert(format!("dl-chapter-{}", link.book_id), rect);
+                        if response.clicked() {
+                            open = Some(metadata.clone());
+                        }
+                    }
+                    ui.add_space(4.);
+                });
+            });
+        }
+        if let Some(metadata) = open {
+            self.open_chapter = Some(metadata);
+        }
+        ui.add_space(8.);
+    }
+
     fn follows_ui(&mut self, ui: &mut Ui) {
         if self.follows.is_empty() {
             return;
@@ -3538,7 +3646,7 @@ impl Sources {
                 return;
             }
             self.add_downloaded_to_library(&id);
-            self.status = "这一章已下载，正在加入书架".into();
+            self.status = "这一章已下载，正在整理离线章节".into();
             return;
         }
         let metadata = task.metadata();
@@ -3733,6 +3841,26 @@ impl Sources {
     }
 
     pub fn set_library_chapters(&mut self, links: &[ChapterLink]) {
+        // Groups keep the ChapterLink order exactly as stored; nothing is
+        // re-sorted and frames never rebuild them.
+        self.library_groups.clear();
+        for link in links {
+            let metadata = &link.metadata;
+            if let Some(group) = self
+                .library_groups
+                .iter_mut()
+                .find(|group| group.source_id == metadata.source_id && group.manga_id == metadata.manga_id)
+            {
+                group.chapters.push(link.clone());
+            } else {
+                self.library_groups.push(LibraryWorkGroup {
+                    source_id: metadata.source_id.clone(),
+                    manga_id: metadata.manga_id.clone(),
+                    title: metadata.manga_title.clone(),
+                    chapters: vec![link.clone()],
+                });
+            }
+        }
         self.library_chapters = links
             .iter()
             .map(|link| {
@@ -3771,7 +3899,7 @@ impl Sources {
         if changed {
             if let Err(error) = self.persist() {
                 self.status =
-                    format!("已加入书架，但队列状态保存失败：{error:#}；重启后可能重复导入此文件");
+                    format!("离线章节已整理，但队列状态保存失败：{error:#}；重启后可能重复导入此文件");
             }
         }
     }
@@ -3822,9 +3950,9 @@ impl Sources {
     pub fn import_failed(&mut self, id: &str, error: &str) {
         self.import_attempts.remove(id);
         if let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) {
-            task.error = Some(format!("加入书架失败：{error}"));
+            task.error = Some(format!("整理离线章节失败：{error}"));
         }
-        self.status = format!("加入书架失败：{error}；文件已保留，可点“重试导入”");
+        self.status = format!("整理离线章节失败：{error}；文件已保留，可点“整理离线章节 / 重试”");
         if let Err(persist_error) = self.persist() {
             self.status
                 .push_str(&format!("；队列状态保存失败：{persist_error:#}"));
@@ -4055,7 +4183,7 @@ impl Sources {
     fn chapter_state(&self, source: &str, manga: &str, chapter: &str) -> Option<String> {
         let id = identity_id(source, manga, chapter);
         if self.library_chapters.contains_key(&id) {
-            return Some("已在书架".into());
+            return Some("已下载".into());
         }
         self.tasks
             .iter()
@@ -4321,7 +4449,7 @@ impl Sources {
                     self.ready.push_back(id.clone());
                 }
                 self.running = None;
-                self.status = "章节下载完成，正在加入书架".into();
+                self.status = "章节下载完成，正在整理离线章节".into();
                 if let Err(error) = self.persist() {
                     self.status = format!("章节已下载，但队列状态保存失败：{error:#}；文件已保留");
                     return;
@@ -4703,7 +4831,7 @@ impl Sources {
                     task.pages_total
                 ),
                 DownloadStatus::Done if task.cbz.is_some() && task.linked => "已完成".to_string(),
-                DownloadStatus::Done if task.cbz.is_some() => "已完成，待加入书架".to_string(),
+                DownloadStatus::Done if task.cbz.is_some() => "已下载，待整理离线章节".to_string(),
                 status => status.label().to_string(),
             };
             ui.add(Label::new(RichText::new(state).color(palette.muted)).wrap());
@@ -4761,8 +4889,8 @@ impl Sources {
                         }
                     } else {
                         if self.import_attempts.contains(&task.id) {
-                            ui.add(Label::new("正在加入书架…"));
-                        } else if ui.add(quiet_action("加入书架 / 重试导入")).clicked() {
+                            ui.add(Label::new("正在整理离线章节…"));
+                        } else if ui.add(quiet_action("整理离线章节 / 重试")).clicked() {
                             self.requeue_import(&task.id);
                         }
                     }
@@ -6468,6 +6596,7 @@ impl Sources {
                         ui.add_space(8.);
                     }
                     if self.selected_source.is_empty() {
+                        self.downloaded_ui(ui);
                         self.follows_ui(ui);
                         self.repository_ui(ui);
                     }
@@ -6519,12 +6648,12 @@ impl Sources {
                         .collect();
                     if !pending.is_empty() {
                         ui.add_space(12.);
-                        ui.heading("待加入书架");
+                        ui.heading("整理离线章节");
                         for (id, manga, chapter) in pending {
                             ui.add(Label::new(format!("{manga} - {chapter}")).wrap());
                             if self.import_attempts.contains(&id) {
-                                ui.add(Label::new("正在加入书架…"));
-                            } else if ui.add(quiet_action("加入书架 / 重试导入")).clicked()
+                                ui.add(Label::new("正在整理…"));
+                            } else if ui.add(quiet_action("整理离线章节 / 重试")).clicked()
                             {
                                 self.requeue_import(&id);
                             }
@@ -6912,6 +7041,7 @@ mod tests {
             chapters_newest_first: true,
             open_chapter: None,
             library_chapters: Default::default(),
+            library_groups: Vec::new(),
             selected_source: String::new(),
             selected_manga: None,
             url: String::new(),
@@ -7624,7 +7754,7 @@ mod tests {
         );
         assert_eq!(
             sources.chapter_state("source.a", "m", "c").as_deref(),
-            Some("已在书架")
+            Some("已下载")
         );
         assert!(!sources.chapter_needs_download("source.a", "m", &item.chapter()));
         sources.read_downloaded(&item);
@@ -8354,7 +8484,7 @@ mod tests {
             "an in-flight import must not be offered twice"
         );
         sources.import_failed(&offered.id, "cbz 解压失败");
-        assert!(sources.status.contains("加入书架失败"));
+        assert!(sources.status.contains("整理离线章节失败"));
         assert_eq!(sources.tasks[0].status, DownloadStatus::Done);
         assert!(!sources.tasks[0].linked);
         assert!(path.exists());
@@ -9099,7 +9229,7 @@ mod tests {
         let done = queue_state(DownloadStatus::Done, Some(4), Some(9));
         assert_eq!(
             chapter_state_lines(false, false, true, None, Some(&done)),
-            vec!["读到 5/10", "待加入书架"]
+            vec!["读到 5/10", "待整理离线章节"]
         );
     }
 
@@ -9510,4 +9640,26 @@ mod tests {
         assert_eq!(sources.query, "");
         assert!(matches!(sources.failed.as_ref(), Some(Task::Search { query, .. }) if query.is_empty()));
         assert_eq!(sources.request_id, 1, "an empty query is still a real search");
+    }
+    #[test]
+    fn library_groups_separate_sources_keep_order_and_clear() {
+        let root = tempfile::tempdir().unwrap();
+        let mut sources = test_sources(root.path());
+        let link = |book: &str, src: &str, manga: &str, ch: &str, title: &str| {
+            let mut metadata = task(src, manga, ch).metadata();
+            metadata.manga_title = title.into();
+            ChapterLink { book_id: book.into(), metadata }
+        };
+        sources.set_library_chapters(&[
+            link("b2", "src.a", "m1", "c2", "同题"),
+            link("b3", "src.b", "m1", "c1", "同题"),
+            link("b1", "src.a", "m1", "c1", "同题"),
+        ]);
+        assert_eq!(sources.library_groups.len(), 2);
+        assert_eq!((sources.library_groups[0].source_id.as_str(), sources.library_groups[0].chapters.len()), ("src.a", 2));
+        assert_eq!(sources.library_groups[0].chapters.iter().map(|l| l.book_id.as_str()).collect::<Vec<_>>(), vec!["b2", "b1"]);
+        assert_eq!((sources.library_groups[1].source_id.as_str(), sources.library_groups[1].chapters[0].book_id.as_str()), ("src.b", "b3"));
+        assert_eq!(fallback_label("  ", "m1"), "m1");
+        sources.set_library_chapters(&[]);
+        assert!(sources.library_groups.is_empty() && sources.library_chapters.is_empty());
     }}

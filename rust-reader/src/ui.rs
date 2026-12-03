@@ -1659,7 +1659,7 @@ impl ReaderApp {
                 Event::ChapterImportFailed { id, error } => {
                     self.sources.import_failed(&id, &error);
                     self.error = Some(format!(
-                        "漫画已下载，但加入书架失败：{error}\n可在书源页重试加入，不会重新下载。"
+                        "漫画已下载，但整理离线章节失败：{error}\n可在书源页重试整理，不会重新下载。"
                     ));
                 }
                 Event::BackupReady(path) => {
@@ -2652,7 +2652,7 @@ impl ReaderApp {
                 self.open_reader(&book);
             } else {
                 self.send(Command::Refresh);
-                self.error = Some("这章还没有加入书架，正在刷新书库。请稍后再点「阅读」。".into());
+                self.error = Some("离线章节尚未就绪，正在刷新书库。请稍后再点「阅读」。".into());
             }
         }
         self.sync.poll();
