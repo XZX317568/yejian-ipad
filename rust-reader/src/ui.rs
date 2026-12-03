@@ -1223,6 +1223,9 @@ impl ReaderApp {
                 continue;
             }
             if let Some(chapter) = chapter {
+                if !self.sources.is_followed(&chapter.source_id, &chapter.manga_id) {
+                    continue;
+                }
                 let key = (chapter.source_id.as_str(), chapter.manga_id.as_str());
                 let slot = *works.entry(key).or_insert(representatives.len());
                 if let Some(current) = representatives.get_mut(slot) {
@@ -1448,7 +1451,6 @@ impl ReaderApp {
             match event {
                 Event::Ready(books, settings, links) => {
                     self.replace_links(links);
-                    self.replace_books(books);
                     self.ready = true;
                     for (key, value) in settings {
                         match key.as_str() {
@@ -1514,6 +1516,7 @@ impl ReaderApp {
                             }
                         }
                     }
+                    self.replace_books(books);
                 }
                 Event::Library(books, links) => {
                     self.replace_links(links);
@@ -7400,7 +7403,34 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
                             self.confirm_remove = false;
                         }
                         if ui.button("移出").clicked() {
-                            self.send(Command::Remove(self.selected_books()));
+                            let mut local_ids = Vec::new();
+                            let mut unfollow_works: Vec<(String, String)> = Vec::new();
+                            let mut unfollow_snaps: Vec<String> = Vec::new();
+                            for id in &self.selected {
+                                if let Some(snap) = id.strip_prefix("follow:") {
+                                    unfollow_snaps.push(snap.to_string());
+                                } else if let Some(ch) = self.chapter(id) {
+                                    let key = (ch.source_id.clone(), ch.manga_id.clone());
+                                    if !unfollow_works.contains(&key) {
+                                        unfollow_works.push(key);
+                                    }
+                                } else if self.books.iter().any(|b| &b.id == id) {
+                                    local_ids.push(id.clone());
+                                }
+                            }
+                            for (src, manga) in unfollow_works {
+                                if let Err(err) = self.sources.unfollow_work(&src, &manga) {
+                                    self.error = Some(format!("移出书架失败：{err:#}"));
+                                }
+                            }
+                            for snap in unfollow_snaps {
+                                if let Err(err) = self.sources.unfollow_snapshot(&snap) {
+                                    self.error = Some(format!("移出书架失败：{err:#}"));
+                                }
+                            }
+                            if !local_ids.is_empty() {
+                                self.send(Command::Remove(local_ids));
+                            }
                             self.selected.clear();
                             self.confirm_remove = false;
                         }
@@ -7560,13 +7590,13 @@ mod tests {
         // The file worker never receives virtual cover requests.
         app.ask_cover("follow:snap1");
         assert!(!app.cover_pending.iter().any(|id| id.starts_with("follow:")));
-        // A same-named local book on another source never merges.
+        // A same-named local book on another source never merges; unfollowed source downloads stay off shelf.
         let mut foreign = linked("local", "c1");
         foreign.metadata.manga_id = "story".into();
         foreign.metadata.source_id = "source.b".into();
         app.books = vec![book("local")];
         app.replace_links(vec![foreign]);
-        assert_eq!(app.shelf_books().len(), 2, "same manga id on another source stays separate: one local + one virtual");
+        assert_eq!(app.shelf_books().len(), 1, "unfollowed source download stays off shelf");
         // A local chapter of the same work folds the virtual into one entry.
         app.replace_links(vec![linked("local", "c1")]);
         let books = app.shelf_books();
@@ -7589,6 +7619,12 @@ mod tests {
     fn reader_tap_presets_and_instant_turn_preserve_navigation() {
         use crate::reader_prefs::{PageAnim, TapPreset};
         let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("follows.json"), serde_json::to_vec(&serde_json::json!({
+            "follows": [
+                {"source_id": "source-a", "manga_id": "story", "title": "同名漫画", "snapshot": "sa", "known": [], "fresh": [], "total": 0},
+                {"source_id": "source-b", "manga_id": "story", "title": "同名漫画", "snapshot": "sb", "known": [], "fresh": [], "total": 0}
+            ]
+        })).unwrap()).unwrap();
         let mut app = ReaderApp::new(root.path().into(), Context::default());
         app.books = vec![book("one")];
         app.open_reader(&book("one"));
@@ -7617,6 +7653,12 @@ mod tests {
     fn spread_inner_edges_match_for_mixed_page_sizes_and_rtl() {
         use crate::reader_prefs::GutterStyle;
         let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("follows.json"), serde_json::to_vec(&serde_json::json!({
+            "follows": [
+                {"source_id": "source-a", "manga_id": "story", "title": "同名漫画", "snapshot": "sa", "known": [], "fresh": [], "total": 0},
+                {"source_id": "source-b", "manga_id": "story", "title": "同名漫画", "snapshot": "sb", "known": [], "fresh": [], "total": 0}
+            ]
+        })).unwrap()).unwrap();
         let mut app = ReaderApp::new(root.path().into(), Context::default());
         for rtl in [false, true] { for style in [GutterStyle::Book, GutterStyle::None, GutterStyle::Gap] {
             app.rtl = rtl; app.gutter_style = style;
@@ -7808,7 +7850,9 @@ mod tests {
         }
         assert!(reopened.ready);
         assert_eq!(crate::follows::load(&root_b).unwrap().len(), 3);
-        assert_eq!(reopened.shelf_books().len(), 6, "five archives plus the seeded follow's virtual entry");
+        assert_eq!(reopened.books.len(), 5);
+        assert_eq!(reopened.shelf_books().len(), 4, "two followed works + one virtual follow + one unlinked local");
+        assert!(!reopened.shelf_books().iter().any(|b| b.id.contains("shared") || b.id.contains("downloaded")));
     }
 
     #[test]
@@ -8061,6 +8105,12 @@ mod tests {
     #[test]
     fn returning_closes_dialog_before_leaving_the_reader() {
         let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("follows.json"), serde_json::to_vec(&serde_json::json!({
+            "follows": [
+                {"source_id": "source-a", "manga_id": "story", "title": "同名漫画", "snapshot": "sa", "known": [], "fresh": [], "total": 0},
+                {"source_id": "source-b", "manga_id": "story", "title": "同名漫画", "snapshot": "sb", "known": [], "fresh": [], "total": 0}
+            ]
+        })).unwrap()).unwrap();
         let mut app = ReaderApp::new(root.path().into(), Context::default());
         app.reader_return = Screen::Detail("book".into());
         app.screen = Screen::Reader("book".into());
@@ -8211,6 +8261,12 @@ mod tests {
     #[test]
     fn downloaded_chapters_group_by_source_and_keep_fractional_chapter_order() {
         let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("follows.json"), serde_json::to_vec(&serde_json::json!({
+            "follows": [
+                {"source_id": "source-a", "manga_id": "story", "title": "同名漫画", "snapshot": "sa", "known": [], "fresh": [], "total": 0},
+                {"source_id": "source-b", "manga_id": "story", "title": "同名漫画", "snapshot": "sb", "known": [], "fresh": [], "total": 0}
+            ]
+        })).unwrap()).unwrap();
         let mut app = ReaderApp::new(root.path().into(), Context::default());
         app.books = vec![book("one"), book("extra"), book("two"), book("foreign")];
         let metadata = |source: &str, chapter: &str, n: f64| ChapterMetadata {
@@ -8257,6 +8313,29 @@ mod tests {
         let selected = app.selected_books();
         assert_eq!(selected.len(), 3);
         assert!(!selected.contains(&"foreign".into()));
+    }
+    #[test]
+    fn unfollowed_source_downloads_stay_off_shelf_while_local_and_followed_stay() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        seed_follow(root.path(), "source.a", "followed", "sf");
+        let mut app = ReaderApp::new(root.path().into(), ctx);
+        app.books = vec![book("local"), book("f1"), book("f2"), book("u1")];
+        let mut l1 = linked("f1", "c1");
+        l1.metadata.manga_id = "followed".into();
+        let mut l2 = linked("f2", "c2");
+        l2.metadata.manga_id = "followed".into();
+        let mut u1 = linked("u1", "c1");
+        u1.metadata.manga_id = "unfollowed".into();
+        app.replace_links(vec![l1, l2, u1]);
+        let shelf = app.shelf_books();
+        assert_eq!(shelf.len(), 2);
+        assert!(shelf.iter().any(|b| b.id == "local"));
+        assert!(shelf.iter().any(|b| b.id == "f1"));
+        assert!(!shelf.iter().any(|b| b.id == "u1"));
+        assert!(app.sources.unfollow_work("source.a", "followed").unwrap());
+        assert_eq!(app.shelf_books().len(), 1);
+        assert_eq!(app.books.len(), 4);
     }
     #[test]
     fn reader_prefs_save_per_work_and_beat_the_viewer_hint() {

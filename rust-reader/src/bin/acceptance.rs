@@ -1004,6 +1004,8 @@ fn design_pass(h: &mut Harness, library_root: &Path) -> Result<()> {
     for (idx, book) in series.iter().enumerate() {
         library.link_chapter(&book.id, &meta(idx as f64 + 1.))?;
     }
+    let follow_json = serde_json::json!({"follows": [{"source_id": "design.series", "manga_id": "design-series", "title": "七话合集", "snapshot": "design-series", "known": [], "fresh": [], "total": 7}]});
+    std::fs::write(library_root.join("follows.json"), serde_json::to_vec(&follow_json)?)?;
     h.app = ReaderApp::new(library_root.to_path_buf(), h.ctx.clone());
     h.wait(ReaderApp::ready)?;
     h.frames(40)?;
@@ -2747,6 +2749,9 @@ fn reader_hud_pass(output: &Path, data: &Path) -> Result<()> {
         chapter_number: Some(123. + index as f64), volume_number: None,
     })?;
     }
+    std::fs::write(root.join("follows.json"), serde_json::to_vec(&serde_json::json!({
+        "follows": [{"source_id": "hud-source", "manga_id": "hud-series", "title": "这是一部书名很长的漫画，测试窄屏标题省略", "snapshot": "hud-series", "known": [], "fresh": [], "total": 2}]
+    }))?)?;
     h.app = ReaderApp::new(root.clone(), h.ctx.clone());
     h.wait(ReaderApp::ready)?;
     h.frames(50)?;
@@ -3606,6 +3611,21 @@ fn main() -> Result<()> {
         )?;
     }
     reopened.set_setting("reading-mode", "paged")?;
+    // S2f: unfollowed source downloads stay off the shelf (only the 2 local imports remain).
+    h.app = ReaderApp::new(data.join("library"), h.ctx.clone());
+    h.wait(ReaderApp::ready)?;
+    h.frames(20)?;
+    anyhow::ensure!(
+        h.app.shelf_book_count() == 2,
+        "unfollowed source downloads must stay off the shelf: {}",
+        h.app.shelf_book_count()
+    );
+    std::fs::write(data.join("library/follows.json"), serde_json::to_vec(&serde_json::json!({
+        "follows": [
+            {"source_id": "fixture-a", "manga_id": "shared-title", "title": "星河之间", "snapshot": "fa", "known": [], "fresh": [], "total": 2},
+            {"source_id": "fixture-b", "manga_id": "shared-title", "title": "星河之间", "snapshot": "fb", "known": [], "fresh": [], "total": 1}
+        ]
+    }))?)?;
     h.app = ReaderApp::new(data.join("library"), h.ctx.clone());
     h.wait(ReaderApp::ready)?;
     h.frames(40)?;

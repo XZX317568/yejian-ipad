@@ -2836,7 +2836,7 @@ impl Sources {
             match follows::save(&self.root, &self.follows) {
                 Ok(()) => {
                     self.status = if has_local {
-                        "已取消追更，书架上的本地章节保留".into()
+                        "已从书架移出，已下载章节仍保留在书源页「已下载」中".into()
                     } else {
                         "已从书架移出".into()
                     };
@@ -3011,6 +3011,27 @@ impl Sources {
         url
     }
 
+    pub fn is_followed(&self, source: &str, manga: &str) -> bool {
+        self.follow_index(source, manga).is_some()
+    }
+    pub fn unfollow_work(&mut self, source: &str, manga: &str) -> anyhow::Result<bool> {
+        let Some(index) = self.follow_index(source, manga) else {
+            return Ok(false);
+        };
+        follows::load(&self.root).map_err(|e| e.context("追更列表损坏，操作已取消"))?;
+        let removed = self.follows.remove(index);
+        if let Err(error) = follows::save(&self.root, &self.follows) {
+            self.follows.insert(index, removed);
+            return Err(error);
+        }
+        Ok(true)
+    }
+    pub fn unfollow_snapshot(&mut self, snapshot: &str) -> anyhow::Result<bool> {
+        let Some((source, manga)) = self.follows.iter().find(|f| f.snapshot == snapshot).map(|f| (f.source_id.clone(), f.manga_id.clone())) else {
+            return Ok(false);
+        };
+        self.unfollow_work(&source, &manga)
+    }
     /// `(source_id, manga_id, title, snapshot_key)` per follow.
     pub fn shelf_follows(&self) -> Vec<(String, String, String, String)> {
         self.follows.iter().map(|f| (f.source_id.clone(), f.manga_id.clone(), f.title.clone(), f.snapshot.clone())).collect()
@@ -5974,13 +5995,7 @@ impl Sources {
                     read = true;
                 }
                 let button = if followed {
-                    if has_local {
-                        ui.add(bordered_action("已追更 · 取消追更", dark).min_size(vec2(0., 48.)))
-                    } else {
-                        ui.add(bordered_action("已在书架 · 移出", dark).min_size(vec2(0., 48.)))
-                    }
-                } else if has_local {
-                    ui.add(bordered_action("追更", dark).min_size(vec2(0., 48.)))
+                    ui.add(bordered_action("已在书架 · 移出", dark).min_size(vec2(0., 48.)))
                 } else {
                     ui.add(bordered_action("加入书架", dark).min_size(vec2(0., 48.)))
                 };
