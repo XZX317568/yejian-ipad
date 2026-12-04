@@ -3020,7 +3020,7 @@ impl ReaderApp {
                         let title = match self.tab {
                             Tab::Library => "书架",
                             Tab::Sources => "发现书源",
-                            Tab::History => "阅读足迹",
+                            Tab::History => "最近",
                             Tab::Settings => "设置",
                         };
                         ui.painter().text(
@@ -3278,7 +3278,7 @@ impl ReaderApp {
         let tabs = [
             (Tab::Library, "书架", "library"),
             (Tab::Sources, "书源", "search"),
-            (Tab::History, "历史", "history"),
+            (Tab::History, "最近", "history"),
             (Tab::Settings, "设置", "settings"),
         ];
         let expanded = tablet && full.width() >= 1400.;
@@ -6056,7 +6056,7 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
                     chrome.back,
                     "back",
                     match (&self.reader_return, self.tab) {
-                        (Screen::Library, Tab::History) => "返回阅读足迹",
+                        (Screen::Library, Tab::History) => "返回最近",
                         (Screen::Library, Tab::Sources) => "返回书源",
                         (Screen::Library, _) => "返回书架",
                         _ => "返回详情",
@@ -6381,206 +6381,168 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
             }
         }
     }
+    fn open_fresh_update(&mut self, source_id: &str, manga_id: &str, first_fresh: &str) {
+        if let Some(local) = self.chapters.iter().find(|l| {
+            l.metadata.source_id == source_id && l.metadata.manga_id == manga_id && l.metadata.chapter_id == first_fresh
+        }).and_then(|l| self.books.iter().find(|b| b.id == l.book_id)).cloned() {
+            self.open_reader(&local);
+            return;
+        }
+        if self.sources.open_work_chapter(source_id, manga_id, first_fresh, false) {
+            return;
+        }
+        if let Some((_, _, _, snap)) = self.sources.shelf_follows().into_iter().find(|(s, m, _, _)| s == source_id && m == manga_id) {
+            self.open_reader(&Self::follow_entry(String::new(), snap));
+        }
+    }
+
     fn history_ui(&mut self, ui: &mut Ui, area: Rect) {
         let palette = crate::design::palette(self.dark);
         let mut column = Self::page_column(area, 112. + 20. * (self.font_scale - 1.), 88.);
-        let mut books: Vec<_> = self
-            .books
-            .iter()
-            .filter(|b| b.last_read_at.is_some())
-            .cloned()
-            .collect();
-        books.sort_by_key(|b| std::cmp::Reverse(b.last_read_at));
-        let introduction = ui.painter().layout(
-            if books.is_empty() {
-                "下一次打开，从离开的那一页继续。"
-            } else {
-                "最近读过的故事，都在这里。"
+        let fresh_list = self.sources.follow_fresh_chapters();
+
+        let mut work_groups: HashMap<(Option<String>, Option<String>), Book> = HashMap::new();
+        for b in self.books.iter().filter(|b| b.last_read_at.is_some()) {
+            let key = self.chapter(&b.id).map(|m| (Some(m.source_id.clone()), Some(m.manga_id.clone()))).unwrap_or((None, Some(b.id.clone())));
+            if work_groups.get(&key).map_or(true, |prev| b.last_read_at > prev.last_read_at) {
+                work_groups.insert(key, b.clone());
             }
-            .into(),
-            FontId::proportional(14. * self.font_scale),
-            palette.muted,
-            column.width(),
-        );
+        }
+        let mut books: Vec<_> = work_groups.into_values().collect();
+        books.sort_by_key(|b| std::cmp::Reverse(b.last_read_at));
+
+        let has_content = !fresh_list.is_empty() || !books.is_empty();
+        let intro_text = if has_content { "新章节和最近读过的故事，都在这里。" } else { "下一次打开，从离开的那一页继续。" };
+        let introduction = ui.painter().layout(intro_text.into(), FontId::proportional(14. * self.font_scale), palette.muted, column.width());
         column.min.y = area.top() + 82. + introduction.size().y + 20.;
-        ui.painter().galley(
-            pos2(column.left(), area.top() + 82.),
-            introduction,
-            palette.muted,
-        );
+        ui.painter().galley(pos2(column.left(), area.top() + 82.), introduction, palette.muted);
+
+        let mut open_fresh_target = None;
+        let mut resume_target = None;
+
         ui.scope_builder(UiBuilder::new().max_rect(column), |ui| {
-            ScrollArea::vertical()
-                .id_salt("reading-history")
-                .show(ui, |ui| {
-                    if books.is_empty() {
-                        // P2-1：空卡放到可视区约 40% 处——视觉居中略偏上，
-                        // 不再贴顶、下面也不留整屏死白。卡高约 160pt。
-                        ui.add_space(((ui.available_height() - 190.) * 0.4).max(0.));
-                        crate::design::surface(ui).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.add_space(24.);
-                            crate::design::section(ui, "还没有阅读记录");
-                            ui.label("打开书架上的一本漫画，读到哪里就会记到哪里。");
-                            ui.add_space(16.);
-                            if ui
-                                .add(crate::design::primary("去书架看看", self.dark))
-                                .clicked()
-                            {
-                                self.tab = Tab::Library;
-                            }
-                            ui.add_space(16.);
-                        });
+            ScrollArea::vertical().id_salt("reading-history").show(ui, |ui| {
+                if !has_content {
+                    ui.add_space(((ui.available_height() - 190.) * 0.4).max(0.));
+                    crate::design::surface(ui).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add_space(24.);
+                        crate::design::section(ui, "还没有阅读记录");
+                        ui.label("打开书架上的一本漫画，读到哪里就会记到哪里。");
+                        ui.add_space(16.);
+                        if ui.add(crate::design::primary("去书架看看", self.dark)).clicked() {
+                            self.tab = Tab::Library;
+                        }
+                        ui.add_space(16.);
+                    });
+                }
+
+                if !fresh_list.is_empty() {
+                    crate::design::section(ui, "新章节");
+                    for (source, manga, title, snapshot, fresh) in &fresh_list {
+                        let count = fresh.len();
+                        let first_fresh = fresh.first().cloned().unwrap_or_default();
+                        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 76.), Sense::hover());
+                        let card_clip = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
+                        let resp = ui.interact(rect, ui.scope_id().with(("recent-fresh", source, manga)), Sense::click());
+                        let draw_rect = crate::design::press_rect(rect, resp.is_pointer_button_down_on());
+                        crate::design::soft_shadow(ui.painter(), draw_rect, 14., 0.6, self.dark);
+                        ui.painter().rect_filled(draw_rect, 14., palette.surface);
+                        ui.painter().rect_stroke(draw_rect, 14., Stroke::new(1., palette.line.gamma_multiply(0.5)), StrokeKind::Inside);
+
+                        let cover_id = format!("follow:{snapshot}");
+                        self.ask_cover(&cover_id);
+                        let cover = Rect::from_min_size(draw_rect.min + vec2(10., 10.), vec2(40., 56.));
+                        if let Some(tex) = shelf::cover_pick(self.cover_mips.get(&cover_id), self.covers.get(&cover_id), Plane::rect(cover), cover.size(), ui.ctx().pixels_per_point()) {
+                            shelf::paint_art(ui.painter(), Plane::rect(cover), cover.size(), tex, palette.soft);
+                        } else {
+                            ui.painter().rect_filled(cover, 6., palette.soft);
+                        }
+
+                        let text_pos = draw_rect.min + vec2(60., 14.);
+                        let cta_w = 72.;
+                        let max_title_w = (draw_rect.width() - 60. - cta_w - 24.).max(40.);
+                        let mut title_job = egui::text::LayoutJob::simple(title.clone(), FontId::proportional(15. * self.font_scale), palette.ink, max_title_w);
+                        title_job.wrap.max_rows = 1;
+                        title_job.wrap.overflow_character = Some('…');
+                        card_clip.galley(text_pos, card_clip.layout_job(title_job), palette.ink);
+
+                        let mut sub_job = egui::text::LayoutJob::simple(format!("{count} 话更新"), FontId::proportional(12. * self.font_scale), palette.accent, max_title_w);
+                        sub_job.wrap.max_rows = 1;
+                        card_clip.galley(text_pos + vec2(0., 22. * self.font_scale), card_clip.layout_job(sub_job), palette.accent);
+
+                        let pill = Rect::from_min_size(pos2(draw_rect.right() - cta_w - 12., draw_rect.center().y - 18.), vec2(cta_w, 36.));
+                        if self.button(ui, &format!("fresh-read-{source}-{manga}"), pill, "阅读", true) || resp.clicked() {
+                            open_fresh_target = Some((source.clone(), manga.clone(), first_fresh));
+                        }
+                    }
+                    ui.add_space(16.);
+                }
+
+                if !books.is_empty() {
+                    if !fresh_list.is_empty() {
+                        crate::design::section(ui, "最近读过");
                     }
                     for book in books {
                         let narrow = ui.available_width() < 380. || self.font_scale > 1.4;
-                        let height = if narrow {
-                            156. * self.font_scale.sqrt()
-                        } else {
-                            116.
-                        };
-                        let (rect, _) = ui.allocate_exact_size(
-                            vec2(ui.available_width(), height),
-                            Sense::hover(),
-                        );
-                        if !ui.is_rect_visible(rect) {
-                            continue;
-                        }
+                        let height = if narrow { 156. * self.font_scale.sqrt() } else { 116. };
+                        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+                        if !ui.is_rect_visible(rect) { continue; }
+                        let resp = ui.interact(rect, ui.scope_id().with(("recent-read", &book.id)), Sense::click());
+                        let draw_rect = crate::design::press_rect(rect, resp.is_pointer_button_down_on());
                         let cover_id = self.cover_id(&book.id);
                         self.ask_cover(&cover_id);
-                        crate::design::soft_shadow(ui.painter(), rect, 18., 0.8, self.dark);
-                        ui.painter().rect_filled(rect, 18., palette.surface);
-                        ui.painter().rect_stroke(
-                            rect,
-                            18.,
-                            Stroke::new(1., palette.line.gamma_multiply(0.5)),
-                            StrokeKind::Inside,
-                        );
-                        let cover = Rect::from_min_size(rect.min + vec2(14., 14.), vec2(58., 82.));
-                        if let Some(texture) = shelf::cover_pick(
-                            self.cover_mips.get(&cover_id),
-                            self.covers.get(&cover_id),
-                            Plane::rect(cover),
-                            cover.size(),
-                            ui.ctx().pixels_per_point(),
-                        ) {
-                            shelf::paint_art(
-                                ui.painter(),
-                                Plane::rect(cover),
-                                cover.size(),
-                                texture,
-                                palette.soft,
-                            );
+                        crate::design::soft_shadow(ui.painter(), draw_rect, 18., 0.8, self.dark);
+                        ui.painter().rect_filled(draw_rect, 18., palette.surface);
+                        ui.painter().rect_stroke(draw_rect, 18., Stroke::new(1., palette.line.gamma_multiply(0.5)), StrokeKind::Inside);
+                        let cover = Rect::from_min_size(draw_rect.min + vec2(14., 14.), vec2(58., 82.));
+                        if let Some(tex) = shelf::cover_pick(self.cover_mips.get(&cover_id), self.covers.get(&cover_id), Plane::rect(cover), cover.size(), ui.ctx().pixels_per_point()) {
+                            shelf::paint_art(ui.painter(), Plane::rect(cover), cover.size(), tex, palette.soft);
                         } else {
                             ui.painter().rect_filled(cover, 7., palette.soft);
                         }
-                        let text_pos = rect.min + vec2(88., 16.);
-                        let mut title = egui::text::LayoutJob::simple(
-                            self.reading_title(&book),
-                            FontId::proportional(17. * self.font_scale),
-                            palette.ink,
-                            (rect.width() - if narrow { 104. } else { 210. }).max(60.),
-                        );
+                        let text_pos = draw_rect.min + vec2(88., 16.);
+                        let mut title = egui::text::LayoutJob::simple(self.reading_title(&book), FontId::proportional(17. * self.font_scale), palette.ink, (draw_rect.width() - if narrow { 104. } else { 210. }).max(60.));
                         title.wrap.max_rows = 1;
-                        ui.painter()
-                            .galley(text_pos, ui.painter().layout_job(title), palette.ink);
-                        // 副标/相对时间都收进卡内带（L-S5c-r2）：320pt×200% 下
-                        // Painter::text 无宽度约束，「第 x / y 页 · 刚刚」曾
-                        // 溢出卡右缘 18pt。改用限宽 LayoutJob（…省略）+ clip；
-                        // 相对时间改挂卡片底角，不与「继续」按钮同一行。
-                        let card_inner = rect.shrink2(vec2(14., 8.));
+                        title.wrap.overflow_character = Some('…');
+                        ui.painter().galley(text_pos, ui.painter().layout_job(title), palette.ink);
+
+                        let card_inner = draw_rect.shrink2(vec2(14., 8.));
                         let clip = ui.painter().with_clip_rect(card_inner);
-                        let button_left = rect.right() - 104. - 12.;
-                        let sub_width = if narrow {
-                            // 窄档按钮在底行右下，副标在左上不同行——限到
-                            // 卡内整宽即可，否则会误按按钮左缘截到「第 …」。
-                            card_inner.right() - text_pos.x
-                        } else {
-                            // 宽档按钮与副标同行右侧，必须让位。
-                            (button_left - text_pos.x).max(60.)
-                        };
-                        let mut sub = egui::text::LayoutJob::simple(
-                            format!("第 {} / {} 页", book.current_page + 1, book.page_count),
-                            FontId::proportional(13. * self.font_scale),
-                            palette.muted,
-                            sub_width,
-                        );
+                        let button_left = draw_rect.right() - 104. - 12.;
+                        let sub_width = if narrow { card_inner.right() - text_pos.x } else { (button_left - text_pos.x).max(60.) };
+                        let mut sub = egui::text::LayoutJob::simple(format!("第 {} / {} 页", book.current_page + 1, book.page_count), FontId::proportional(13. * self.font_scale), palette.muted, sub_width);
                         sub.wrap.max_rows = 1;
                         sub.wrap.overflow_character = Some('…');
-                        clip.galley(
-                            text_pos + vec2(0., 24. * self.font_scale + 4.),
-                            clip.layout_job(sub),
-                            palette.muted,
-                        );
+                        clip.galley(text_pos + vec2(0., 24. * self.font_scale + 4.), clip.layout_job(sub), palette.muted);
                         if let Some(at) = book.last_read_at {
-                            let (ago_left, ago_right) = if narrow {
-                                (rect.left() + 14., button_left)
-                            } else {
-                                (card_inner.left(), rect.right() - 14.)
-                            };
-                            let mut ago_job = egui::text::LayoutJob::simple(
-                                Self::reading_ago(at),
-                                FontId::proportional(12. * self.font_scale),
-                                palette.muted,
-                                (ago_right - ago_left).max(60.),
-                            );
+                            let (ago_left, ago_right) = if narrow { (draw_rect.left() + 14., button_left) } else { (card_inner.left(), draw_rect.right() - 14.) };
+                            let mut ago_job = egui::text::LayoutJob::simple(Self::reading_ago(at), FontId::proportional(12. * self.font_scale), palette.muted, (ago_right - ago_left).max(60.));
                             ago_job.wrap.max_rows = 1;
                             ago_job.wrap.overflow_character = Some('…');
                             let ago_galley = clip.layout_job(ago_job);
-                            let ago_pos = if narrow {
-                                pos2(ago_left, rect.bottom() - 10. - ago_galley.size().y)
-                            } else {
-                                pos2(
-                                    ago_right - ago_galley.size().x,
-                                    rect.bottom() - 6. - ago_galley.size().y,
-                                )
-                            };
+                            let ago_pos = if narrow { pos2(ago_left, draw_rect.bottom() - 10. - ago_galley.size().y) } else { pos2(ago_right - ago_galley.size().x, draw_rect.bottom() - 6. - ago_galley.size().y) };
                             clip.galley(ago_pos, ago_galley, palette.muted);
                         }
-                        let track = Rect::from_min_size(
-                            pos2(text_pos.x, cover.bottom() - 5.),
-                            vec2(
-                                (rect.right() - text_pos.x - if narrow { 16. } else { 120. })
-                                    .max(20.),
-                                3.,
-                            ),
-                        );
+                        let track = Rect::from_min_size(pos2(text_pos.x, cover.bottom() - 5.), vec2((draw_rect.right() - text_pos.x - if narrow { 16. } else { 120. }).max(20.), 3.));
                         if self.font_scale <= 1.4 {
                             ui.painter().rect_filled(track, 2., palette.line);
-                            ui.painter().rect_filled(
-                                Rect::from_min_size(
-                                    track.min,
-                                    vec2(
-                                        track.width() * (book.current_page + 1) as f32
-                                            / book.page_count.max(1) as f32,
-                                        3.,
-                                    ),
-                                ),
-                                2.,
-                                palette.accent,
-                            );
+                            ui.painter().rect_filled(Rect::from_min_size(track.min, vec2(track.width() * (book.current_page + 1) as f32 / book.page_count.max(1) as f32, 3.)), 2., palette.accent);
                         }
-                        if self.button(
-                            ui,
-                            &format!("history-{}", book.id),
-                            Rect::from_min_size(
-                                pos2(
-                                    rect.right() - 104.,
-                                    if narrow {
-                                        rect.bottom() - 58.
-                                    } else {
-                                        rect.center().y - 24.
-                                    },
-                                ),
-                                vec2(88., 48.),
-                            ),
-                            "继续",
-                            true,
-                        ) {
-                            self.open_reader(&book);
+                        let btn = Rect::from_min_size(pos2(draw_rect.right() - 104., if narrow { draw_rect.bottom() - 58. } else { draw_rect.center().y - 24. }), vec2(88., 48.));
+                        if self.button(ui, &format!("history-{}", book.id), btn, "继续", true) || resp.clicked() {
+                            resume_target = Some(book.clone());
                         }
                     }
-                });
+                }
+            });
         });
+
+        if let Some((source, manga, first_fresh)) = open_fresh_target {
+            self.open_fresh_update(&source, &manga, &first_fresh);
+        } else if let Some(book) = resume_target {
+            self.open_reader(&book);
+        }
     }
     fn settings_ui(&mut self, ui: &mut Ui, area: Rect) {
         let palette = crate::design::palette(self.dark);
@@ -9005,6 +8967,84 @@ mod tests {
         // When fresh becomes 0, b_read (newer last_read_at) comes before b_fresh
         let shelf = app.shelf_books();
         assert_eq!((shelf[0].id.as_str(), shelf[1].id.as_str(), shelf[2].id.as_str()), ("b_read", "b_fresh", "b_unread"));
+    }
+
+    #[test]
+    fn recent_tab_groups_same_work_to_one_row_and_lists_fresh_updates_above() {
+        let root = tempfile::tempdir().unwrap();
+        crate::follows::save(
+            root.path(),
+            &[crate::follows::Follow {
+                source_id: "src".into(),
+                manga_id: "story_fresh".into(),
+                title: "Fresh Series".into(),
+                snapshot: "snap_f".into(),
+                known: vec!["c1".into()],
+                fresh: vec!["c2".into()],
+                total: 2,
+                checked_at: Some(10),
+                error: None,
+            }],
+        )
+        .unwrap();
+
+        let mut app = ReaderApp::new(root.path().into(), Context::default());
+        let mut ch1 = book("ch1");
+        ch1.title = "Story Ch 1".into();
+        ch1.last_read_at = Some(100);
+
+        let mut ch2 = book("ch2");
+        ch2.title = "Story Ch 2".into();
+        ch2.last_read_at = Some(200);
+
+        let mut other = book("other");
+        other.title = "Other Story".into();
+        other.last_read_at = Some(150);
+
+        app.books = vec![ch1, ch2, other];
+        app.replace_links(vec![
+            ChapterLink {
+                book_id: "ch1".into(),
+                metadata: ChapterMetadata {
+                    source_id: "src".into(),
+                    manga_id: "story".into(),
+                    manga_title: "Story Series".into(),
+                    chapter_id: "1".into(),
+                    chapter_title: "1".into(),
+                    chapter_number: Some(1.),
+                    volume_number: None,
+                },
+            },
+            ChapterLink {
+                book_id: "ch2".into(),
+                metadata: ChapterMetadata {
+                    source_id: "src".into(),
+                    manga_id: "story".into(),
+                    manga_title: "Story Series".into(),
+                    chapter_id: "2".into(),
+                    chapter_title: "2".into(),
+                    chapter_number: Some(2.),
+                    volume_number: None,
+                },
+            },
+        ]);
+
+        let ctx = Context::default();
+        ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(390., 844.))),
+                ..Default::default()
+            },
+            |ui| app.history_ui(ui, Rect::from_min_size(Pos2::ZERO, vec2(390., 844.))),
+        )
+        .drop_without_applying_deltas();
+
+        // 1. Fresh updates exist, so "新章节" and "最近读过" sections both rendered
+        assert!(!app.sources.follow_fresh_chapters().is_empty());
+        // 2. Ch1 and Ch2 belong to same series (src/story), so only ch2 (max last_read_at = 200) is present
+        assert!(app.hitboxes.contains_key("history-ch2"));
+        assert!(!app.hitboxes.contains_key("history-ch1"), "same series must be grouped to single recent row");
+        assert!(app.hitboxes.contains_key("history-other"));
     }
     #[test]
     fn shelf_grid_flight_starts_from_cover_rect_and_persists_setting() {

@@ -1288,14 +1288,14 @@ fn design_pass(h: &mut Harness, library_root: &Path) -> Result<()> {
     h.frames(14)?;
     design_capture(h, "design-large-text-history", &mut captures)?;
     anyhow::ensure!(
-        design_label_visible(h, "最近读过的故事，都在这里。"),
+        design_label_visible(h, "新章节和最近读过的故事，都在这里。"),
         "design: 320pt/200 percent history introduction is clipped"
     );
     design_touch(h, &resume, Some("继续"))?;
     let introduction = h
         .painted_text
         .iter()
-        .find(|text| text.text == "最近读过的故事，都在这里。")
+        .find(|text| text.text == "新章节和最近读过的故事，都在这里。")
         .context("design: history introduction is missing")?;
     let visible_covers: Vec<_> = h
         .painted_images
