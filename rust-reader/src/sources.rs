@@ -1616,6 +1616,7 @@ fn next_queued(tasks: &[DownloadTask]) -> Option<usize> {
         .position(|task| task.status == DownloadStatus::Queued)
 }
 pub struct Sources {
+    pub(crate) global_search: crate::global_search::GlobalSearch,
     root: PathBuf,
     tx: mpsc::Sender<(u64, Task)>,
     rx: mpsc::Receiver<(u64, Result<Reply, String>)>,
@@ -2689,6 +2690,7 @@ impl Sources {
         let (tasks, load_warning) = load_queue(&root);
         let ready: VecDeque<String> = pending_imports(&tasks).into();
         let sources = Self {
+            global_search: crate::global_search::GlobalSearch::new(root.clone(), ctx.clone()),
             auto_cache: crate::auto_cache::AutoCache::new(root.clone()),
             root,
             tx,
@@ -4661,6 +4663,7 @@ impl Sources {
     }
 
     pub fn poll(&mut self) {
+        self.global_search.poll();
         while let Ok(done) = self.cover_done_rx.try_recv() {
             self.cover_outstanding = self.cover_outstanding.saturating_sub(1);
             self.cover_inflight.remove(&done.key);
@@ -5367,6 +5370,14 @@ impl Sources {
         });
         ui.separator();
         ui.add_space(18.);
+    }
+
+    pub fn installed_sources(&self) -> &[InstalledSource] {
+        &self.installed
+    }
+
+    pub fn global_search_active(&self) -> bool {
+        self.global_search.active()
     }
 
     fn current_settings(&self) -> Vec<SettingItem> {
@@ -7181,6 +7192,7 @@ mod tests {
 
         std::mem::forget(dl_cmd_rx);
         Sources {
+            global_search: crate::global_search::GlobalSearch::new(root.to_path_buf(), egui::Context::default()),
             root: root.to_path_buf(),
             auto_cache: crate::auto_cache::AutoCache::new(root.to_path_buf()),
             tx: mpsc::channel().0,

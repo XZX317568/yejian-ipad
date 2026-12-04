@@ -1,6 +1,7 @@
 mod auto_cache;
 mod design;
 mod follows;
+mod global_search;
 #[cfg(target_os = "ios")]
 mod ios_diagnostics;
 mod motion;
