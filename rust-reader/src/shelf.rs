@@ -1142,6 +1142,7 @@ pub fn paint_volume(
     dark: bool,
     hide_cover: bool,
     selected: bool,
+    fresh_count: usize,
 ) {
     let mut faded = p.clone();
     faded.multiply_opacity(volume.opacity * volume.fade);
@@ -1157,6 +1158,7 @@ pub fn paint_volume(
         hide_cover,
         selected,
         true,
+        fresh_count,
     );
 }
 
@@ -1182,6 +1184,7 @@ pub fn paint_detail_volume(
         false,
         false,
         false,
+        0,
     );
 }
 
@@ -1200,6 +1203,7 @@ fn paint_body(
     hide_cover: bool,
     selected: bool,
     shelf_furniture: bool,
+    fresh_count: usize,
 ) {
     let scale = volume.scale;
     // 排版基准：透视面片非仿射，文字按未投影排印单位放置、经面内分数
@@ -1357,6 +1361,32 @@ fn paint_body(
             8.,
             muted,
             true,
+        );
+    }
+    if shelf_furniture && fresh_count > 0 && volume.thickness > 6. && !tiny {
+        let ribbon_h_pt = crate::params::bookmark_ribbon_height() * scale;
+        let ribbon_v = (ribbon_h_pt / fh).clamp(0.04, 0.35);
+        let amber = crate::design::palette(dark).accent;
+        let notch_v = (ribbon_v * 0.82).clamp(0.02, ribbon_v);
+        let ribbon_pts = vec![
+            volume.front.point(0.14, 0.0),
+            volume.front.point(0.86, 0.0),
+            volume.front.point(0.86, ribbon_v),
+            volume.front.point(0.50, notch_v),
+            volume.front.point(0.14, ribbon_v),
+        ];
+        polygon(p, ribbon_pts, amber, Stroke::NONE);
+        let n_text = format!("+{}", fresh_count.min(99));
+        let font_size = if n_text.len() > 2 { 6.0 } else { 7.0 };
+        affine_text(
+            p,
+            volume.front,
+            spine_unit,
+            pos2(if n_text.len() > 2 { 0.5 } else { 1.5 }, 2.0),
+            &n_text,
+            font_size,
+            Color32::WHITE,
+            false,
         );
     }
     // 书脊竖排书名：书脊厚到能容纳一行字再画（morph 中途的窄脊上字

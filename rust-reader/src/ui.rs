@@ -1306,9 +1306,30 @@ impl ReaderApp {
             .map(|(_, _, title, snapshot)| Self::follow_entry(title, snapshot))
             .collect()
     }
+    fn book_fresh_count(&self, book: &Book) -> usize {
+        if let Some(snap) = book.id.strip_prefix("follow:") {
+            if let Some((src, manga, _, _)) = self.sources.shelf_follows().into_iter().find(|(_, _, _, k)| k == snap) {
+                return self.sources.follow_fresh_count(&src, &manga);
+            }
+        }
+        if let Some(chapter) = self.chapter(&book.id) {
+            return self.sources.follow_fresh_count(&chapter.source_id, &chapter.manga_id);
+        }
+        0
+    }
     fn shelf_books(&self) -> Vec<Book> {
         let mut books = self.visible_books();
         books.extend(self.virtual_follow_books());
+        books.sort_by(|a, b| {
+            let fa = self.book_fresh_count(a);
+            let fb = self.book_fresh_count(b);
+            std::cmp::Reverse(fa > 0)
+                .cmp(&std::cmp::Reverse(fb > 0))
+                .then_with(|| std::cmp::Reverse(fa).cmp(&std::cmp::Reverse(fb)))
+                .then_with(|| std::cmp::Reverse(a.last_read_at).cmp(&std::cmp::Reverse(b.last_read_at)))
+                .then_with(|| std::cmp::Reverse(a.updated_at).cmp(&std::cmp::Reverse(b.updated_at)))
+                .then_with(|| yejian_core::natural_cmp(&a.title, &b.title))
+        });
         books
     }
     fn chapter(&self, id: &str) -> Option<&ChapterMetadata> {
@@ -1773,6 +1794,7 @@ impl ReaderApp {
             if stream.resume.is_none() && !self.private {
                 let task = stream.task.clone();
                 self.sources.set_stream_position(&task, page, fraction);
+                self.sources.mark_chapter_read(&stream.metadata.source_id, &stream.metadata.manga_id, &stream.metadata.chapter_id);
             }
             return;
         }
@@ -1780,6 +1802,7 @@ impl ReaderApp {
             if let Some(metadata) = self.reading_metadata(id) {
                 let key = crate::reader_prefs::key_for(Some(&metadata), id);
                 let page_count = self.reader_book(id).map_or(0, |b| b.page_count);
+                self.sources.mark_chapter_read(&metadata.source_id, &metadata.manga_id, &metadata.chapter_id);
                 self.work_resumes.insert(key, crate::reader_prefs::WorkResume {
                     chapter_id: metadata.chapter_id,
                     page,
@@ -3732,6 +3755,7 @@ impl ReaderApp {
             let is_central = volume.lane == self.motion.focus.round() as i32;
             let cover = self.cover_id(&book.id);
             let hidden = self.flight.as_ref().is_some_and(|f| f.id == cover) && is_central;
+            let fresh_count = self.book_fresh_count(book);
             shelf::paint_volume(
                 &p,
                 volume,
@@ -3746,6 +3770,7 @@ impl ReaderApp {
                 self.dark,
                 hidden,
                 self.selected.contains(&book.id),
+                fresh_count,
             );
             if is_central {
                 self.hitboxes.insert("shelf-center".into(), volume.bounds());
@@ -4350,6 +4375,25 @@ fn library_thumbnails(
                                             let frac = ((book.current_page as f32 + book.page_fraction.clamp(0., 1.)) / book.page_count as f32).clamp(0., 1.);
                                             let bar = Rect::from_min_size(pos2(cover_rect.left() + 4., cover_rect.bottom() - 6.), vec2((cover_rect.width() - 8.) * frac, 3.));
                                             painter.rect_filled(bar, 1.5, palette.accent);
+                                        }
+                                        let fresh_count = self.book_fresh_count(book);
+                                        if fresh_count > 0 {
+                                            let badge_text = format!("+{}", fresh_count.min(99));
+                                            let badge_font = FontId::proportional(11. * self.font_scale.min(1.2));
+                                            let galley = painter.layout_no_wrap(badge_text, badge_font, Color32::WHITE);
+                                            let pad_x = 6.;
+                                            let badge_w = galley.size().x + pad_x * 2.;
+                                            let badge_h = 20.;
+                                            let badge_rect = Rect::from_min_size(
+                                                pos2(cover_rect.right() - badge_w - 6., cover_rect.top() + 6.),
+                                                vec2(badge_w, badge_h),
+                                            );
+                                            painter.rect_filled(badge_rect, badge_h / 2., palette.accent);
+                                            painter.galley(
+                                                pos2(badge_rect.center().x - galley.size().x / 2., badge_rect.center().y - galley.size().y / 2.),
+                                                galley,
+                                                Color32::WHITE,
+                                            );
                                         }
                                     }
                                     let mut job = egui::text::LayoutJob::simple(book.title.clone(), font.clone(), ink, cell_w.max(40.));
@@ -8885,6 +8929,82 @@ mod tests {
         });
         assert_eq!(app.page, 1);
         assert!((app.vertical_reader.fraction - 0.42).abs() < 0.001);
+    }
+    #[test]
+    fn shelf_books_pin_fresh_updates_first_then_last_read_then_title() {
+        let root = tempfile::tempdir().unwrap();
+        crate::follows::save(
+            root.path(),
+            &[
+                crate::follows::Follow {
+                    source_id: "src".into(),
+                    manga_id: "m_fresh".into(),
+                    title: "B Fresh".into(),
+                    snapshot: "sf".into(),
+                    known: vec!["1".into()],
+                    fresh: vec!["2".into(), "3".into()],
+                    total: 3,
+                    checked_at: Some(10),
+                    error: None,
+                },
+                crate::follows::Follow {
+                    source_id: "src".into(),
+                    manga_id: "m_read".into(),
+                    title: "A Read".into(),
+                    snapshot: "sr".into(),
+                    known: vec!["1".into()],
+                    fresh: vec![],
+                    total: 1,
+                    checked_at: Some(10),
+                    error: None,
+                },
+            ],
+        )
+        .unwrap();
+
+        let mut app = ReaderApp::new(root.path().into(), Context::default());
+        let mut b_read = book("b_read");
+        b_read.title = "A Read".into();
+        b_read.last_read_at = Some(1000);
+        let mut b_fresh = book("b_fresh");
+        b_fresh.title = "B Fresh".into();
+        let mut b_unread = book("b_unread");
+        b_unread.title = "C Unread".into();
+
+        let meta = |m: &str, t: &str| ChapterMetadata {
+            source_id: "src".into(),
+            manga_id: m.into(),
+            manga_title: t.into(),
+            chapter_id: "1".into(),
+            chapter_title: "1".into(),
+            chapter_number: Some(1.),
+            volume_number: None,
+        };
+        app.books = vec![b_read.clone(), b_fresh.clone(), b_unread.clone()];
+        app.replace_links(vec![
+            ChapterLink { book_id: "b_read".into(), metadata: meta("m_read", "A Read") },
+            ChapterLink { book_id: "b_fresh".into(), metadata: meta("m_fresh", "B Fresh") },
+        ]);
+
+        let shelf = app.shelf_books();
+        assert_eq!((shelf[0].id.as_str(), shelf[1].id.as_str(), shelf[2].id.as_str()), ("b_fresh", "b_read", "b_unread"));
+
+        // Reading chapter 2 of m_fresh leaves chapter 3 in fresh (+1)
+        app.record_position("b_fresh", 0, 0.);
+        assert_eq!(app.sources.follow_fresh_count("src", "m_fresh"), 2);
+        app.sources.mark_chapter_read("src", "m_fresh", "2");
+        assert_eq!(app.sources.follow_fresh_count("src", "m_fresh"), 1);
+        app.sources.mark_chapter_read("src", "m_fresh", "3");
+        assert_eq!(app.sources.follow_fresh_count("src", "m_fresh"), 0);
+
+        // Update b_read's last_read_at so it is strictly newer than b_fresh
+        if let Some(b) = app.books.iter_mut().find(|b| b.id == "b_read") {
+            b.last_read_at = Some(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 + 10_000);
+        }
+
+        // When fresh becomes 0, b_read (newer last_read_at) comes before b_fresh
+        let shelf = app.shelf_books();
+        assert_eq!((shelf[0].id.as_str(), shelf[1].id.as_str(), shelf[2].id.as_str()), ("b_read", "b_fresh", "b_unread"));
     }
     #[test]
     fn shelf_grid_flight_starts_from_cover_rect_and_persists_setting() {

@@ -196,6 +196,12 @@ pub struct Shelf {
     pub grid_cols_narrow: usize,
     pub grid_cols_portrait: usize,
     pub grid_cols_landscape: usize,
+    #[serde(default = "default_bookmark_ribbon_h")]
+    pub bookmark_ribbon_h: f32,
+}
+
+fn default_bookmark_ribbon_h() -> f32 {
+    26.0
 }
 
 impl Default for Shelf {
@@ -218,7 +224,17 @@ impl Default for Shelf {
             grid_cols_narrow: 3,
             grid_cols_portrait: 5,
             grid_cols_landscape: 6,
+            bookmark_ribbon_h: 26.0,
         }
+    }
+}
+
+pub fn bookmark_ribbon_height() -> f32 {
+    let variant = std::env::var("YEJIAN_BOOKMARK_VARIANT").ok();
+    match variant.as_deref() {
+        Some("A") => 18.0,
+        Some("C") => 34.0,
+        _ => params().shelf.bookmark_ribbon_h.clamp(12., 48.),
     }
 }
 
@@ -492,5 +508,23 @@ mod tests {
         assert_eq!(grid_columns(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1180., 820.))), 6);
         let legacy: Shelf = serde_json::from_str(r#"{"yaw_side":0.7}"#).unwrap();
         assert_eq!((legacy.grid_cols_narrow, legacy.grid_cols_portrait, legacy.grid_cols_landscape), (3, 5, 6));
+        assert_eq!(legacy.bookmark_ribbon_h, 26.0);
+    }
+
+    #[test]
+    fn bookmark_ribbon_height_defaults_to_26_and_accepts_abc_overrides() {
+        assert_eq!(bookmark_ribbon_height(), 26.0);
+        unsafe {
+            std::env::set_var("YEJIAN_BOOKMARK_VARIANT", "A");
+        }
+        assert_eq!(bookmark_ribbon_height(), 18.0);
+        unsafe {
+            std::env::set_var("YEJIAN_BOOKMARK_VARIANT", "C");
+        }
+        assert_eq!(bookmark_ribbon_height(), 34.0);
+        unsafe {
+            std::env::remove_var("YEJIAN_BOOKMARK_VARIANT");
+        }
+        assert_eq!(bookmark_ribbon_height(), 26.0);
     }
 }

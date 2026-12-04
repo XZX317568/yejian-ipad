@@ -3109,6 +3109,26 @@ impl Sources {
     pub fn shelf_follows(&self) -> Vec<(String, String, String, String)> {
         self.follows.iter().map(|f| (f.source_id.clone(), f.manga_id.clone(), f.title.clone(), f.snapshot.clone())).collect()
     }
+    pub fn follow_fresh_count(&self, source_id: &str, manga_id: &str) -> usize {
+        self.follow_index(source_id, manga_id)
+            .map(|i| self.follows[i].fresh.len())
+            .unwrap_or(0)
+    }
+    #[allow(dead_code)]
+    pub fn follow_fresh_chapters(&self) -> Vec<(String, String, String, String, Vec<String>)> {
+        self.follows
+            .iter()
+            .filter(|f| !f.fresh.is_empty())
+            .map(|f| (f.source_id.clone(), f.manga_id.clone(), f.title.clone(), f.snapshot.clone(), f.fresh.clone()))
+            .collect()
+    }
+    pub fn mark_chapter_read(&mut self, source_id: &str, manga_id: &str, chapter_id: &str) {
+        if let Some(index) = self.follow_index(source_id, manga_id) {
+            if self.follows[index].consume_fresh_chapter(chapter_id) {
+                self.save_follows();
+            }
+        }
+    }
     pub fn follow_snapshot_cover(&mut self, snapshot: &str) -> Option<String> {
         let index = self.follows.iter().position(|f| f.snapshot == snapshot)?;
         self.follow_cover_url(index)
@@ -4836,7 +4856,7 @@ impl Sources {
                         if let Some(index) = self.follow_index(&source, &manga.key) {
                             let keys: Vec<String> =
                                 list.iter().map(|chapter| chapter.key.clone()).collect();
-                            self.follows[index].mark_seen(&keys);
+                            self.follows[index].sync_catalog(&keys);
                             self.follows[index].title = manga.title.clone();
                             self.save_follows();
                         }
@@ -7470,9 +7490,18 @@ mod tests {
         sources.poll();
         assert_eq!(
             sources.fresh_follows(),
-            0,
-            "opening the manga marks chapters seen"
+            1,
+            "opening the manga detail keeps fresh chapters"
         );
+        assert_eq!(sources.follow_fresh_count("source.a", "m"), 1);
+
+        sources.mark_chapter_read("source.a", "m", "c3");
+        assert_eq!(
+            sources.fresh_follows(),
+            0,
+            "reading the chapter consumes fresh count"
+        );
+        assert_eq!(sources.follow_fresh_count("source.a", "m"), 0);
 
         sources.toggle_follow(&book);
         assert!(sources.follows.is_empty());

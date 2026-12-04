@@ -43,6 +43,25 @@ impl Follow {
         self.total = keys.len();
         self.error = None;
     }
+
+    /// Consumes a single fresh chapter when read: removes it from fresh and records in known.
+    pub fn consume_fresh_chapter(&mut self, chapter_id: &str) -> bool {
+        if let Some(pos) = self.fresh.iter().position(|k| k == chapter_id) {
+            self.fresh.remove(pos);
+            if !self.known.iter().any(|k| k == chapter_id) {
+                self.known.push(chapter_id.to_string());
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Updates catalog total/error without clearing existing fresh updates.
+    pub fn sync_catalog(&mut self, keys: &[String]) {
+        self.total = keys.len();
+        self.error = None;
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -133,6 +152,32 @@ mod tests {
         follow.mark_seen(&keys(&["1", "2", "3", "4"]));
         assert!(follow.fresh.is_empty());
         assert_eq!(follow.apply_check(&keys(&["1", "2", "3", "4"]), 30), 0);
+    }
+
+    #[test]
+    fn consume_fresh_chapter_removes_only_read_chapter_and_keeps_siblings() {
+        let mut follow = Follow::default();
+        follow.mark_seen(&keys(&["1", "2"]));
+        follow.apply_check(&keys(&["1", "2", "3", "4"]), 10);
+        assert_eq!(follow.fresh, keys(&["3", "4"]));
+
+        // sync_catalog updates total without clearing fresh
+        follow.sync_catalog(&keys(&["1", "2", "3", "4", "5"]));
+        assert_eq!(follow.fresh, keys(&["3", "4"]));
+        assert_eq!(follow.total, 5);
+
+        // consume chapter 3: only 3 is removed, 4 remains
+        assert!(follow.consume_fresh_chapter("3"));
+        assert_eq!(follow.fresh, keys(&["4"]));
+        assert!(follow.known.contains(&"3".to_string()));
+
+        // consuming unknown returns false
+        assert!(!follow.consume_fresh_chapter("unknown"));
+        assert_eq!(follow.fresh, keys(&["4"]));
+
+        // consume chapter 4
+        assert!(follow.consume_fresh_chapter("4"));
+        assert!(follow.fresh.is_empty());
     }
 
     #[test]
