@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 const FILE: &str = "auto-cache.json";
+pub const EXPIRE_SECS: u64 = 30 * 24 * 60 * 60;
 
 fn now() -> u64 {
     std::time::SystemTime::now()
@@ -114,6 +115,23 @@ impl AutoCache {
         self.entries.contains_key(&Self::key(source_id, manga_id, chapter_id))
     }
 
+    pub fn expired_entries(&self, now: u64, ttl_secs: u64) -> Vec<AutoCacheEntry> {
+        let cutoff = now.saturating_sub(ttl_secs);
+        self.entries
+            .values()
+            .filter(|e| e.last_accessed_at < cutoff)
+            .cloned()
+            .collect()
+    }
+
+    pub fn remove_ids(&mut self, ids: &[String]) {
+        let before = self.entries.len();
+        self.entries.retain(|k, e| !ids.contains(k) && !ids.contains(&e.task_id) && !e.book_id.as_ref().map_or(false, |b| ids.contains(b)));
+        if self.entries.len() != before {
+            let _ = self.save();
+        }
+    }
+
     fn key(source_id: &str, manga_id: &str, chapter_id: &str) -> String {
         format!("{source_id}\x1f{manga_id}\x1f{chapter_id}")
     }
@@ -169,5 +187,21 @@ mod tests {
 
         std::fs::write(dir.path().join(FILE), b"invalid json").unwrap();
         assert!(AutoCache::new(dir.path().into()).entries.is_empty());
+
+        // 7. Expired entries returns entries older than ttl_secs
+        let mut cache2 = AutoCache::new(dir.path().into());
+        cache2.record_auto("t1", "src1", "m1", "c1");
+        cache2.entries.get_mut("src1\x1fm1\x1fc1").unwrap().last_accessed_at = 1000;
+        cache2.record_auto("t2", "src2", "m2", "c2");
+        cache2.entries.get_mut("src2\x1fm2\x1fc2").unwrap().last_accessed_at = 5000;
+
+        let expired = cache2.expired_entries(5000, EXPIRE_SECS);
+        assert!(expired.is_empty(), "within 30d not expired");
+
+        let expired = cache2.expired_entries(1000 + EXPIRE_SECS + 1, EXPIRE_SECS);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].task_id, "t1");
+        cache2.remove_ids(&[expired[0].task_id.clone()]);
+        assert_eq!(cache2.entries.len(), 1);
     }
 }

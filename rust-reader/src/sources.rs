@@ -4523,7 +4523,7 @@ impl Sources {
 
     /// files, other tasks and the library are never touched.
 
-    fn remove_task_now(&mut self, id: &str, success: &str) -> bool {
+    pub(crate) fn remove_task_now(&mut self, id: &str, success: &str) -> bool {
         self.import_attempts.remove(id);
         self.auto_cache.remove_task(id);
         let Some(position) = self.tasks.iter().position(|task| task.id == id) else {

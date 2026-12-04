@@ -377,6 +377,9 @@ pub struct ReaderApp {
     tracker_kitsu_pass: String,
     track_panel: Option<String>,
     track_query: String,
+    pub auto_cache_cleanup: bool,
+    last_cleanup_check: Option<std::time::Instant>,
+    startup_cleanup_done: bool,
     pub keep_screen_on: bool,
     pub hitboxes: BTreeMap<String, Rect>,
     /// 最近一帧书架阴影验收快照（floorscan）：真实底角/提升/搁板立面。
@@ -513,6 +516,9 @@ impl ReaderApp {
             shelf_prompt: None,
             import_text: String::new(),
             backup_path,
+            auto_cache_cleanup: true,
+            last_cleanup_check: None,
+            startup_cleanup_done: false,
             keep_screen_on: false,
             hitboxes: BTreeMap::new(),
             shelf_scan: None,
@@ -1545,6 +1551,7 @@ impl ReaderApp {
                             // Only the exact completion marker counts.
                             "shelf-v5-migrated" => self.shelf_migrated = value == "true",
                             "shelf-view" => self.shelf_grid = value == "grid",
+                            "auto-cache-cleanup" => self.auto_cache_cleanup = value != "false",
                             _ => {}
                         }
                     }
@@ -1706,6 +1713,7 @@ impl ReaderApp {
                     self.error = Some(error);
                 }
                 Event::ChapterImported(id) => self.sources.ack_downloaded(&id),
+                Event::AutoCachePurged(ids) => self.sources.auto_cache.remove_ids(&ids),
                 Event::ChapterImportFailed { id, error } => {
                     self.sources.import_failed(&id, &error);
                     self.error = Some(format!(
@@ -2145,6 +2153,66 @@ impl ReaderApp {
 
     pub fn keep_screen_on_state(&self) -> bool {
         self.keep_screen_on
+    }
+
+    fn poll_auto_cache_cleanup(&mut self) {
+        if !self.ready || !self.auto_cache_cleanup {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let should_run = if !self.startup_cleanup_done {
+            self.startup_cleanup_done = true;
+            true
+        } else {
+            self.last_cleanup_check.map_or(true, |t| now.duration_since(t).as_secs() >= 86400)
+        };
+        if should_run {
+            self.last_cleanup_check = Some(now);
+            self.run_auto_cache_cleanup();
+        }
+    }
+
+    fn run_auto_cache_cleanup(&mut self) {
+        if !self.auto_cache_cleanup {
+            return;
+        }
+        let ts = crate::follows::now();
+        let expired = self.sources.auto_cache.expired_entries(ts, crate::auto_cache::EXPIRE_SECS);
+        if expired.is_empty() {
+            return;
+        }
+        // Active reading exclusion check
+        let is_active = |e: &crate::auto_cache::AutoCacheEntry, app: &Self| -> bool {
+            let matches_id = |id: &str| e.book_id.as_deref() == Some(id) || id == e.task_id || app.reading_metadata(id).is_some_and(|m| m.source_id == e.source_id && m.manga_id == e.manga_id && m.chapter_id == e.chapter_id);
+            matches!(&app.screen, Screen::Reader(id) | Screen::Detail(id) if matches_id(id))
+                || app.stream.as_ref().is_some_and(|s| matches_id(&s.book.id))
+                || app.next_stream.as_ref().is_some_and(|s| matches_id(&s.book.id))
+                || app.vertical_prev.as_ref().is_some_and(|(id, _)| matches_id(id))
+                || app.vertical_next.as_ref().is_some_and(|(id, _)| matches_id(id))
+        };
+
+        let mut purge_library = Vec::new();
+        let mut unlinked_purged = Vec::new();
+        for entry in expired {
+            if is_active(&entry, self) {
+                // Active, touch to defer
+                self.sources.auto_cache.touch(&entry.source_id, &entry.manga_id, &entry.chapter_id);
+                continue;
+            }
+            if let Some(book_id) = entry.book_id.clone() {
+                purge_library.push((book_id, entry.cbz_name.clone()));
+            } else {
+                // Not yet in library or unlinked: clean via sources
+                let _ = self.sources.remove_task_now(&entry.task_id, "自动缓存已清理");
+                unlinked_purged.push(entry.task_id.clone());
+            }
+        }
+        if !unlinked_purged.is_empty() {
+            self.sources.auto_cache.remove_ids(&unlinked_purged);
+        }
+        if !purge_library.is_empty() {
+            self.send(Command::PurgeAutoCache(purge_library));
+        }
     }
 
     fn open_reader(&mut self, book: &Book) {
@@ -2839,6 +2907,7 @@ impl ReaderApp {
         }
         self.sources.poll();
         self.sources.set_reduced(self.reduced);
+        self.poll_auto_cache_cleanup();
         if let Some(notice) = self.sources.follow_notice.take() {
             self.pending_notice = Some(notice);
         }
@@ -6825,6 +6894,22 @@ fn detail_chapter_row(ui: &mut Ui, app: &mut ReaderApp, entry: &Book, id: &str, 
                                     self.pick_restore();
                                 }
                             });
+                            ui.add_space(8.);
+                            let mut cleanup = self.auto_cache_cleanup;
+                            if crate::design::toggle_animated(
+                                ui,
+                                &mut cleanup,
+                                "自动清理 30 天未看缓存",
+                                "自动清理超过 30 天未阅读的预加载章节缓存（手动下载不清理）",
+                                self.reduced,
+                            ) {
+                                self.auto_cache_cleanup = cleanup;
+                                self.setting("auto-cache-cleanup", cleanup.to_string());
+                            }
+                            self.hitboxes.insert(
+                                "setting-auto-cache-cleanup".into(),
+                                ui.min_rect(),
+                            );
                             #[cfg(not(any(target_os = "android", target_os = "ios")))]
                             {
                                 ui.add_space(8.);
@@ -9112,6 +9197,37 @@ mod tests {
         // 5. on_exit forcibly resets keep_screen_on to false
         eframe::App::on_exit(&mut app);
         assert!(!app.keep_screen_on_state());
+    }
+
+    #[test]
+    fn cleanup_removes_only_30d_expired_auto_cache_and_keeps_manual_and_recent() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = ReaderApp::new(root.path().into(), ctx);
+
+        let now = crate::follows::now();
+        let old_time = now.saturating_sub(crate::auto_cache::EXPIRE_SECS + 3600);
+        let recent_time = now.saturating_sub(10 * 86400);
+
+        // 1. 31-day expired auto-cache entry
+        app.sources.auto_cache.record_auto("task_expired", "src", "m", "c_old");
+        app.sources.auto_cache.entries.get_mut("src\x1fm\x1fc_old").unwrap().last_accessed_at = old_time;
+
+        // 2. 10-day recent auto-cache entry
+        app.sources.auto_cache.record_auto("task_recent", "src", "m", "c_recent");
+        app.sources.auto_cache.entries.get_mut("src\x1fm\x1fc_recent").unwrap().last_accessed_at = recent_time;
+
+        // Run cleanup with auto_cache_cleanup = false -> nothing removed
+        app.auto_cache_cleanup = false;
+        app.run_auto_cache_cleanup();
+        assert!(app.sources.auto_cache.is_auto("src", "m", "c_old"));
+        assert!(app.sources.auto_cache.is_auto("src", "m", "c_recent"));
+
+        // Enable cleanup -> expired entry removed, recent kept
+        app.auto_cache_cleanup = true;
+        app.run_auto_cache_cleanup();
+        assert!(!app.sources.auto_cache.is_auto("src", "m", "c_old"));
+        assert!(app.sources.auto_cache.is_auto("src", "m", "c_recent"));
     }
     #[test]
     fn shelf_grid_flight_starts_from_cover_rect_and_persists_setting() {

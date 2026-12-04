@@ -38,6 +38,7 @@ pub enum Command {
     Remove(Vec<String>),
     Backup(PathBuf),
     Restore(PathBuf),
+    PurgeAutoCache(Vec<(String, Option<String>)>),
     Flush(mpsc::Sender<Result<(), String>>),
     #[cfg(test)]
     BlockLibrary {
@@ -84,6 +85,7 @@ pub enum Event {
         private: bool,
         error: String,
     },
+    AutoCachePurged(Vec<String>),
 }
 enum PositionCommand {
     Save {
@@ -322,6 +324,21 @@ impl Worker {
                                     library.list_books("")?,
                                     library.list_chapter_links()?,
                                 ));
+                            }
+                            Command::PurgeAutoCache(items) => {
+                                let mut purged = Vec::new();
+                                for (book_id, cbz_name) in items {
+                                    if let Ok(true) = library.purge_auto_cached_chapter(&book_id, cbz_name.as_deref()) {
+                                        purged.push(book_id);
+                                    }
+                                }
+                                if !purged.is_empty() {
+                                    notify(Event::AutoCachePurged(purged));
+                                    notify(Event::Library(
+                                        library.list_books("")?,
+                                        library.list_chapter_links()?,
+                                    ));
+                                }
                             }
                             Command::Backup(path) => {
                                 wait_for_positions()?;
@@ -579,6 +596,7 @@ fn read_settings(library: &Library) -> anyhow::Result<Vec<(String, String)>> {
         "follow-interval",
         "shelf-v5-migrated",
         "shelf-view",
+        "auto-cache-cleanup",
     ] {
         if let Some(value) = library.get_setting(key)? {
             settings.push((key.to_string(), value));
