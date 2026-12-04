@@ -377,6 +377,7 @@ pub struct ReaderApp {
     tracker_kitsu_pass: String,
     track_panel: Option<String>,
     track_query: String,
+    pub keep_screen_on: bool,
     pub hitboxes: BTreeMap<String, Rect>,
     /// 最近一帧书架阴影验收快照（floorscan）：真实底角/提升/搁板立面。
     shelf_scan: Option<serde_json::Value>,
@@ -512,6 +513,7 @@ impl ReaderApp {
             shelf_prompt: None,
             import_text: String::new(),
             backup_path,
+            keep_screen_on: false,
             hitboxes: BTreeMap::new(),
             shelf_scan: None,
             rendered_book_nodes: 0,
@@ -2134,6 +2136,17 @@ impl ReaderApp {
         }
         self.open_reader(book);
     }
+    pub fn sync_keep_screen_on(&mut self, active: bool) {
+        if self.keep_screen_on != active {
+            self.keep_screen_on = active;
+            yejian_platform::set_keep_screen_on(active);
+        }
+    }
+
+    pub fn keep_screen_on_state(&self) -> bool {
+        self.keep_screen_on
+    }
+
     fn open_reader(&mut self, book: &Book) {
         if let Some(snapshot) = book.id.strip_prefix("follow:") {
             self.flight = None;
@@ -2957,6 +2970,7 @@ impl ReaderApp {
             1.
         };
         let is_reader = matches!(self.screen, Screen::Reader(_));
+        self.sync_keep_screen_on(is_reader && self.reader_exit.is_none());
         self.motion.tick(now);
         self.frame_is_animating = self.animating(now, entrance);
         if self.frame_is_animating {
@@ -7997,6 +8011,7 @@ impl eframe::App for ReaderApp {
         self.report_snapshot_ready(ui.ctx());
     }
     fn on_exit(&mut self) {
+        self.sync_keep_screen_on(false);
         self.flush_position();
         self.page_generation += 1;
         self.worker
@@ -9045,6 +9060,58 @@ mod tests {
         assert!(app.hitboxes.contains_key("history-ch2"));
         assert!(!app.hitboxes.contains_key("history-ch1"), "same series must be grouped to single recent row");
         assert!(app.hitboxes.contains_key("history-other"));
+    }
+
+    #[test]
+    fn keep_screen_on_tracks_reader_entry_exit_and_on_exit() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = ReaderApp::new(root.path().into(), ctx.clone());
+        let ch1 = book("ch1");
+        app.books = vec![ch1.clone()];
+
+        // 1. Initially not reading -> false
+        assert!(!app.keep_screen_on_state());
+
+        // 2. Open reader -> true after draw
+        app.open_reader(&ch1);
+        ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(390., 844.))),
+                ..Default::default()
+            },
+            |ui| app.draw(ui),
+        )
+        .drop_without_applying_deltas();
+        assert!(app.keep_screen_on_state());
+
+        // 3. Request back leaves reader -> false after draw
+        app.request_back(1.0, Rect::from_min_size(Pos2::ZERO, vec2(390., 844.)), true);
+        ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(390., 844.))),
+                ..Default::default()
+            },
+            |ui| app.draw(ui),
+        )
+        .drop_without_applying_deltas();
+        assert!(!app.keep_screen_on_state());
+
+        // 4. Re-enter reader -> true after draw
+        app.open_reader(&ch1);
+        ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(390., 844.))),
+                ..Default::default()
+            },
+            |ui| app.draw(ui),
+        )
+        .drop_without_applying_deltas();
+        assert!(app.keep_screen_on_state());
+
+        // 5. on_exit forcibly resets keep_screen_on to false
+        eframe::App::on_exit(&mut app);
+        assert!(!app.keep_screen_on_state());
     }
     #[test]
     fn shelf_grid_flight_starts_from_cover_rect_and_persists_setting() {

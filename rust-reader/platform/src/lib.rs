@@ -568,6 +568,16 @@ pub fn poll_text_input() -> Result<Option<TextInputResult>> { ios::poll_text_inp
 #[cfg(not(target_os = "ios"))]
 pub fn poll_text_input() -> Result<Option<TextInputResult>> { Ok(None) }
 
+/// Controls screen keep-awake. Supported on iOS via UIApplication.isIdleTimerDisabled;
+/// no-op on other platforms.
+#[cfg(target_os = "ios")]
+pub fn set_keep_screen_on(enabled: bool) {
+    ios::set_keep_screen_on(enabled);
+}
+
+#[cfg(not(target_os = "ios"))]
+pub fn set_keep_screen_on(_enabled: bool) {}
+
 /// Parse the strict JSON contract from `yejian_ios_poll_text_input()`. A
 /// malformed reply is an error so the caller can clear its pending prompt.
 #[cfg(any(target_os = "ios", test))]

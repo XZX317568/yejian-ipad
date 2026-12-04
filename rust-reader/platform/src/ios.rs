@@ -29,6 +29,7 @@ extern "C" {
     fn yejian_ios_open_text_input(initial: *const c_char) -> i64;
     fn yejian_ios_poll_text_input() -> *mut c_char;
     fn yejian_ios_open_external_url(url: *const c_char) -> i64;
+    fn yejian_ios_set_keep_screen_on(enabled: bool);
 }
 
 static WAKER: Mutex<Option<Box<dyn Fn() + Send + Sync>>> = Mutex::new(None);
@@ -170,4 +171,8 @@ pub(crate) fn open_external_url(url: &str) -> Result<()> {
         0 => Ok(()),
         _ => Err(PlatformError::Io("系统无法打开该链接".into())),
     }
+}
+
+pub(crate) fn set_keep_screen_on(enabled: bool) {
+    unsafe { yejian_ios_set_keep_screen_on(enabled) }
 }

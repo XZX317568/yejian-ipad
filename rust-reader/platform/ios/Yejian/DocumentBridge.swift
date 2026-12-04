@@ -49,6 +49,8 @@ private final class YejianDocumentBridge: NSObject, UIApplicationDelegate, UIDoc
         appDataURL.appendingPathComponent("inbox", isDirectory: true)
     }
 
+    private var wantsKeepAwake = false
+
     private var documentsURL: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
     }
@@ -92,6 +94,22 @@ private final class YejianDocumentBridge: NSObject, UIApplicationDelegate, UIDoc
         // embedding host has left this slot empty; preserve any host delegate.
         if UIApplication.shared.delegate == nil {
             UIApplication.shared.delegate = self
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            if let self = self {
+                UIApplication.shared.isIdleTimerDisabled = self.wantsKeepAwake
+            }
         }
         // Moving large files must not block the first frame; the batch is
         // queued and the waker repaints when it is ready.
@@ -648,6 +666,13 @@ extension YejianDocumentBridge {
             return 0
         }
     }
+
+    func setKeepScreenOn(_ enabled: Bool) {
+        onMain {
+            self.wantsKeepAwake = enabled
+            UIApplication.shared.isIdleTimerDisabled = enabled
+        }
+    }
 }
 
 private let textInputLock = NSLock()
@@ -837,4 +862,9 @@ public func yejian_ios_poll_text_input() -> UnsafeMutablePointer<CChar>? {
 public func yejian_ios_open_external_url(_ url: UnsafePointer<CChar>?) -> Int64 {
     guard let url else { return -1 }
     return YejianDocumentBridge.shared.openExternalUrl(url: String(cString: url))
+}
+
+@_cdecl("yejian_ios_set_keep_screen_on")
+public func yejian_ios_set_keep_screen_on(_ enabled: Bool) {
+    YejianDocumentBridge.shared.setKeepScreenOn(enabled)
 }
