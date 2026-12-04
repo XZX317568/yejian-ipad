@@ -2120,6 +2120,7 @@ impl ReaderApp {
             return;
         }
         if let Some(metadata) = self.reading_metadata(&book.id) {
+            self.sources.auto_cache.touch(&metadata.source_id, &metadata.manga_id, &metadata.chapter_id);
             self.sources.ensure_work_loaded(&metadata.source_id, &metadata.manga_id, &metadata.manga_title);
         }
         self.flush_position();

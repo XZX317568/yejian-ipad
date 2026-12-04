@@ -1737,6 +1737,7 @@ pub struct Sources {
     /// so the detail page can offer 继续阅读 and row read states.
     chapter_progress: std::collections::HashMap<String, (usize, usize, Option<i64>)>,
     description_expanded: bool,
+    pub(crate) auto_cache: crate::auto_cache::AutoCache,
     /// Clickable rects registered this frame, merged into the app's hitboxes
 
     /// so acceptance and automation can find grid cells and detail actions.
@@ -2688,6 +2689,7 @@ impl Sources {
         let (tasks, load_warning) = load_queue(&root);
         let ready: VecDeque<String> = pending_imports(&tasks).into();
         let sources = Self {
+            auto_cache: crate::auto_cache::AutoCache::new(root.clone()),
             root,
             tx,
             rx,
@@ -3637,6 +3639,37 @@ impl Sources {
     pub fn resume_stream(&mut self, id: &str) {
         self.prioritize(id);
     }
+    /// Prefetches at most the next 2 unlocked, not-yet-downloaded/queued chapters in reading order.
+    pub fn prefetch_upcoming(&mut self, source_id: &str, manga_id: &str, current_chapter_key: &str) {
+        let Some((manga, list)) = self.work_for(source_id, manga_id) else {
+            return;
+        };
+        let chapters = chapter_list(list, "", false);
+        let Some(pos) = chapters.iter().position(|c| c.key == current_chapter_key) else {
+            return;
+        };
+        let mut queued_count = 0;
+        let status = std::mem::take(&mut self.status);
+        for ch in chapters.iter().skip(pos + 1) {
+            if ch.locked {
+                continue;
+            }
+            let id = identity_id(source_id, manga_id, &ch.key);
+            if self.library_chapters.contains_key(&id) {
+                continue;
+            }
+            if self.tasks.iter().any(|task| task.id == id && task.status != DownloadStatus::Failed) {
+                continue;
+            }
+            self.enqueue_chapter_mode(&manga, ch, true);
+            queued_count += 1;
+            if queued_count >= 2 {
+                break;
+            }
+        }
+        self.status = status;
+    }
+
     /// Reads a chapter without waiting for the whole download: the chapter
 
     /// is downloaded first, the reader shows pages as they arrive, and the
@@ -3645,6 +3678,7 @@ impl Sources {
 
     fn read_online(&mut self, manga: &Manga, chapter: &Chapter, from_end: bool) {
         let source = self.source_for(manga);
+        self.auto_cache.touch(&source, &manga.key, &chapter.key);
         let id = identity_id(&source, &manga.key, &chapter.key);
         if let Some(metadata) = self.library_chapters.get(&id) {
             self.open_chapter = Some(metadata.clone());
@@ -3679,13 +3713,7 @@ impl Sources {
             metadata,
             from_end,
         });
-        if let Some(next) = self.adjacent_online(&source, &manga.key, &chapter.key, 1)
-            && self.chapter_needs_download(&source, &manga.key, &next)
-        {
-            let status = std::mem::take(&mut self.status);
-            self.enqueue_chapter(manga, &next);
-            self.status = status;
-        }
+        self.prefetch_upcoming(&source, &manga.key, &chapter.key);
     }
     /// The neighbouring chapter in reading order, when that manga's chapter
 
@@ -3805,9 +3833,10 @@ impl Sources {
         if self.chapter_needs_download(&metadata.source_id, &metadata.manga_id, &chapter) {
             let (manga, _) = self.work_for(&metadata.source_id, &metadata.manga_id)?;
             let status = std::mem::take(&mut self.status);
-            self.enqueue_chapter(&manga, &chapter);
+            self.enqueue_chapter_mode(&manga, &chapter, true);
             self.status = status;
         }
+        self.prefetch_upcoming(&metadata.source_id, &metadata.manga_id, &metadata.chapter_id);
         let task = self.tasks.iter().find(|task| task.id == id)?;
         let metadata = task.metadata();
         match task.status {
@@ -3909,6 +3938,12 @@ impl Sources {
         self.library_groups.clear();
         for link in links {
             let metadata = &link.metadata;
+            let id = identity_id(&metadata.source_id, &metadata.manga_id, &metadata.chapter_id);
+            if let Some(task) = self.tasks.iter().find(|t| t.id == id) {
+                if let Some(cbz_name) = task.cbz.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
+                    self.auto_cache.update_imported(&id, &link.book_id, cbz_name);
+                }
+            }
             if let Some(group) = self
                 .library_groups
                 .iter_mut()
@@ -4272,10 +4307,16 @@ impl Sources {
                 || self.chapter_failed(source, manga, &chapter.key))
     }
     fn enqueue_chapter(&mut self, manga: &Manga, chapter: &Chapter) {
+        self.enqueue_chapter_mode(manga, chapter, false);
+    }
+    fn enqueue_chapter_mode(&mut self, manga: &Manga, chapter: &Chapter, auto: bool) {
         let source = self.source_for(manga);
         if source.is_empty() {
             self.status = "请先选择并搜索一个书源".into();
             return;
+        }
+        if !auto {
+            self.auto_cache.remove_manual(&source, &manga.key, &chapter.key);
         }
         let mut snapshot_manga = manga.clone();
         snapshot_manga.source_key = source.clone();
@@ -4290,6 +4331,9 @@ impl Sources {
         task.manga_snapshot = Some(snapshot_key);
         let id = task.id.clone();
         let title = task.chapter_title.clone();
+        if auto {
+            self.auto_cache.record_auto(&id, &source, &manga.key, &chapter.key);
+        }
         let was_failed = self
             .tasks
             .iter()
@@ -4341,6 +4385,7 @@ impl Sources {
             if !self.chapter_needs_download(&source, &manga.key, &chapter) {
                 continue;
             }
+            self.auto_cache.remove_manual(&source, &manga.key, &chapter.key);
             let mut task = DownloadTask::from_chapter(&source, manga, &chapter);
             task.manga_snapshot = Some(snapshot_key.clone());
             if !matches!(
@@ -4460,6 +4505,7 @@ impl Sources {
 
     fn remove_task_now(&mut self, id: &str, success: &str) -> bool {
         self.import_attempts.remove(id);
+        self.auto_cache.remove_task(id);
         let Some(position) = self.tasks.iter().position(|task| task.id == id) else {
             return true;
         };
@@ -7116,6 +7162,7 @@ mod tests {
         std::mem::forget(dl_cmd_rx);
         Sources {
             root: root.to_path_buf(),
+            auto_cache: crate::auto_cache::AutoCache::new(root.to_path_buf()),
             tx: mpsc::channel().0,
             rx: mpsc::channel().1,
             installed: Vec::new(),
@@ -7224,7 +7271,12 @@ mod tests {
         };
         sources.selected_source = "source.a".into();
         sources.selected_manga = Some(book.clone());
-        sources.chapters = vec![chapter("c2", 2.), chapter("c1", 1.), chapter("c3", 3.)];
+        sources.chapters = vec![
+            chapter("c2", 2.),
+            chapter("c1", 1.),
+            chapter("c3", 3.),
+            chapter("c4", 4.),
+        ];
         let mut other = task("source.a", "other", "x");
         other.status = DownloadStatus::Running;
         sources.running = Some(other.id.clone());
@@ -7243,7 +7295,14 @@ mod tests {
             sources.tasks.iter().any(|task| task.chapter_id == "c2"),
             "next chapter in reading order is prefetched"
         );
-        assert!(!sources.tasks.iter().any(|task| task.chapter_id == "c3"));
+        assert!(
+            sources.tasks.iter().any(|task| task.chapter_id == "c3"),
+            "second upcoming chapter in reading order is prefetched"
+        );
+        assert!(
+            !sources.tasks.iter().any(|task| task.chapter_id == "c4"),
+            "third chapter is beyond the 2-chapter prefetch limit"
+        );
         assert_eq!(sources.stream_state(&stream.id).unwrap().stopped, None);
 
         sources.handle_download_event(DlEvent::Aborted {
@@ -7282,6 +7341,46 @@ mod tests {
             sources.take_stream().unwrap().from_end,
             "backwards starts on the last page"
         );
+    }
+
+    #[test]
+    fn prefetch_limits_to_next_two_unlocked_and_manual_exempts_auto_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let mut sources = test_sources(root.path());
+        let book = manga("source.a", "story");
+        let ch = |key: &str, num: f32, locked: bool| Chapter {
+            key: key.into(),
+            title: Some(key.into()),
+            chapter_number: Some(num),
+            locked,
+            ..Default::default()
+        };
+        sources.selected_source = "source.a".into();
+        sources.selected_manga = Some(book.clone());
+        // c1 (reading), c2 (locked), c3 (unlocked), c4 (unlocked), c5 (unlocked)
+        sources.chapters = vec![
+            ch("c1", 1., false),
+            ch("c2", 2., true),
+            ch("c3", 3., false),
+            ch("c4", 4., false),
+            ch("c5", 5., false),
+        ];
+
+        // 1. Reading c1 prefetches up to 2 unlocked chapters: skips locked c2, queues c3 and c4, skips c5
+        sources.prefetch_upcoming("source.a", "story", "c1");
+        assert!(sources.tasks.iter().any(|t| t.chapter_id == "c3"));
+        assert!(sources.tasks.iter().any(|t| t.chapter_id == "c4"));
+        assert!(!sources.tasks.iter().any(|t| t.chapter_id == "c5"));
+        assert!(!sources.tasks.iter().any(|t| t.chapter_id == "c2"));
+
+        // 2. Both c3 and c4 were auto-cached
+        assert!(sources.auto_cache.is_auto("source.a", "story", "c3"));
+        assert!(sources.auto_cache.is_auto("source.a", "story", "c4"));
+
+        // 3. Manual download of c3 removes it from auto_cache immediately
+        sources.enqueue_chapter(&book, &ch("c3", 3., false));
+        assert!(!sources.auto_cache.is_auto("source.a", "story", "c3"));
+        assert!(sources.auto_cache.is_auto("source.a", "story", "c4"));
     }
 
     #[test]
