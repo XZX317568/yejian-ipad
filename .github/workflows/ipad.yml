@@ -26,8 +26,35 @@ jobs:
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-apple-ios
           xcodebuild -version
 
+      - name: 校验内置前端资源
+        run: |
+          test -f rust-reader/web-ui/index.html
+          test -f rust-reader/web-ui/js/app.js
+
       - name: 编译并打包
-        run: bash tools/build-rust-ios.sh --device --release --ipa
+        run: bash tools/build-rust-ios.sh --device --release --package yejian-server --ipa
+
+      - name: 校验 IPA 内含 web-ui 资源
+        run: |
+          python3 - <<'PY'
+          import glob, sys, zipfile
+          ipas = sorted(glob.glob("artifacts/rust/ipad/*.ipa"))
+          if not ipas:
+              sys.exit("missing generated IPA under artifacts/rust/ipad/")
+          ipa = ipas[-1]
+          with zipfile.ZipFile(ipa, "r") as zf:
+              names = set(zf.namelist())
+          required = [
+              "Payload/Yejian.app/Info.plist",
+              "Payload/Yejian.app/Yejian",
+              "Payload/Yejian.app/web-ui/index.html",
+              "Payload/Yejian.app/web-ui/js/app.js",
+          ]
+          missing = [item for item in required if item not in names]
+          if missing:
+              sys.exit(f"IPA {ipa} missing entries: {missing}")
+          print(f"Verified {ipa}: all {len(required)} required entries present ({len(names)} total files)")
+          PY
 
       - name: 保存 iPad 安装包
         uses: actions/upload-artifact@v7

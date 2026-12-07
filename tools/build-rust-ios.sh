@@ -9,7 +9,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MANIFEST="$ROOT/rust-reader/Cargo.toml"
 IOS_DIR="$ROOT/rust-reader/platform/ios"
 
-PACKAGE="yejian"
+PACKAGE="yejian-server"
 LIB_NAME=""
 PROFILE="debug"
 DEST="device"
@@ -24,9 +24,9 @@ usage() {
   --sim, --simulator
                     构建本机架构的 iOS 模拟器静态库
   --release         使用 release profile
-  --package <名称>  Cargo 包名，默认 yejian
-  --lib-name <名称> 静态库名（不含 lib 和 .a），默认由包名推导
-  --xcodebuild      静态库就位后运行 xcodebuild 编译检查（不签名）
+  --package <名称>  Cargo 包名，默认 yejian-server
+  --lib-name <名称> 静态库名（不含 lib 和 .a），默认由包名推导（如 yejian_server）
+  --xcodebuild      静态库就位后运行 xcodebuild 编译检查（不签名）并校验 web-ui
   --ipa             用 Xcode 编译真机版并导出供侧载的 IPA
   -h, --help        显示本帮助
 EOF
@@ -86,6 +86,12 @@ fi
 
 if [[ ! -f "$MANIFEST" ]]; then
     echo "找不到 Rust 工程：$MANIFEST" >&2
+    exit 1
+fi
+
+WEB_UI_DIR="$ROOT/rust-reader/web-ui"
+if [[ ! -f "$WEB_UI_DIR/index.html" ]]; then
+    echo "找不到内置前端资源：$WEB_UI_DIR/index.html" >&2
     exit 1
 fi
 
@@ -157,12 +163,22 @@ if [[ "$RUN_XCODEBUILD" == "1" ]]; then
     if [[ "$PROFILE" == "release" ]]; then
         CONFIGURATION="Release"
     fi
+    DERIVED_DATA="$TARGET_DIR/yejian-xcode"
     XCODE_ARGS=(-project "$IOS_DIR/Yejian.xcodeproj" -scheme Yejian
-        -configuration "$CONFIGURATION" -destination "$DESTINATION")
-    if [[ "$MAKE_IPA" == "1" ]]; then
-        XCODE_ARGS+=(-derivedDataPath "$TARGET_DIR/yejian-xcode" -sdk iphoneos)
-    fi
+        -configuration "$CONFIGURATION" -destination "$DESTINATION"
+        -derivedDataPath "$DERIVED_DATA" -sdk "$PLATFORM_DIR")
     xcodebuild "${XCODE_ARGS[@]}" build CODE_SIGNING_ALLOWED=NO
+
+    APP="$DERIVED_DATA/Build/Products/$CONFIGURATION-$PLATFORM_DIR/Yejian.app"
+    if [[ ! -d "$APP" ]]; then
+        echo "未找到 Xcode 构建产物：$APP" >&2
+        exit 1
+    fi
+    if [[ ! -f "$APP/web-ui/index.html" ]]; then
+        echo "打包异常：${APP}/web-ui/index.html 未打入应用包内！" >&2
+        exit 1
+    fi
+    echo "已校验应用包内置前端：$APP/web-ui/index.html"
 fi
 
 if [[ "$MAKE_IPA" == "1" ]]; then

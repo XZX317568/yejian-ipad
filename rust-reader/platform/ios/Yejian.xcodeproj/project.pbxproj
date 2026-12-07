@@ -8,9 +8,12 @@
 
 /* Begin PBXBuildFile section */
 		AA0000000000000000000101 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000201 /* main.swift */; };
-		AA0000000000000000000102 /* DocumentBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000202 /* DocumentBridge.swift */; };
 		AA0000000000000000000103 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000205 /* Assets.xcassets */; };
 		AA0000000000000000000104 /* IPadRotationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000206 /* IPadRotationTests.swift */; };
+		AA0000000000000000000105 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000208 /* AppDelegate.swift */; };
+		AA0000000000000000000106 /* MainViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000209 /* MainViewController.swift */; };
+		AA0000000000000000000107 /* NativeBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000020A /* NativeBridge.swift */; };
+		AA0000000000000000000108 /* WebKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = AA000000000000000000020B /* WebKit.framework */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -25,12 +28,15 @@
 
 /* Begin PBXFileReference section */
 		AA0000000000000000000201 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
-		AA0000000000000000000202 /* DocumentBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DocumentBridge.swift; sourceTree = "<group>"; };
 		AA0000000000000000000203 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		AA0000000000000000000204 /* Yejian.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Yejian.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		AA0000000000000000000205 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		AA0000000000000000000206 /* IPadRotationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YejianUITests/IPadRotationTests.swift; sourceTree = "<group>"; };
 		AA0000000000000000000207 /* YejianUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = YejianUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		AA0000000000000000000208 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
+		AA0000000000000000000209 /* MainViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainViewController.swift; sourceTree = "<group>"; };
+		AA000000000000000000020A /* NativeBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeBridge.swift; sourceTree = "<group>"; };
+		AA000000000000000000020B /* WebKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WebKit.framework; path = System/Library/Frameworks/WebKit.framework; sourceTree = SDKROOT; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -38,6 +44,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				AA0000000000000000000108 /* WebKit.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -48,6 +55,7 @@
 			isa = PBXGroup;
 			children = (
 				AA0000000000000000000402 /* Yejian */,
+				AA0000000000000000000404 /* Frameworks */,
 				AA0000000000000000000403 /* Products */,
 				AA0000000000000000000206 /* IPadRotationTests.swift */,
 			);
@@ -57,7 +65,9 @@
 			isa = PBXGroup;
 			children = (
 				AA0000000000000000000201 /* main.swift */,
-				AA0000000000000000000202 /* DocumentBridge.swift */,
+				AA0000000000000000000208 /* AppDelegate.swift */,
+				AA0000000000000000000209 /* MainViewController.swift */,
+				AA000000000000000000020A /* NativeBridge.swift */,
 				AA0000000000000000000203 /* Info.plist */,
 				AA0000000000000000000205 /* Assets.xcassets */,
 			);
@@ -71,6 +81,14 @@
 				AA0000000000000000000207 /* YejianUITests.xctest */,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+		AA0000000000000000000404 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				AA000000000000000000020B /* WebKit.framework */,
+			);
+			name = Frameworks;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -98,6 +116,7 @@
 				AA0000000000000000000302 /* Sources */,
 				AA0000000000000000000301 /* Frameworks */,
 				AA0000000000000000000303 /* Resources */,
+				AA0000000000000000000305 /* Bundle web-ui */,
 			);
 			buildRules = (
 			);
@@ -158,6 +177,30 @@
 		};
 /* End PBXResourcesBuildPhase section */
 
+/* Begin PBXShellScriptBuildPhase section */
+		AA0000000000000000000305 /* Bundle web-ui */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/../../web-ui/index.html",
+			);
+			name = "Bundle web-ui";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/web-ui/index.html",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\nSRC_UI=\"${SRCROOT}/../../web-ui\"\nDST_UI=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/web-ui\"\nif [ ! -f \"${SRC_UI}/index.html\" ]; then\n  echo \"error: missing web-ui/index.html at ${SRC_UI}\" >&2\n  exit 1\nfi\nrm -rf \"${DST_UI}\"\nmkdir -p \"${DST_UI}\"\ncp -R \"${SRC_UI}/.\" \"${DST_UI}/\"\nfind \"${DST_UI}\" -name '.DS_Store' -delete\nif [ ! -f \"${DST_UI}/index.html\" ]; then\n  echo \"error: failed to bundle web-ui/index.html into ${DST_UI}\" >&2\n  exit 1\nfi\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
 /* Begin PBXSourcesBuildPhase section */
 		AA0000000000000000000304 = {
 			isa = PBXSourcesBuildPhase;
@@ -172,7 +215,9 @@
 			buildActionMask = 2147483647;
 			files = (
 				AA0000000000000000000101 /* main.swift in Sources */,
-				AA0000000000000000000102 /* DocumentBridge.swift in Sources */,
+				AA0000000000000000000105 /* AppDelegate.swift in Sources */,
+				AA0000000000000000000106 /* MainViewController.swift in Sources */,
+				AA0000000000000000000107 /* NativeBridge.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -270,8 +315,9 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 7;
+				CURRENT_PROJECT_VERSION = 8;
 				ENABLE_PREVIEWS = NO;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Yejian/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
@@ -283,26 +329,36 @@
 					"$(inherited)",
 					"$(SRCROOT)/Libs/$(PLATFORM_NAME)",
 				);
-				MARKETING_VERSION = 0.1.1;
+				MARKETING_VERSION = 0.6.0;
 				ONLY_ACTIVE_ARCH = YES;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
-					"-lyejian",
-						"-u",
-						"_yejian_start_app",
+					"-lyejian_server",
+					"-u",
+					"_yejian_v6_start_server",
+					"-u",
+					"_yejian_v6_stop_server",
+					"-u",
+					"_yejian_v6_free_string",
 					"@$(SRCROOT)/Libs/$(PLATFORM_NAME)/native-static-libs.rsp",
 					"-framework",
-					"Metal",
+					"WebKit",
 					"-framework",
-					"QuartzCore",
+					"UniformTypeIdentifiers",
 					"-framework",
 					"UIKit",
+					"-framework",
+					"QuartzCore",
 					"-framework",
 					"CoreGraphics",
 					"-framework",
 					"Foundation",
 					"-framework",
 					"CoreFoundation",
+					"-framework",
+					"Security",
+					"-framework",
+					"SystemConfiguration",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = app.yejian.reader.rust;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -319,8 +375,9 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 7;
+				CURRENT_PROJECT_VERSION = 8;
 				ENABLE_PREVIEWS = NO;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Yejian/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
@@ -332,26 +389,36 @@
 					"$(inherited)",
 					"$(SRCROOT)/Libs/$(PLATFORM_NAME)",
 				);
-				MARKETING_VERSION = 0.1.1;
+				MARKETING_VERSION = 0.6.0;
 				ONLY_ACTIVE_ARCH = YES;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
-					"-lyejian",
-						"-u",
-						"_yejian_start_app",
+					"-lyejian_server",
+					"-u",
+					"_yejian_v6_start_server",
+					"-u",
+					"_yejian_v6_stop_server",
+					"-u",
+					"_yejian_v6_free_string",
 					"@$(SRCROOT)/Libs/$(PLATFORM_NAME)/native-static-libs.rsp",
 					"-framework",
-					"Metal",
+					"WebKit",
 					"-framework",
-					"QuartzCore",
+					"UniformTypeIdentifiers",
 					"-framework",
 					"UIKit",
+					"-framework",
+					"QuartzCore",
 					"-framework",
 					"CoreGraphics",
 					"-framework",
 					"Foundation",
 					"-framework",
 					"CoreFoundation",
+					"-framework",
+					"Security",
+					"-framework",
+					"SystemConfiguration",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = app.yejian.reader.rust;
 				PRODUCT_NAME = "$(TARGET_NAME)";

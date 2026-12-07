@@ -31,7 +31,11 @@
     <dict>
         <key>NSAllowsArbitraryLoads</key>
         <true/>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
     </dict>
+    <key>UIViewControllerBasedStatusBarAppearance</key>
+    <true/>
     <!-- 局域网阅读进度同步：iOS 14+ 访问本地网络会弹授权，必须说明用途。 -->
     <key>NSLocalNetworkUsageDescription</key>
     <string>页间需要访问局域网，以便在你同意后与同一网络内的设备同步阅读进度。</string>
