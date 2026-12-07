@@ -9,18 +9,34 @@
 - **内置多模态大模型漫画翻译**：Gemini 原生 API + OpenAI 兼容 API（气泡坐标直出 + 跨页语境术语表 + 无损双语叠层 + SQLite 本地缓存）。
 - **详细蓝图**：见 [ARCHITECTURE.md](file:///d:/Documents/aidoku/ARCHITECTURE.md)；**路线清单**：见 [工程清单.md](file:///d:/Documents/aidoku/工程清单.md)。
 
-## v6 阶段状态（分支 `work/v6-books-reader`）
+## v6 阶段状态（分支 `work/v6-books-reader`，基线 `b4fe47b`）
 
-- ✅ **Phase 0 · 契约升级与架构蓝图（2026-12-08）**
+- ✅ **Phase 0 · 契约升级与架构蓝图（`05d3212` / `03f7169`，2026-12-08）**
   - 已从 `work/v5-reader` (`545707b`) 切出干净工作分支 `work/v6-books-reader`。
   - 已核对 `rust-reader/Cargo.lock` 现有锁定依赖（含 `hyper 1.12.0`、`hyper-util 0.1.21`、`http 1.5.0`、`http-body-util 0.1.5`、`tokio 1.54.1`、`reqwest 0.13.5`、`rusqlite 0.32.1`、`rquickjs 0.11.0`、`wasmi 2.0.0`、`scraper 0.27.0`、`image 0.25.10`、`aes 0.9.2`、`sha2 0.10.9`、`hmac 0.13.0`、`base64 0.22.1`），实现零新增重型外部 SDK。
-  - 已完成 `ARCHITECTURE.md` 并同步更新 `AGENTS.md`、`工程清单.md`、`STATE.md`。
-  - 环境基线实测（2026-12-08 00:58）：D 盘可用 **8.66 GB**，C 盘可用 **3.37 GB**。
-- 🚧 **Phase 1 · Rust 本地核心服务引擎（`crates/yejian-server`）**：即将启动。
-- ⏳ **Phase 2 · 三大漫画源生态大统一（`crates/source-engine`）**：待 Phase 1 完成或并行推进。
-- ⏳ **Phase 3 · 多模态大模型漫画翻译引擎（`crates/translator`）**：待启动。
-- ⏳ **Phase 4 · Apple Books 级 iPad 生产前端（`rust-reader/web-ui/`）**：待后端契约就绪后全栈联调。
-- ⏳ **Phase 5 · iPad 原生 `WKWebView` 壳 + Windows 调试启动器 + 全量证伪**：待收口。
+  - 已完成 `ARCHITECTURE.md`、`rust-reader/API_CONTRACT.md`，并同步更新 `AGENTS.md`、`工程清单.md`、`STATE.md`。
+- ✅ **Phase 1 · Rust 本地核心服务引擎（`crates/yejian-server`，`2a067e8`）**
+  - 实现 32 字节十六进制会话 Token 鉴权、SSE 实时事件流、防目录穿越静态文件托管、全量书库/回收站/分页图片流（ETag+缩略图）/四级预设继承引擎/持久化按页下载队列/按作品分组追更/备份预览与恢复/存储明细/iOS C-ABI（`yejian_v6_start_server`/`yejian_v6_stop_server`/`yejian_v6_free_string`）与 `yejian-desktop` CLI。
+  - 独立实测：`yejian-core` **56 passed** + `yejian-server` **9 passed**（0 failed），EXIT=0。
+- ✅ **Phase 2 · 三大漫画源生态大统一（`crates/source-engine`，`2a067e8` + `b4fe47b`）**
+  - 在完整保留 Aidoku `.aix`（WASM + QuickJS + 筛选 + `process_page_image` + Cookie Jar）基础上，落地 `UnifiedSourceHub`、Mihon/Tachiyomi 协议适配器 `suwayomi.rs`（GraphQL 主路径 + REST v1 自动降级 + Basic/Bearer 鉴权）、QuickJS 沙盒运行时 `js_source.rs`（32 MiB 内存/512 KiB 栈/超时硬熔断/零文件系统权限，内置 Venera / Mangayomi / Paperback-Suwatte 三方言垫片）、带代际守卫并发全源搜索与无损换源预览引擎 `migration.rs`。
+  - 独立实测：`yejian-sources` **73 passed（含 1 doctest） / 0 failed / 3 ignored**（含 `migration_chapter_input_defaults_omitted_progress_fields`），EXIT=0。
+- ✅ **Phase 3 · 多模态大模型漫画翻译引擎（`crates/translator`，`2a067e8`）**
+  - 实现 Gemini Native（`generateContent` + `responseSchema`）与 OpenAI Compatible（`chat/completions` + `image_url` + 脏 Markdown/JSON 容错提取与坐标钳制）双协议、长条漫重叠切条与 IoU 去重合并、作品术语表 + 前 2 页跨页语境窗口、`translations.sqlite3` 持久化缓存（人工微调保护 + API Key 脱敏防覆写 + Token 统计）与翻页抢占取消调度器。
+  - 独立实测：`yejian-translator` **19 passed / 0 failed**，EXIT=0。
+- ✅ **Phase 4 · Apple Books 级 iPad 生产前端（`rust-reader/web-ui/`，`3f2aef1` + `b4fe47b`）**
+  - 22 文件零构建、零 CDN、零 3D 书脊原生 HTML5/CSS/ES-Module 应用（56 枚自绘极简 SVG 图标、57 条 `/api/*` 路由对齐）：纯净白/暖纸/柔灰/真 OLED 黑 4 主题、iPad 竖屏/横屏/1/3 分屏响应式布局、全 44px Apple HIG 触控热区、书库与回收站、统一三生态发现与并发搜索（含中文 IME 组字保护与单源故障隔离）、无损换源向导、极致漫画阅读器（日漫/条漫/美漫预设、真双页+`spreadOffset`+宽跨页自动单页、旋转锚点保持、进度条/缩略图大跨度跳页「回到第 X 页」撤销胶囊）与 AI 翻译叠层（原图/译文/双语一键切换、竖/横排气泡渲染、双语对照内联微调与术语表抽屉）。
+  - 校验：`node --check` 13/13 JS 文件通过（`JS_FAIL=0`）；独立证伪真服务 + 真 Chrome CDP 端到端实测 **42 / 42 PASS**（0 控制台错误、0 未捕获异常、0 失败请求、0 次 `/favicon.ico` 404）。
+- ✅ **Phase 5 · iPad 原生 `WKWebView` 壳、Windows 调试启动器与两轮独立证伪收口（`43616f9` + `b4fe47b`）**
+  - iPad 原生 `WKWebView` 壳（`rust-reader/platform/ios/Yejian/{main,AppDelegate,MainViewController,NativeBridge}.swift`、`Info.plist`、`Yejian.xcodeproj/project.pbxproj`、`YejianUITests/IPadRotationTests.swift`）已全部切至 v6（链接 `libyejian_server.a`、打通文件导入/分享回调/常亮/独立过盾 Cookie 回收/触感反馈/`WKUIDelegate` 安全防护/归档白名单/Release `ONLY_ACTIVE_ARCH=NO`），同步升级 `tools/build-rust-ios.sh`、`tools/capture-ipad-simulator.sh`、`.github/workflows/ipad.yml`、`.github/workflows/ipad-sim.yml`。
+  - Windows 调试与可选局域网算力启动器已落地：`rust-reader/target/debug/yejian-desktop.exe`、`tools/run-yejian-v6.ps1`、`启动-页间v6.cmd`。
+  - **独立证伪全量闭环**：
+    - 首轮独立证伪（基线 `43616f9`，报告 `C:\Users\28198\.gemini\antigravity\brain\0b3f3659-33f4-486d-998e-ff783ad18d7b\scratch\falsifier-v6\REPORT.md`）：检出 0 P0 / 2 P1 / 6 P2。
+    - 定向修复提交 `b4fe47b` 清零全部 2 P1 + 6 P2；协调者串行复跑 `cargo test --offline -p yejian-core -p yejian-sources -p yejian-translator -p yejian-server -j 1 -- --test-threads=1`（EXIT=0，**157 passed / 0 failed / 3 ignored**）+ `cargo build --offline -p yejian-server --bin yejian-desktop -j 1`（EXIT=0），日志 `C:\Users\28198\.gemini\antigravity\brain\0b3f3659-33f4-486d-998e-ff783ad18d7b\scratch\cargo-verify-r2.log`。
+    - **第二轮独立证伪（基线 `b4fe47b`，报告 `C:\Users\28198\.gemini\antigravity\brain\0b3f3659-33f4-486d-998e-ff783ad18d7b\scratch\falsifier-v6\REPORT-R2.md`）**：**裁决 `PASS`**（0 P0 / 0 P1 / 0 遗留 P2；独立复跑 4 crate 单测 **157 passed / 0 failed / 3 ignored**，D 盘可用 47.79 GB；真实 `yejian-desktop.exe` + Mock 生态/VLM + Chrome CDP 端到端 **42 / 42 全绿**；11 张 `@2x` Retina 截图全部落地于 `scratch\falsifier-v6\screenshots-r2\`，客观像素/几何探针全绿，且 01/03/06/11 重点截图已由协调者目视复核达标）。
+- ⏳ **待核实 / 待用户授权项**
+  - **待核实（Windows 宿主物理限制）**：macOS `xcodebuild` 编译链接 `libyejian_server.a`、GitHub Actions `ipad-sim.yml` iPad 模拟器真跑 `YejianUITests/IPadRotationTests.swift`，以及 **iPad Air 5 真机**安装/触控手势/原生分享与文件选择面板实测。
+  - **待用户决定**：电脑端实玩验收后，由用户决定是否授权推送 `work/v6-books-reader` 分支并触发云端 macOS IPA 构建。
 
 ## v6 用户正式裁决记录（永不重复问）
 
