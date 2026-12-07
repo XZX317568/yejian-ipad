@@ -1,0 +1,406 @@
+/* ==========================================================================
+   页间 v6 · 主应用路由、自适应导航壳层、SSE 实时联动与拖拽导入编排
+   - 竖屏/分屏底部 Apple Books 悬浮毛玻璃胶囊导航 + 横屏极简左侧栏
+   - 独立临时夜读快捷按钮（绝不覆盖日间主题，根治 E22）
+   - 全局多文件拖拽导入（单文件损坏绝不中断其余导入，根治 E02）
+   ========================================================================== */
+
+import { api, initAuthToken, setApiErrorNotifier } from './api.js';
+import { sse } from './sse.js';
+import { bridge } from './bridge.js';
+import { iconHtml } from './icons.js';
+import {
+  store,
+  VALID_THEMES,
+  applyThemeDom,
+  updateAppSettings,
+  setLibraryViewMode,
+  setLibrarySort,
+  navigate,
+  showToast,
+  esc,
+} from './state.js';
+import { renderLibraryView, refreshLibraryData } from './views/library.js';
+import { renderDetailView } from './views/detail.js';
+import { renderUpdatesView, refreshUpdatesData } from './views/updates.js';
+import {
+  renderDiscoverView,
+  openWebVerifyDialog,
+  openOnlineMangaModal,
+  openMigrationModal,
+} from './views/discover.js';
+import { openReader, isReaderOpen } from './views/reader.js';
+import { openGlossaryDrawer } from './views/translate-overlay.js';
+import { renderSettingsView, updateDownloadsInSettings } from './views/settings.js';
+
+const NAV_ITEMS = [
+  { id: 'library', label: '书库', icon: 'library', activeIcon: 'library-fill' },
+  { id: 'updates', label: '追更', icon: 'updates', activeIcon: 'updates-fill' },
+  { id: 'discover', label: '探索', icon: 'compass', activeIcon: 'compass-fill' },
+  { id: 'settings', label: '设置', icon: 'settings', activeIcon: 'settings-fill' },
+];
+
+let renderSeq = 0;
+
+function getUnreadUpdatesTotal() {
+  return (store.updates || []).reduce((sum, g) => sum + (Number(g.unread_count) || 0), 0);
+}
+
+function renderNavigation() {
+  const activeTab = store.route === 'detail' ? (store.previousRoute || 'library') : store.route;
+  const unreadCount = getUnreadUpdatesTotal();
+  const badgeText = unreadCount > 99 ? '99+' : (unreadCount > 0 ? String(unreadCount) : '');
+
+  const sidebarLinks = document.getElementById('sidebar-links');
+  if (sidebarLinks) {
+    sidebarLinks.innerHTML = NAV_ITEMS.map((item) => {
+      const isActive = activeTab === item.id;
+      return `
+        <button type="button"
+                class="sidebar-item ${isActive ? 'active' : ''}"
+                data-nav="${item.id}"
+                role="tab"
+                aria-selected="${isActive}">
+          ${iconHtml(isActive ? item.activeIcon : item.icon)}
+          <span>${item.label}</span>
+          ${item.id === 'updates' && badgeText ? `<span class="nav-badge">${badgeText}</span>` : ''}
+        </button>
+      `;
+    }).join('');
+  }
+
+  const bottomNav = document.getElementById('bottom-nav');
+  if (bottomNav) {
+    bottomNav.innerHTML = NAV_ITEMS.map((item) => {
+      const isActive = activeTab === item.id;
+      return `
+        <button type="button"
+                class="bottom-nav-item ${isActive ? 'active' : ''}"
+                data-nav="${item.id}"
+                role="tab"
+                aria-selected="${isActive}">
+          ${iconHtml(isActive ? item.activeIcon : item.icon)}
+          <span>${item.label}</span>
+          ${item.id === 'updates' && badgeText ? `<span class="nav-badge">${badgeText}</span>` : ''}
+        </button>
+      `;
+    }).join('');
+  }
+
+  // 同步侧栏独立临时夜读开关外观
+  const nightBtn = document.getElementById('sidebar-night-toggle');
+  const nightIcon = document.getElementById('sidebar-night-icon');
+  if (nightBtn) {
+    const on = Boolean(store.appSettings.night_override);
+    nightBtn.setAttribute('aria-pressed', String(on));
+    const labelEl = nightBtn.querySelector('.night-label');
+    if (labelEl) labelEl.textContent = on ? '退出临时夜读' : '临时夜读';
+  }
+  if (nightIcon) {
+    nightIcon.innerHTML = iconHtml(store.appSettings.night_override ? 'sun' : 'moon', 'icon-sm');
+  }
+}
+
+async function renderActiveView({ skipFetch = false } = {}) {
+  const container = document.getElementById('view-root');
+  if (!container) return;
+  const seq = ++renderSeq;
+  renderNavigation();
+
+  try {
+    switch (store.route) {
+      case 'library':
+        await renderLibraryView(container, actions, { skipFetch });
+        break;
+      case 'detail':
+        await renderDetailView(container, actions, store.routeParams?.bookId);
+        break;
+      case 'updates':
+        await renderUpdatesView(container, actions, { skipFetch });
+        renderNavigation();
+        break;
+      case 'discover':
+        await renderDiscoverView(container, actions, { skipFetch });
+        break;
+      case 'settings':
+        await renderSettingsView(container, actions);
+        break;
+      default:
+        store.route = 'library';
+        await renderLibraryView(container, actions, { skipFetch });
+        break;
+    }
+  } catch (err) {
+    if (seq !== renderSeq) return;
+    container.innerHTML = `
+      <div class="diag-card is-error">
+        <div class="diag-copy">
+          <div class="diag-title">页面渲染遇到异常</div>
+          <p class="diag-msg">${esc(err?.message || '请稍后重试')}</p>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" id="view-retry-btn">重试</button>
+      </div>
+    `;
+    container.querySelector('#view-retry-btn')?.addEventListener('click', () => renderActiveView());
+  }
+}
+
+/**
+ * 顺序导入本地归档文件（E02：单本损坏绝不中断其余文件，最终汇总成功/失败明细）
+ */
+async function importFiles(files) {
+  const list = Array.from(files || []).filter(Boolean);
+  if (!list.length) return;
+
+  showToast(`开始导入 ${list.length} 个文件…`, 'info', 2200);
+  let okCount = 0;
+  const failedNames = [];
+
+  for (const file of list) {
+    try {
+      const res = await api.importFileUpload(file, { silent: true });
+      const imported = Array.isArray(res?.imported) ? res.imported.length : 1;
+      const failed = Array.isArray(res?.failed) ? res.failed.length : 0;
+      if (imported > 0) okCount += imported;
+      if (failed > 0 && imported === 0) failedNames.push(file.name || '未知文件');
+    } catch (err) {
+      failedNames.push(`${file.name || '未知文件'}（${err?.message || '导入失败'}）`);
+    }
+  }
+
+  if (okCount > 0 && failedNames.length === 0) {
+    bridge.haptic('success');
+    showToast(`成功导入 ${okCount} 本漫画`, 'success');
+  } else if (okCount > 0 && failedNames.length > 0) {
+    showToast(`已导入 ${okCount} 本；${failedNames.length} 个文件跳过：${failedNames[0]}`, 'info', 4200);
+  } else {
+    showToast(`导入失败：${failedNames[0] || '请确认为有效 CBZ/CBR/CBT/ZIP 归档'}`, 'error', 4200);
+  }
+
+  try {
+    await refreshLibraryData();
+  } catch { /* ignore */ }
+  if (store.route === 'library') {
+    await renderActiveView({ skipFetch: true });
+  }
+}
+
+async function importPaths(paths) {
+  const list = Array.from(paths || []).filter(Boolean);
+  if (!list.length) return;
+  const res = await api.importPaths(list);
+  const okCount = Array.isArray(res?.imported) ? res.imported.length : 0;
+  const failCount = Array.isArray(res?.failed) ? res.failed.length : 0;
+  if (okCount > 0) {
+    bridge.haptic('success');
+    showToast(`成功导入 ${okCount} 本漫画${failCount ? `（${failCount} 项跳过）` : ''}`, 'success');
+  } else if (failCount > 0) {
+    showToast(`导入失败 ${failCount} 项，请检查文件格式`, 'error');
+  }
+  try {
+    await refreshLibraryData();
+  } catch { /* ignore */ }
+  if (store.route === 'library') {
+    await renderActiveView({ skipFetch: true });
+  }
+}
+
+// 供所有子视图共享的能力集（彻底避免循环依赖）
+const actions = {
+  openReader(opts) {
+    return openReader(opts, actions);
+  },
+  openGlossaryDrawer(workId, workTitle, extra) {
+    return openGlossaryDrawer(workId, workTitle, extra);
+  },
+  openMigrationModal(opts) {
+    return openMigrationModal(opts);
+  },
+  openOnlineMangaModal(sourceId, mangaSummary) {
+    return openOnlineMangaModal(sourceId, mangaSummary, actions);
+  },
+  openWebVerifyDialog(diag, sourceId, onDone) {
+    return openWebVerifyDialog(diag, sourceId, onDone);
+  },
+  importFiles,
+  importPaths,
+  refreshCurrentView() {
+    return renderActiveView({ skipFetch: false });
+  },
+};
+
+function bindShellEvents() {
+  const onNavClick = (e) => {
+    const btn = e.target.closest('[data-nav]');
+    if (!btn) return;
+    const target = btn.dataset.nav;
+    bridge.haptic('light');
+    if (target === store.route) {
+      renderActiveView();
+    } else {
+      navigate(target);
+    }
+  };
+
+  document.getElementById('sidebar-links')?.addEventListener('click', onNavClick);
+  document.getElementById('bottom-nav')?.addEventListener('click', onNavClick);
+
+  document.getElementById('sidebar-night-toggle')?.addEventListener('click', async () => {
+    await updateAppSettings({ night_override: !store.appSettings.night_override });
+    bridge.haptic('light');
+    renderNavigation();
+  });
+
+  // 订阅路由与主题变更
+  store.subscribe((topic) => {
+    if (topic === 'route') {
+      renderActiveView();
+    } else if (topic === 'theme') {
+      renderNavigation();
+    }
+  });
+
+  // 全局拖拽导入 CBZ / CBR / CBT / ZIP
+  const dropOverlay = document.getElementById('dropzone-overlay');
+  const dropIcon = document.getElementById('dropzone-icon');
+  if (dropIcon) dropIcon.innerHTML = iconHtml('upload', 'icon-lg');
+
+  let dragDepth = 0;
+  const hasFiles = (e) => Array.from(e.dataTransfer?.types || []).includes('Files');
+
+  window.addEventListener('dragenter', (e) => {
+    if (isReaderOpen() || !hasFiles(e)) return;
+    e.preventDefault();
+    dragDepth += 1;
+    if (dropOverlay) dropOverlay.hidden = false;
+  });
+
+  window.addEventListener('dragover', (e) => {
+    if (isReaderOpen() || !hasFiles(e)) return;
+    e.preventDefault();
+  });
+
+  window.addEventListener('dragleave', (e) => {
+    if (!hasFiles(e)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0 && dropOverlay) dropOverlay.hidden = true;
+  });
+
+  window.addEventListener('drop', async (e) => {
+    if (isReaderOpen() || !hasFiles(e)) return;
+    e.preventDefault();
+    dragDepth = 0;
+    if (dropOverlay) dropOverlay.hidden = true;
+    const files = e.dataTransfer?.files;
+    if (files && files.length > 0) {
+      await importFiles(files);
+    }
+  });
+}
+
+function bindSseEvents() {
+  const statusEl = document.getElementById('sidebar-sse-status');
+  sse.onStatus((connected) => {
+    if (!statusEl) return;
+    statusEl.classList.toggle('is-offline', !connected);
+    const txt = statusEl.querySelector('.status-text');
+    if (txt) txt.textContent = connected ? '实时同步已连接' : '离线重连中…';
+  });
+
+  sse.on('library_changed', async () => {
+    try {
+      await refreshLibraryData();
+      if (store.route === 'library' && !isReaderOpen()) {
+        await renderActiveView({ skipFetch: true });
+      }
+    } catch { /* ignore */ }
+  });
+
+  sse.on('updates_checked', async () => {
+    try {
+      await refreshUpdatesData();
+      renderNavigation();
+      if (store.route === 'updates' && !isReaderOpen()) {
+        await renderActiveView({ skipFetch: true });
+      }
+    } catch { /* ignore */ }
+  });
+
+  sse.on('download_updated', async (payload) => {
+    if (Array.isArray(payload?.tasks)) {
+      updateDownloadsInSettings(payload.tasks);
+      return;
+    }
+    if (payload && payload.id) {
+      const idx = store.downloads.findIndex((t) => t.id === payload.id);
+      if (idx >= 0) store.downloads[idx] = { ...store.downloads[idx], ...payload };
+      else store.downloads.unshift(payload);
+      updateDownloadsInSettings(store.downloads);
+      return;
+    }
+    try {
+      const fresh = await api.getDownloads();
+      updateDownloadsInSettings(Array.isArray(fresh?.tasks) ? fresh.tasks : []);
+    } catch { /* ignore */ }
+  });
+
+  sse.connect();
+}
+
+async function hydrateAppSettings() {
+  try {
+    const [appCfg, health] = await Promise.all([
+      api.getAppSettings().catch(() => null),
+      api.getHealth().catch(() => null),
+    ]);
+    if (health) {
+      store.health = health;
+      const sub = document.getElementById('sidebar-sub');
+      if (sub && health.version) sub.textContent = `极简静读 · ${health.version}`;
+    }
+    if (appCfg && typeof appCfg === 'object') {
+      const patch = {};
+      if (appCfg.theme && VALID_THEMES.includes(appCfg.theme)) patch.theme = appCfg.theme;
+      if (typeof appCfg.night_mode_override === 'boolean') patch.night_mode_override = appCfg.night_mode_override;
+      else if (typeof appCfg.night_override === 'boolean') patch.night_override = appCfg.night_override;
+      else if (typeof appCfg.temp_night_mode === 'boolean') patch.night_override = appCfg.temp_night_mode;
+      if (appCfg.default_translate_mode) patch.default_translate_mode = appCfg.default_translate_mode;
+      if (appCfg.auto_update_interval_hours !== undefined) {
+        patch.auto_update_interval_hours = appCfg.auto_update_interval_hours;
+      } else if (appCfg.auto_update_hours !== undefined) {
+        patch.auto_update_hours = appCfg.auto_update_hours;
+      }
+      if (appCfg.library_view === 'grid' || appCfg.library_view === 'list') {
+        setLibraryViewMode(appCfg.library_view, { syncServer: false });
+      }
+      if (appCfg.library_sort) {
+        setLibrarySort(appCfg.library_sort, { syncServer: false });
+      }
+      if (Object.keys(patch).length > 0) {
+        await updateAppSettings(patch, { syncServer: false });
+      }
+    }
+  } catch {
+    // 离线容错，沿用本地偏好
+  }
+
+  // 静默拉取追更未读数角标
+  refreshUpdatesData().then(() => renderNavigation()).catch(() => {});
+}
+
+async function bootstrap() {
+  initAuthToken();
+  setApiErrorNotifier(showToast);
+  applyThemeDom();
+  bindShellEvents();
+  renderNavigation();
+  bindSseEvents();
+
+  // 先并行拉取应用设置与首屏书库，做到毫秒级呈现
+  await Promise.all([
+    hydrateAppSettings(),
+    renderActiveView(),
+  ]);
+}
+
+bootstrap();

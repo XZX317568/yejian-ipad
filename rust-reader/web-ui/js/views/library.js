@@ -1,0 +1,551 @@
+/* ==========================================================================
+   页间 v6 · 书库视图（Apple Books 级静谧陈列，彻底零物理书脊）
+   - 继续阅读 Hero 卡（仅存在已读记录时展示）
+   - 网格 / 列表切换、分类胶囊、本地搜索（IME 防护）、排序
+   - 一键导入 / 拖拽导入 CBZ/CBR/CBT/ZIP
+   - 批量选择：移动分类 / 标已读 / 软删
+   - 回收站抽屉：一键恢复 / 彻底删除
+   - 空书库 Apple Books 风格新手引导
+   ========================================================================== */
+
+import { api } from '../api.js';
+import { bridge } from '../bridge.js';
+import { iconHtml } from '../icons.js';
+import {
+  store,
+  navigate,
+  setLibraryViewMode,
+  setLibrarySort,
+  openModal,
+  closeModal,
+  showToast,
+  esc,
+  bookProgressPercent,
+  formatRelativeTime,
+} from '../state.js';
+
+let searchDebounce = null;
+let isComposing = false;
+
+export async function refreshLibraryData() {
+  const data = await api.getLibrary({
+    q: store.libraryQuery,
+    category: store.libraryCategory,
+    sort: store.librarySort,
+    includeTrash: false,
+  });
+  store.books = Array.isArray(data?.books) ? data.books : [];
+  store.categories = Array.isArray(data?.categories) ? data.categories : [];
+  store.trashCount = Number(data?.trash_count) || 0;
+  return data;
+}
+
+function pickHeroBook(books) {
+  const readBooks = books.filter((b) => Boolean(b.last_read_at) || Number(b.current_page) > 0);
+  if (!readBooks.length) return null;
+  return [...readBooks].sort((a, b) => (Number(b.last_read_at) || 0) - (Number(a.last_read_at) || 0))[0];
+}
+
+function renderCover(book, extraInner = '') {
+  const url = api.coverUrl(book.id, book.cover_url);
+  return `
+    <div class="book-cover">
+      <img src="${esc(url)}" alt="${esc(book.title)}" loading="lazy"
+           onerror="this.style.display='none';this.nextElementSibling.hidden=false;" />
+      <div class="book-cover-fallback" hidden>${esc(book.title)}</div>
+      ${extraInner}
+    </div>
+  `;
+}
+
+function renderHeroCard(book) {
+  if (!book) return '';
+  const pct = bookProgressPercent(book);
+  const pageText = book.page_count
+    ? `第 ${(Number(book.current_page) || 0) + 1} / ${book.page_count} 页 · ${pct}%`
+    : `${pct}%`;
+  const lastRead = book.last_read_at ? `上次阅读 ${formatRelativeTime(book.last_read_at)}` : '正在阅读';
+
+  return `
+    <article class="hero-resume" data-hero-open="${esc(book.id)}" tabindex="0" role="button" aria-label="继续阅读 ${esc(book.title)}">
+      <div class="hero-cover">${renderCover(book)}</div>
+      <div class="hero-meta">
+        <div class="hero-kicker">继续阅读</div>
+        <h2 class="hero-title">${esc(book.title)}</h2>
+        <div class="hero-sub">${esc(book.author || '本地藏书')} · ${esc(lastRead)}</div>
+        <div class="hero-progress-wrap">
+          <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+          <span class="hero-progress-text">${esc(pageText)}</span>
+        </div>
+      </div>
+      <div class="hero-actions">
+        <button type="button" class="btn btn-primary" data-action="hero-read" data-book-id="${esc(book.id)}">
+          ${iconHtml('book-open', 'icon-sm')}<span>继续阅读</span>
+        </button>
+        <button type="button" class="btn btn-secondary btn-sm" data-action="hero-detail" data-book-id="${esc(book.id)}">
+          <span>作品详情</span>
+        </button>
+      </div>
+    </article>
+  `;
+}
+
+function renderEmptyState(hasFilter) {
+  if (hasFilter) {
+    return `
+      <div class="empty-state">
+        <div class="empty-icon">${iconHtml('search', 'icon-lg')}</div>
+        <h2 class="empty-title">未找到匹配的漫画</h2>
+        <p class="empty-desc">尝试清空检索词或切换回「全部」分类查看书库中的所有藏书。</p>
+        <div class="empty-actions">
+          <button type="button" class="btn btn-primary" data-action="reset-filter">显示全部藏书</button>
+        </div>
+      </div>
+    `;
+  }
+  return `
+    <div class="empty-state">
+      <div class="empty-icon">${iconHtml('book-open', 'icon-lg')}</div>
+      <h2 class="empty-title">你的安静书房已就绪</h2>
+      <p class="empty-desc">支持导入本地 CBZ / CBR / CBT / ZIP 漫画归档，或前往探索中心接入 Aidoku、Mihon (Suwayomi) 与 JS 扩展源。</p>
+      <div class="empty-actions">
+        <button type="button" class="btn btn-primary" data-action="import-local">
+          ${iconHtml('upload', 'icon-sm')}<span>导入本地漫画</span>
+        </button>
+        <button type="button" class="btn btn-secondary" data-action="goto-discover">
+          ${iconHtml('compass', 'icon-sm')}<span>前往多源探索</span>
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function renderBookGrid(books) {
+  const selecting = store.librarySelectionMode;
+  return `
+    <div class="book-grid" role="list">
+      ${books.map((book) => {
+        const selected = store.selectedBookIds.has(book.id);
+        const pct = bookProgressPercent(book);
+        const badgeHtml = book.completed
+          ? `<span class="book-cover-badge is-done">已读完</span>`
+          : (pct > 0 ? `<span class="book-cover-badge">${pct}%</span>` : '');
+        const selectDot = selecting
+          ? `<span class="book-select-dot" aria-hidden="true">${selected ? iconHtml('check', 'icon-sm') : ''}</span>`
+          : '';
+        const progressBar = pct > 0 && !book.completed
+          ? `<div class="book-cover-progress"><div class="book-cover-progress-fill" style="width:${pct}%"></div></div>`
+          : '';
+        const pageMeta = book.page_count ? `${book.page_count} 页` : '';
+        return `
+          <article class="book-card ${selected ? 'is-selected' : ''}" role="listitem"
+                   data-book-card="${esc(book.id)}" tabindex="0" aria-label="${esc(book.title)}">
+            ${renderCover(book, `${selectDot}${badgeHtml}${progressBar}`)}
+            <div class="book-card-title">${esc(book.title)}</div>
+            <div class="book-card-meta">
+              <span class="book-card-author">${esc(book.author || book.category || '默认分类')}</span>
+              <span>${esc(pageMeta)}</span>
+            </div>
+          </article>
+        `;
+      }).join('')}
+    </div>
+  `;
+}
+
+function renderBookList(books) {
+  const selecting = store.librarySelectionMode;
+  return `
+    <div class="book-list" role="list">
+      ${books.map((book) => {
+        const selected = store.selectedBookIds.has(book.id);
+        const pct = bookProgressPercent(book);
+        const statusText = book.completed
+          ? '已读完'
+          : (pct > 0 ? `读至第 ${(Number(book.current_page) || 0) + 1}/${book.page_count} 页 (${pct}%)` : '未开始');
+        return `
+          <div class="book-list-row ${selected ? 'is-selected' : ''}" role="listitem" data-book-card="${esc(book.id)}">
+            ${selecting ? `<span class="badge ${selected ? 'badge-accent' : 'badge-neutral'}">${selected ? '已选' : '选择'}</span>` : ''}
+            <div class="book-list-thumb">${renderCover(book)}</div>
+            <div class="book-list-info">
+              <div class="book-list-title">${esc(book.title)}</div>
+              <div class="book-list-sub">${esc(book.author || '未知作者')} · ${esc(book.category || '默认')} · ${esc(statusText)}</div>
+            </div>
+            <div class="book-list-right">
+              ${book.favorite ? `<span class="badge badge-amber">收藏</span>` : ''}
+              <button type="button" class="btn btn-secondary btn-sm" data-action="quick-read" data-book-id="${esc(book.id)}">阅读</button>
+            </div>
+          </div>
+        `;
+      }).join('')}
+    </div>
+  `;
+}
+
+function openTrashDrawer(onChanged) {
+  openModal({
+    title: '回收站',
+    sheet: true,
+    bodyHtml: '<div id="trash-drawer-body"><div class="empty-desc">正在加载回收站…</div></div>',
+    onMount: async (panel) => {
+      const body = panel.querySelector('#trash-drawer-body');
+      const loadTrash = async () => {
+        try {
+          const data = await api.getLibrary({ includeTrash: true });
+          const all = Array.isArray(data?.books) ? data.books : [];
+          const trashed = all.filter((b) => b.removed || b.deleted || b.in_trash || b.deleted_at);
+          if (!trashed.length) {
+            body.innerHTML = `
+              <div class="empty-state" style="padding:32px 16px;">
+                <div class="empty-icon">${iconHtml('trash')}</div>
+                <div class="empty-title" style="font-size:17px;">回收站为空</div>
+                <p class="empty-desc" style="margin-bottom:0;">软删除的漫画会安全暂存在这里，可随时无损恢复。</p>
+              </div>
+            `;
+            return;
+          }
+          body.innerHTML = trashed.map((b) => `
+            <div class="trash-item" data-trash-id="${esc(b.id)}">
+              <div class="trash-item-info">
+                <div class="trash-item-title">${esc(b.title)}</div>
+                <div class="trash-item-sub">${esc(b.category || '默认')} · ${b.page_count || 0} 页</div>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" data-trash-restore="${esc(b.id)}">
+                ${iconHtml('restore', 'icon-sm')}<span>恢复</span>
+              </button>
+              <button type="button" class="btn btn-danger btn-sm" data-trash-perm="${esc(b.id)}">
+                <span>彻底删除</span>
+              </button>
+            </div>
+          `).join('');
+        } catch (err) {
+          body.innerHTML = `<div class="diag-card is-error"><div class="diag-copy"><p class="diag-msg">${esc(err.message)}</p></div></div>`;
+        }
+      };
+
+      body.addEventListener('click', async (e) => {
+        const restoreBtn = e.target.closest('[data-trash-restore]');
+        if (restoreBtn) {
+          const id = restoreBtn.getAttribute('data-trash-restore');
+          restoreBtn.disabled = true;
+          try {
+            await api.restoreBook(id);
+            bridge.haptic('light');
+            showToast('已恢复至书库', 'success');
+            await loadTrash();
+            onChanged();
+          } catch {
+            restoreBtn.disabled = false;
+          }
+          return;
+        }
+        const permBtn = e.target.closest('[data-trash-perm]');
+        if (permBtn) {
+          const id = permBtn.getAttribute('data-trash-perm');
+          if (!window.confirm('确认彻底删除此书？删除后将无法从回收站恢复。')) return;
+          permBtn.disabled = true;
+          try {
+            await api.permanentDeleteBook(id);
+            showToast('已彻底删除', 'info');
+            await loadTrash();
+            onChanged();
+          } catch {
+            permBtn.disabled = false;
+          }
+        }
+      });
+
+      await loadTrash();
+    },
+  });
+}
+
+function openBatchCategoryModal(ids, onDone) {
+  const existing = store.categories.filter(Boolean);
+  openModal({
+    title: `移动 ${ids.length} 本漫画到分类`,
+    bodyHtml: `
+      <div class="field-group">
+        <label class="field-label" for="batch-cat-input">输入新分类或选择已有分类</label>
+        <input id="batch-cat-input" class="input" type="text" placeholder="例如：连载中 / 经典收藏 / 短篇" list="batch-cat-list" />
+        <datalist id="batch-cat-list">
+          ${existing.map((c) => `<option value="${esc(c)}"></option>`).join('')}
+        </datalist>
+      </div>
+      ${existing.length ? `
+        <div class="chip-row" style="margin-top:8px;">
+          ${existing.map((c) => `<button type="button" class="chip" data-pick-cat="${esc(c)}">${esc(c)}</button>`).join('')}
+        </div>
+      ` : ''}
+    `,
+    footerHtml: `
+      <button type="button" class="btn btn-secondary" data-modal-close>取消</button>
+      <button type="button" class="btn btn-primary" id="batch-cat-confirm">确认移动</button>
+    `,
+    onMount: (panel, close) => {
+      const input = panel.querySelector('#batch-cat-input');
+      panel.addEventListener('click', (e) => {
+        const chip = e.target.closest('[data-pick-cat]');
+        if (chip) input.value = chip.getAttribute('data-pick-cat');
+      });
+      panel.querySelector('#batch-cat-confirm')?.addEventListener('click', async () => {
+        const category = (input.value || '').trim();
+        if (!category) {
+          showToast('请输入目标分类名称', 'error');
+          return;
+        }
+        for (const id of ids) {
+          await api.patchBook(id, { category }, { silent: true });
+        }
+        close();
+        showToast(`已将 ${ids.length} 本书移至「${category}」`, 'success');
+        onDone();
+      });
+    },
+  });
+}
+
+export async function renderLibraryView(container, actions, { skipFetch = false } = {}) {
+  if (!skipFetch) {
+    try {
+      await refreshLibraryData();
+    } catch {
+      // 错误已 Toast 提示
+    }
+  }
+
+  const books = store.books;
+  const hero = !store.libraryQuery && !store.libraryCategory ? pickHeroBook(books) : null;
+  const hasFilter = Boolean(store.libraryQuery || store.libraryCategory);
+  const categories = ['', ...store.categories.filter((c) => c && c !== '全部')];
+  const selecting = store.librarySelectionMode;
+  const selectedCount = store.selectedBookIds.size;
+
+  container.innerHTML = `
+    <section class="library-view">
+      <header class="page-header">
+        <div class="page-title-group">
+          <h1 class="page-title">书库</h1>
+          <p class="page-subtitle">${books.length} 本藏书${store.trashCount > 0 ? ` · 回收站 ${store.trashCount} 本` : ''}</p>
+        </div>
+        <div class="page-actions">
+          <button type="button" class="btn btn-primary" data-action="import-local">
+            ${iconHtml('upload', 'icon-sm')}<span>导入</span>
+          </button>
+          <button type="button" class="btn btn-secondary" data-action="toggle-select" aria-pressed="${selecting}">
+            <span>${selecting ? '完成' : '多选'}</span>
+          </button>
+          <button type="button" class="icon-btn filled" data-action="open-trash" aria-label="回收站" title="回收站">
+            ${iconHtml('trash')}
+            ${store.trashCount > 0 ? `<span class="badge badge-neutral" style="margin-left:4px;">${store.trashCount}</span>` : ''}
+          </button>
+        </div>
+      </header>
+
+      ${renderHeroCard(hero)}
+
+      <div class="library-toolbar">
+        <label class="search-field" aria-label="检索本地书库">
+          ${iconHtml('search', 'icon-sm')}
+          <input id="lib-search-input" type="search" value="${esc(store.libraryQuery)}"
+                 placeholder="检索书名、作者或分类…" autocomplete="off" />
+          ${store.libraryQuery ? `<button type="button" class="search-clear" data-action="clear-search" aria-label="清空">${iconHtml('close', 'icon-sm')}</button>` : ''}
+        </label>
+        <div class="library-toolbar-right">
+          <select id="lib-sort-select" class="sort-select" aria-label="排序方式">
+            <option value="recent" ${store.librarySort === 'recent' ? 'selected' : ''}>最近阅读</option>
+            <option value="updated" ${store.librarySort === 'updated' ? 'selected' : ''}>最近添加</option>
+            <option value="title" ${store.librarySort === 'title' ? 'selected' : ''}>按书名</option>
+          </select>
+          <div class="segmented" role="group" aria-label="书库显示模式">
+            <button type="button" class="segmented-item" data-view-mode="grid" aria-pressed="${store.libraryViewMode === 'grid'}" title="网格视图">
+              ${iconHtml('grid', 'icon-sm')}
+            </button>
+            <button type="button" class="segmented-item" data-view-mode="list" aria-pressed="${store.libraryViewMode === 'list'}" title="列表视图">
+              ${iconHtml('list', 'icon-sm')}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      ${categories.length > 1 ? `
+        <div class="chip-row library-categories" role="tablist" aria-label="分类筛选">
+          ${categories.map((cat) => `
+            <button type="button" class="chip ${store.libraryCategory === cat ? 'active' : ''}"
+                    aria-pressed="${store.libraryCategory === cat}" data-category="${esc(cat)}">
+              ${esc(cat || '全部')}
+            </button>
+          `).join('')}
+        </div>
+      ` : ''}
+
+      ${selecting ? `
+        <div class="batch-bar">
+          <div class="batch-count">已选 ${selectedCount} 本</div>
+          <div class="batch-actions">
+            <button type="button" class="btn btn-secondary btn-sm" data-batch="select-all">全选</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-batch="move" ${selectedCount ? '' : 'disabled'}>移动分类</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-batch="mark-read" ${selectedCount ? '' : 'disabled'}>标为已读</button>
+            <button type="button" class="btn btn-danger btn-sm" data-batch="delete" ${selectedCount ? '' : 'disabled'}>移入回收站</button>
+          </div>
+        </div>
+      ` : ''}
+
+      ${books.length === 0
+        ? renderEmptyState(hasFilter)
+        : (store.libraryViewMode === 'list' ? renderBookList(books) : renderBookGrid(books))}
+    </section>
+  `;
+
+  // ── 绑定搜索（带中文 IME 防护 E18） ──
+  const searchInput = container.querySelector('#lib-search-input');
+  if (searchInput) {
+    searchInput.addEventListener('compositionstart', () => { isComposing = true; });
+    searchInput.addEventListener('compositionend', () => {
+      isComposing = false;
+      scheduleSearch(searchInput.value);
+    });
+    searchInput.addEventListener('input', () => {
+      if (isComposing) return;
+      scheduleSearch(searchInput.value);
+    });
+  }
+
+  function scheduleSearch(val) {
+    clearTimeout(searchDebounce);
+    searchDebounce = setTimeout(async () => {
+      store.libraryQuery = val.trim();
+      await renderLibraryView(container, actions);
+      const nextInput = container.querySelector('#lib-search-input');
+      if (nextInput) {
+        nextInput.focus();
+        nextInput.setSelectionRange(nextInput.value.length, nextInput.value.length);
+      }
+    }, 240);
+  }
+
+  container.querySelector('#lib-sort-select')?.addEventListener('change', (e) => {
+    setLibrarySort(e.target.value);
+    renderLibraryView(container, actions);
+  });
+
+  // ── 事件委托 ──
+  container.onclick = async (e) => {
+    const viewBtn = e.target.closest('[data-view-mode]');
+    if (viewBtn) {
+      setLibraryViewMode(viewBtn.getAttribute('data-view-mode'));
+      renderLibraryView(container, actions, { skipFetch: true });
+      return;
+    }
+
+    const catBtn = e.target.closest('[data-category]');
+    if (catBtn) {
+      store.libraryCategory = catBtn.getAttribute('data-category') || '';
+      renderLibraryView(container, actions);
+      return;
+    }
+
+    const actionEl = e.target.closest('[data-action]');
+    if (actionEl) {
+      e.stopPropagation();
+      const act = actionEl.getAttribute('data-action');
+      const bookId = actionEl.getAttribute('data-book-id');
+      if (act === 'import-local') {
+        const picked = await bridge.pickFiles('archives', { multiple: true });
+        if (picked?.kind === 'paths' && picked.paths.length) {
+          await actions.importPaths(picked.paths);
+        } else if (picked?.kind === 'files' && picked.files.length) {
+          await actions.importFiles(picked.files);
+        }
+        return;
+      }
+      if (act === 'goto-discover') {
+        navigate('discover');
+        return;
+      }
+      if (act === 'reset-filter' || act === 'clear-search') {
+        store.libraryQuery = '';
+        if (act === 'reset-filter') store.libraryCategory = '';
+        renderLibraryView(container, actions);
+        return;
+      }
+      if (act === 'toggle-select') {
+        store.librarySelectionMode = !store.librarySelectionMode;
+        if (!store.librarySelectionMode) store.selectedBookIds.clear();
+        renderLibraryView(container, actions, { skipFetch: true });
+        return;
+      }
+      if (act === 'open-trash') {
+        openTrashDrawer(() => renderLibraryView(container, actions));
+        return;
+      }
+      if (act === 'hero-read' || act === 'quick-read') {
+        const b = store.books.find((x) => x.id === bookId);
+        actions.openReader({ bookId, title: b?.title || '' });
+        return;
+      }
+      if (act === 'hero-detail') {
+        navigate('detail', { bookId });
+        return;
+      }
+    }
+
+    const batchBtn = e.target.closest('[data-batch]');
+    if (batchBtn) {
+      const cmd = batchBtn.getAttribute('data-batch');
+      const ids = Array.from(store.selectedBookIds);
+      if (cmd === 'select-all') {
+        if (ids.length === books.length) store.selectedBookIds.clear();
+        else books.forEach((b) => store.selectedBookIds.add(b.id));
+        renderLibraryView(container, actions, { skipFetch: true });
+        return;
+      }
+      if (!ids.length) return;
+      if (cmd === 'move') {
+        openBatchCategoryModal(ids, () => {
+          store.selectedBookIds.clear();
+          store.librarySelectionMode = false;
+          renderLibraryView(container, actions);
+        });
+      } else if (cmd === 'mark-read') {
+        for (const id of ids) {
+          await api.patchBook(id, { mark_read: true }, { silent: true });
+        }
+        showToast(`已标记 ${ids.length} 本为已读`, 'success');
+        store.selectedBookIds.clear();
+        store.librarySelectionMode = false;
+        renderLibraryView(container, actions);
+      } else if (cmd === 'delete') {
+        for (const id of ids) {
+          await api.softDeleteBook(id, { silent: true });
+        }
+        showToast(`已将 ${ids.length} 本移入回收站`, 'info');
+        store.selectedBookIds.clear();
+        store.librarySelectionMode = false;
+        renderLibraryView(container, actions);
+      }
+      return;
+    }
+
+    const heroEl = e.target.closest('[data-hero-open]');
+    if (heroEl) {
+      const bookId = heroEl.getAttribute('data-hero-open');
+      const b = store.books.find((x) => x.id === bookId);
+      actions.openReader({ bookId, title: b?.title || '' });
+      return;
+    }
+
+    const card = e.target.closest('[data-book-card]');
+    if (card) {
+      const bookId = card.getAttribute('data-book-card');
+      if (store.librarySelectionMode) {
+        if (store.selectedBookIds.has(bookId)) store.selectedBookIds.delete(bookId);
+        else store.selectedBookIds.add(bookId);
+        bridge.haptic('light');
+        renderLibraryView(container, actions, { skipFetch: true });
+      } else {
+        navigate('detail', { bookId });
+      }
+    }
+  };
+}

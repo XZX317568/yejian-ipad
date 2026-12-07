@@ -1,0 +1,293 @@
+/* ==========================================================================
+   页间 v6 · Apple Books 级极简设计令牌 (Tokens)
+   - 彻底零物理书脊、零 3D 书架、零木纹与霓虹光晕
+   - 4 套护眼主题：pure_white / warm_paper / soft_gray / oled_black
+   - 独立「临时夜读」开关（data-night-override="1"），绝不覆盖原日间主题（E22）
+   ========================================================================== */
+
+:root {
+  color-scheme: light;
+
+  /* ── 表面与纸张画布（默认：纯净白 pure_white） ── */
+  --bg: #FFFFFF;
+  --bg-secondary: #F5F5F7;
+  --bg-tertiary: #EAEAEF;
+  --bg-elevated: #FFFFFF;
+  --bg-grouped: #F2F2F7;
+  --bg-reader: #FAFAFC;
+
+  /* ── iPadOS 悬浮毛玻璃层 ── */
+  --glass: rgba(255, 255, 255, 0.80);
+  --glass-thick: rgba(255, 255, 255, 0.92);
+  --glass-thin: rgba(255, 255, 255, 0.66);
+  --glass-border: rgba(0, 0, 0, 0.08);
+  --glass-highlight: rgba(255, 255, 255, 0.82);
+  --scrim: rgba(0, 0, 0, 0.30);
+
+  /* ── 文字层级（严格满足 WCAG AA ≥ 4.5:1） ── */
+  --ink: #1C1C1E;
+  --ink-2: #5C5C62;
+  --ink-3: #86868B;
+  --ink-inverted: #FFFFFF;
+
+  /* ── 线条与柔和填充 ── */
+  --sep: rgba(0, 0, 0, 0.08);
+  --sep-strong: rgba(0, 0, 0, 0.14);
+  --fill: rgba(120, 120, 128, 0.09);
+  --fill-2: rgba(120, 120, 128, 0.15);
+  --fill-3: rgba(120, 120, 128, 0.22);
+
+  /* ── 克制强调色（iOS System Blue + Apple Books 墨黑主按钮） ── */
+  --accent: #007AFF;
+  --accent-text: #0066CC;
+  --accent-hover: #0062CC;
+  --accent-soft: rgba(0, 122, 255, 0.11);
+  --accent-ink: #FFFFFF;
+
+  --cta-bg: #1C1C1E;
+  --cta-hover: #323236;
+  --cta-ink: #FFFFFF;
+
+  --green: #1E8738;
+  --green-soft: rgba(52, 199, 89, 0.14);
+  --amber: #B25000;
+  --amber-soft: rgba(255, 149, 0, 0.14);
+  --red: #D70015;
+  --red-soft: rgba(255, 59, 48, 0.12);
+  --purple: #6E42C1;
+  --purple-soft: rgba(110, 66, 193, 0.12);
+
+  /* ── 封面轻柔实体投影（平面精致，零 3D 厚度） ── */
+  --shadow-cover: 0 1px 2px rgba(0, 0, 0, 0.07), 0 6px 16px rgba(0, 0, 0, 0.09);
+  --shadow-cover-hover: 0 2px 6px rgba(0, 0, 0, 0.09), 0 12px 26px rgba(0, 0, 0, 0.13);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.04), 0 4px 14px rgba(0, 0, 0, 0.05);
+  --shadow-float: 0 2px 10px rgba(0, 0, 0, 0.06), 0 12px 32px rgba(0, 0, 0, 0.11);
+  --shadow-sheet: 0 10px 32px rgba(0, 0, 0, 0.16), 0 24px 64px rgba(0, 0, 0, 0.18);
+  --cover-rim: rgba(0, 0, 0, 0.07);
+
+  /* ── 字体栈（优先 iPadOS 原生 SF Pro + PingFang SC） ── */
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display",
+    "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display",
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* ── 字阶与光学字距 ── */
+  --text-large-title: 32px;
+  --text-title-1: 26px;
+  --text-title-2: 21px;
+  --text-title-3: 18px;
+  --text-headline: 16px;
+  --text-body: 15px;
+  --text-subhead: 14px;
+  --text-footnote: 13px;
+  --text-caption: 12px;
+  --text-micro: 11px;
+
+  --track-display: -0.024em;
+  --track-title: -0.016em;
+  --track-body: 0em;
+  --track-caption: 0.008em;
+
+  /* ── 间距尺度 ── */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+  --sp-10: 40px;
+  --sp-12: 48px;
+
+  /* ── 圆角体系 ── */
+  --r-cover: 8px;
+  --r-cover-lg: 10px;
+  --r-sm: 8px;
+  --r-md: 12px;
+  --r-lg: 16px;
+  --r-xl: 22px;
+  --r-pill: 9999px;
+
+  /* ── 流畅克制曲线（Apple 临界阻尼弹簧近似） ── */
+  --ease-apple: cubic-bezier(0.25, 1, 0.5, 1);
+  --ease-spring: cubic-bezier(0.22, 1.08, 0.36, 1);
+  --t-fast: 130ms;
+  --t-base: 240ms;
+  --t-slow: 340ms;
+
+  /* ── 布局与安全区参数 ── */
+  --sidebar-w: 220px;
+  --content-max: 1120px;
+  --page-pad-x: 28px;
+  --touch-min: 44px;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --bottom-nav-clearance: calc(92px + var(--safe-bottom));
+
+  /* ── Z-Index 层级栈 ── */
+  --z-base: 1;
+  --z-sticky: 20;
+  --z-nav: 40;
+  --z-reader: 60;
+  --z-reader-hud: 75;
+  --z-reader-pop: 85;
+  --z-modal: 110;
+  --z-dropzone: 130;
+  --z-toast: 150;
+}
+
+/* ── 主题 2：暖纸白 warm_paper（长时静读黄金纸色） ── */
+:root[data-theme="warm_paper"] {
+  color-scheme: light;
+  --bg: #FAF7F2;
+  --bg-secondary: #F2ECE1;
+  --bg-tertiary: #E7DFD2;
+  --bg-elevated: #FFFDF9;
+  --bg-grouped: #F3EDE2;
+  --bg-reader: #F7F2E8;
+
+  --glass: rgba(250, 247, 242, 0.84);
+  --glass-thick: rgba(252, 249, 244, 0.94);
+  --glass-thin: rgba(250, 247, 242, 0.70);
+  --glass-border: rgba(68, 52, 34, 0.09);
+  --glass-highlight: rgba(255, 253, 249, 0.85);
+
+  --ink: #2C2621;
+  --ink-2: #655B51;
+  --ink-3: #8F8478;
+
+  --sep: rgba(68, 52, 34, 0.09);
+  --sep-strong: rgba(68, 52, 34, 0.16);
+  --fill: rgba(112, 92, 70, 0.09);
+  --fill-2: rgba(112, 92, 70, 0.15);
+  --fill-3: rgba(112, 92, 70, 0.22);
+
+  --accent: #A85B18;
+  --accent-text: #944D10;
+  --accent-hover: #8C470E;
+  --accent-soft: rgba(168, 91, 24, 0.12);
+
+  --cta-bg: #2C2621;
+  --cta-hover: #423932;
+  --cta-ink: #FAF7F2;
+
+  --cover-rim: rgba(68, 52, 34, 0.10);
+}
+
+/* ── 主题 3：柔灰 soft_gray（阴天低眩光灰调） ── */
+:root[data-theme="soft_gray"] {
+  color-scheme: light;
+  --bg: #F2F2F5;
+  --bg-secondary: #E8E8ED;
+  --bg-tertiary: #DCDCE2;
+  --bg-elevated: #F8F8FA;
+  --bg-grouped: #E9E9EE;
+  --bg-reader: #ECECF0;
+
+  --glass: rgba(242, 242, 245, 0.84);
+  --glass-thick: rgba(246, 246, 249, 0.94);
+  --glass-thin: rgba(242, 242, 245, 0.70);
+  --glass-border: rgba(0, 0, 0, 0.09);
+  --glass-highlight: rgba(255, 255, 255, 0.75);
+
+  --ink: #1F1F24;
+  --ink-2: #585860;
+  --ink-3: #82828B;
+
+  --cta-bg: #24242A;
+  --cta-hover: #3A3A44;
+  --cta-ink: #FFFFFF;
+}
+
+/* ── 主题 4：真 OLED 纯黑 oled_black + 独立「临时夜读」覆盖（根治 E22） ── */
+:root[data-theme="oled_black"],
+:root[data-night-override="1"] {
+  color-scheme: dark;
+  --bg: #000000;
+  --bg-secondary: #141416;
+  --bg-tertiary: #222226;
+  --bg-elevated: #18181B;
+  --bg-grouped: #141416;
+  --bg-reader: #000000;
+
+  --glass: rgba(24, 24, 28, 0.82);
+  --glass-thick: rgba(28, 28, 32, 0.93);
+  --glass-thin: rgba(24, 24, 28, 0.68);
+  --glass-border: rgba(255, 255, 255, 0.12);
+  --glass-highlight: rgba(255, 255, 255, 0.08);
+  --scrim: rgba(0, 0, 0, 0.62);
+
+  --ink: #EBEBF0;
+  --ink-2: #AEAEB2;
+  --ink-3: #84848A;
+  --ink-inverted: #141416;
+
+  --sep: rgba(255, 255, 255, 0.11);
+  --sep-strong: rgba(255, 255, 255, 0.18);
+  --fill: rgba(140, 140, 152, 0.22);
+  --fill-2: rgba(140, 140, 152, 0.32);
+  --fill-3: rgba(140, 140, 152, 0.42);
+
+  --accent: #0A84FF;
+  --accent-text: #4DA3FF;
+  --accent-hover: #3399FF;
+  --accent-soft: rgba(10, 132, 255, 0.20);
+  --accent-ink: #FFFFFF;
+
+  --cta-bg: #F2F2F7;
+  --cta-hover: #DCDCE2;
+  --cta-ink: #121214;
+
+  --green: #30D158;
+  --green-soft: rgba(48, 209, 88, 0.18);
+  --amber: #FF9F0A;
+  --amber-soft: rgba(255, 159, 10, 0.18);
+  --red: #FF453A;
+  --red-soft: rgba(255, 69, 58, 0.18);
+  --purple: #BF5AF2;
+  --purple-soft: rgba(191, 90, 242, 0.18);
+
+  --shadow-cover: 0 2px 6px rgba(0, 0, 0, 0.50), 0 10px 24px rgba(0, 0, 0, 0.56);
+  --shadow-cover-hover: 0 4px 12px rgba(0, 0, 0, 0.56), 0 16px 34px rgba(0, 0, 0, 0.64);
+  --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.40), 0 6px 18px rgba(0, 0, 0, 0.36);
+  --shadow-float: 0 2px 12px rgba(0, 0, 0, 0.48), 0 14px 36px rgba(0, 0, 0, 0.56);
+  --shadow-sheet: 0 12px 40px rgba(0, 0, 0, 0.65), 0 28px 72px rgba(0, 0, 0, 0.72);
+  --cover-rim: rgba(255, 255, 255, 0.14);
+}
+
+/* ── 响应式边距（820 竖屏 & 375 1/3 分屏） ── */
+@media (max-width: 899px) {
+  :root {
+    --page-pad-x: 20px;
+  }
+}
+
+@media (max-width: 480px) {
+  :root {
+    --page-pad-x: 14px;
+    --text-large-title: 26px;
+    --text-title-1: 22px;
+    --text-title-2: 19px;
+  }
+}
+
+/* ── 无障碍：减弱透明度 ── */
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --glass: var(--bg-elevated);
+    --glass-thick: var(--bg-elevated);
+    --glass-thin: var(--bg-secondary);
+  }
+}
+
+/* ── 无障碍：减弱动态效果 ── */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --t-fast: 1ms;
+    --t-base: 1ms;
+    --t-slow: 1ms;
+  }
+}

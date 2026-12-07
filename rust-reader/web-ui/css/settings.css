@@ -1,0 +1,271 @@
+/* ==========================================================================
+   页间 v6 · 设置中心（iOS 分组列表、4套主题预览、AI翻译配置、下载队列、存储柱状条）
+   ========================================================================== */
+
+.settings-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-6);
+}
+
+.settings-group {
+  background: var(--bg-elevated);
+  border: 1px solid var(--sep);
+  border-radius: var(--r-xl);
+  padding: var(--sp-5);
+  box-shadow: var(--shadow-card);
+}
+
+.settings-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  margin-bottom: var(--sp-4);
+  flex-wrap: wrap;
+}
+
+.settings-group-title {
+  margin: 0;
+  font-size: var(--text-title-3);
+  font-weight: 700;
+  letter-spacing: var(--track-title);
+}
+
+.settings-group-desc {
+  margin: 4px 0 0;
+  font-size: var(--text-footnote);
+  color: var(--ink-2);
+}
+
+.settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-4);
+  padding: 12px 0;
+  border-bottom: 1px solid var(--sep);
+}
+
+.settings-row:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.settings-row-copy {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.settings-row-title {
+  font-size: var(--text-subhead);
+  font-weight: 600;
+}
+
+.settings-row-sub {
+  font-size: var(--text-caption);
+  color: var(--ink-2);
+  margin-top: 2px;
+}
+
+/* ── 4 套主题即时预览卡 ── */
+.theme-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--sp-3);
+  margin-bottom: var(--sp-4);
+}
+
+@media (max-width: 640px) {
+  .theme-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.theme-swatch {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 14px;
+  border-radius: var(--r-lg);
+  border: 2px solid var(--sep);
+  min-height: 92px;
+  text-align: left;
+  transition: transform var(--t-fast) var(--ease-apple),
+              border-color var(--t-fast) var(--ease-apple);
+}
+
+.theme-swatch:active {
+  transform: scale(0.97);
+}
+
+.theme-swatch.active {
+  border-color: var(--accent);
+}
+
+.theme-swatch-pure { background: #FFFFFF; color: #1C1C1E; }
+.theme-swatch-warm { background: #FAF7F2; color: #2C2621; }
+.theme-swatch-gray { background: #F2F2F5; color: #1F1F24; }
+.theme-swatch-oled { background: #000000; color: #EBEBF0; }
+
+.theme-swatch-name {
+  font-size: var(--text-subhead);
+  font-weight: 700;
+}
+
+.theme-swatch-sample {
+  font-size: var(--text-caption);
+  opacity: 0.72;
+}
+
+/* ── AI 翻译两列响应式表单 ── */
+.form-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-3);
+}
+
+@media (max-width: 640px) {
+  .form-grid-2 {
+    grid-template-columns: 1fr;
+  }
+}
+
+.template-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-4);
+}
+
+.stats-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: var(--sp-2);
+  margin-top: var(--sp-4);
+}
+
+.stat-pill-card {
+  padding: 12px;
+  border-radius: var(--r-md);
+  background: var(--bg-secondary);
+}
+
+.stat-pill-val {
+  font-size: var(--text-title-3);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.stat-pill-label {
+  font-size: var(--text-caption);
+  color: var(--ink-2);
+  margin-top: 2px;
+}
+
+/* ── 存储空间 5 段明细柱状条（根治 E14） ── */
+.storage-bar {
+  display: flex;
+  width: 100%;
+  height: 14px;
+  border-radius: var(--r-pill);
+  overflow: hidden;
+  background: var(--fill-2);
+  margin: var(--sp-3) 0 var(--sp-4);
+  gap: 2px;
+}
+
+.storage-seg {
+  height: 100%;
+  min-width: 0;
+  transition: width var(--t-base) var(--ease-apple);
+}
+
+.seg-archives { background: #007AFF; }
+.seg-downloads { background: #34C759; }
+.seg-covers { background: #AF52DE; }
+.seg-cache { background: #FF9500; }
+.seg-translate { background: #5AC8FA; }
+
+.storage-legend {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px 14px;
+  margin-bottom: var(--sp-4);
+}
+
+.storage-legend-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-footnote);
+}
+
+.legend-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+/* ── 下载队列行 ── */
+.download-task-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--r-md);
+  background: var(--bg-secondary);
+  margin-bottom: 10px;
+}
+
+.download-task-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.download-task-title {
+  font-size: var(--text-subhead);
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1 1 180px;
+}
+
+.download-task-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* ── 健康与局域网信息块 ── */
+.health-kv {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 10px;
+}
+
+.health-cell {
+  padding: 12px;
+  border-radius: var(--r-md);
+  background: var(--bg-secondary);
+}
+
+.health-k {
+  font-size: var(--text-caption);
+  color: var(--ink-3);
+}
+
+.health-v {
+  font-size: var(--text-subhead);
+  font-weight: 600;
+  margin-top: 3px;
+  word-break: break-all;
+}

@@ -1,0 +1,964 @@
+/* ==========================================================================
+   页间 v6 · 沉浸式 AI 多模态漫画翻译无损叠层 + 跨页术语表
+   - 原图 / 译文 / 双语 三态切换（原图永不被改写）
+   - 按 box_2d [ymin, xmin, ymax, xmax] (0..1000) 在等比容器上精准渲染气泡
+   - 支持日漫竖排 (writing-mode: vertical-rl) 与横排自适应字号
+   - 双语悬浮对照卡：原文 / 译文 / 注释 / 内联编辑持久保存 / 锁定到术语表
+   - 单页强制重译、整章静默预译、跨页术语表可视化管理
+   ========================================================================== */
+
+import { api } from '../api.js';
+import { bridge } from '../bridge.js';
+import { iconHtml } from '../icons.js';
+import {
+  store,
+  openModal,
+  showToast,
+  esc,
+  navigate,
+} from '../state.js';
+
+const KIND_LABELS = {
+  dialogue: '对白',
+  thought: '独白',
+  narration: '旁白',
+  sfx: '拟声词',
+  sign: '招牌/标识',
+};
+
+function normalizeGlossaryList(res) {
+  if (Array.isArray(res)) return res;
+  if (Array.isArray(res?.entries)) return res.entries;
+  if (Array.isArray(res?.glossary)) return res.glossary;
+  return [];
+}
+
+function sanitizeColor(color, fallback) {
+  if (typeof color !== 'string') return fallback;
+  const trimmed = color.trim();
+  if (/^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(trimmed)) return trimmed;
+  if (/^rgba?\(\s*\d+\s*,\s*\d+\s*,\s*\d+(?:\s*,\s*[\d.]+)?\s*\)$/i.test(trimmed)) return trimmed;
+  return fallback;
+}
+
+function hexToSoftRgba(color, alpha = 0.94) {
+  const c = sanitizeColor(color, '#FFFFFF');
+  if (!c.startsWith('#')) return c;
+  let hex = c.slice(1);
+  if (hex.length === 3) {
+    hex = hex.split('').map((ch) => ch + ch).join('');
+  }
+  if (hex.length !== 6) return c;
+  const r = parseInt(hex.slice(0, 2), 16);
+  const g = parseInt(hex.slice(2, 4), 16);
+  const b = parseInt(hex.slice(4, 6), 16);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+function computeBubbleFontSize(text, boxW, boxH, isVertical) {
+  const str = String(text || '').trim();
+  const len = Math.max(1, str.length);
+  const innerW = Math.max(14, boxW - 8);
+  const innerH = Math.max(14, boxH - 8);
+  const area = innerW * innerH;
+  // 汉字及全角标点近似方块，留 1.48 行高与字距余量
+  let size = Math.sqrt(area / (len * 1.48));
+  const shortSide = Math.min(innerW, innerH);
+  if (isVertical) {
+    size = Math.min(size, innerW * 0.72);
+  } else {
+    size = Math.min(size, innerH * 0.72);
+  }
+  size = Math.min(size, shortSide * 0.78);
+  return Math.max(9.5, Math.min(22, Math.round(size * 10) / 10));
+}
+
+function fitBubbleElement(el, text, isVertical) {
+  const rect = el.getBoundingClientRect();
+  if (rect.width < 6 || rect.height < 6) return;
+  let fontSize = computeBubbleFontSize(text, rect.width, rect.height, isVertical);
+  el.style.fontSize = `${fontSize}px`;
+
+  const textEl = el.querySelector('.translate-bubble-text');
+  if (!textEl) return;
+
+  // 微调防止极端长译文截断
+  let guard = 0;
+  while (guard < 8 && fontSize > 8.5) {
+    const overflowH = textEl.scrollHeight > el.clientHeight + 2;
+    const overflowW = textEl.scrollWidth > el.clientWidth + 2;
+    if (!overflowH && !overflowW) break;
+    fontSize = Math.max(8.5, Math.round((fontSize - 1.2) * 10) / 10);
+    el.style.fontSize = `${fontSize}px`;
+    guard += 1;
+  }
+}
+
+/**
+ * 独立「本书术语表」抽屉（详情页与阅读器共用）
+ */
+export async function openGlossaryDrawer(workId, workTitle = '', { suggestedEntries = [], onChanged = null } = {}) {
+  const safeWorkId = String(workId || 'default');
+  let entries = [];
+  try {
+    const res = await api.getGlossary(safeWorkId);
+    entries = normalizeGlossaryList(res).map((e) => ({
+      source: String(e.source || ''),
+      target: String(e.target || ''),
+      note: String(e.note || ''),
+      locked: Boolean(e.locked),
+    }));
+  } catch {
+    entries = [];
+  }
+
+  const renderBody = (panel, close) => {
+    const body = panel.querySelector('.modal-body');
+    if (!body) return;
+
+    const pendingSuggestions = (suggestedEntries || []).filter(
+      (s) => s?.source && !entries.some((e) => e.source.trim() === String(s.source).trim()),
+    );
+
+    body.innerHTML = `
+      <p class="text-muted" style="margin:0 0 12px;font-size:13px;">
+        作品 <strong>${esc(workTitle || safeWorkId)}</strong> 的跨页语境术语表。开启「锁定」后，大模型翻译后续页时会优先严格遵循你的译法。
+      </p>
+
+      ${pendingSuggestions.length ? `
+        <div style="margin-bottom:14px;padding:12px;border-radius:var(--r-md);background:var(--bg-secondary);">
+          <div style="font-size:12px;font-weight:700;margin-bottom:8px;color:var(--ink-2);">AI 建议加入的新术语</div>
+          <div class="chip-row">
+            ${pendingSuggestions.map((s, idx) => `
+              <button type="button" class="chip" data-adopt-suggest="${idx}">
+                <span>${esc(s.source)} → ${esc(s.target)}</span>
+                ${iconHtml('plus', 'icon-sm')}
+              </button>
+            `).join('')}
+          </div>
+        </div>
+      ` : ''}
+
+      <div style="padding:12px;border-radius:var(--r-md);background:var(--bg-secondary);margin-bottom:14px;">
+        <div style="font-size:12px;font-weight:700;margin-bottom:8px;color:var(--ink-2);">新增术语</div>
+        <div class="form-grid-2" style="margin-bottom:8px;">
+          <input id="gl-new-src" class="input" type="text" placeholder="原文（如 煉獄杏寿郎 / Gear 5）" />
+          <input id="gl-new-dst" class="input" type="text" placeholder="译文（如 炼狱杏寿郎 / 五档）" />
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <input id="gl-new-note" class="input" type="text" style="flex:1 1 180px;" placeholder="语境备注（角色身份/敬语习惯，可选）" />
+          <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:600;white-space:nowrap;">
+            <input id="gl-new-locked" type="checkbox" checked /> 锁定
+          </label>
+          <button type="button" class="btn btn-primary btn-sm" id="gl-add-btn">
+            ${iconHtml('plus', 'icon-sm')}<span>添加</span>
+          </button>
+        </div>
+      </div>
+
+      <div id="gl-list">
+        ${entries.length === 0 ? `
+          <div class="empty-state" style="padding:28px 12px;">
+            <p class="empty-desc" style="margin:0;">暂无术语条目。添加人名、地名或专有招式后，跨页翻译会自动保持一致。</p>
+          </div>
+        ` : entries.map((item, idx) => `
+          <div class="glossary-row" data-gl-idx="${idx}">
+            <div style="display:flex;flex-direction:column;gap:6px;min-width:0;">
+              <input class="input" data-gl-field="source" value="${esc(item.source)}" placeholder="原文" style="min-height:38px;padding:6px 10px;" />
+              <input class="input" data-gl-field="note" value="${esc(item.note)}" placeholder="语境备注（可选）" style="min-height:34px;padding:5px 10px;font-size:12px;" />
+            </div>
+            <div style="display:flex;flex-direction:column;gap:6px;min-width:0;">
+              <input class="input" data-gl-field="target" value="${esc(item.target)}" placeholder="译文" style="min-height:38px;padding:6px 10px;" />
+              <div style="font-size:11px;color:${item.locked ? 'var(--accent-text)' : 'var(--ink-3)'};font-weight:600;">
+                ${item.locked ? '已锁定 · 强制一致' : '未锁定 · 供参考'}
+              </div>
+            </div>
+            <div style="display:flex;gap:4px;align-items:center;">
+              <button type="button" class="icon-btn" data-gl-toggle-lock="${idx}" title="${item.locked ? '取消锁定' : '锁定译法'}">
+                ${iconHtml(item.locked ? 'lock' : 'unlock', 'icon-sm')}
+              </button>
+              <button type="button" class="icon-btn" data-gl-del="${idx}" title="删除条目" style="color:var(--red);">
+                ${iconHtml('trash', 'icon-sm')}
+              </button>
+            </div>
+          </div>
+        `).join('')}
+      </div>
+    `;
+
+    body.querySelectorAll('[data-adopt-suggest]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const s = pendingSuggestions[Number(btn.dataset.adoptSuggest)];
+        if (!s) return;
+        entries.unshift({
+          source: String(s.source || ''),
+          target: String(s.target || ''),
+          note: String(s.note || ''),
+          locked: true,
+        });
+        renderBody(panel, close);
+      });
+    });
+
+    body.querySelector('#gl-add-btn')?.addEventListener('click', () => {
+      const source = body.querySelector('#gl-new-src').value.trim();
+      const target = body.querySelector('#gl-new-dst').value.trim();
+      const note = body.querySelector('#gl-new-note').value.trim();
+      const locked = body.querySelector('#gl-new-locked').checked;
+      if (!source || !target) {
+        showToast('请同时填写原文与译文', 'error');
+        return;
+      }
+      const existingIdx = entries.findIndex((e) => e.source.trim() === source);
+      if (existingIdx >= 0) {
+        entries[existingIdx] = { source, target, note, locked };
+      } else {
+        entries.unshift({ source, target, note, locked });
+      }
+      bridge.haptic('light');
+      renderBody(panel, close);
+    });
+
+    body.querySelectorAll('.glossary-row').forEach((row) => {
+      const idx = Number(row.dataset.glIdx);
+      row.querySelectorAll('[data-gl-field]').forEach((input) => {
+        input.addEventListener('input', () => {
+          if (entries[idx]) entries[idx][input.dataset.glField] = input.value;
+        });
+      });
+    });
+
+    body.querySelectorAll('[data-gl-toggle-lock]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.glToggleLock);
+        if (!entries[idx]) return;
+        entries[idx].locked = !entries[idx].locked;
+        renderBody(panel, close);
+      });
+    });
+
+    body.querySelectorAll('[data-gl-del]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.glDel);
+        entries.splice(idx, 1);
+        renderBody(panel, close);
+      });
+    });
+  };
+
+  openModal({
+    title: '本书术语表（Glossary）',
+    sheet: true,
+    wide: true,
+    bodyHtml: '<div class="empty-state"><div class="spinner"></div></div>',
+    footerHtml: `
+      <button type="button" class="btn btn-secondary" data-modal-close>取消</button>
+      <button type="button" class="btn btn-primary" id="gl-save-btn">保存术语表</button>
+    `,
+    onMount: (panel, close) => {
+      renderBody(panel, close);
+      panel.querySelector('#gl-save-btn')?.addEventListener('click', async () => {
+        const cleaned = entries
+          .map((e) => ({
+            source: String(e.source || '').trim(),
+            target: String(e.target || '').trim(),
+            note: String(e.note || '').trim(),
+            locked: Boolean(e.locked),
+          }))
+          .filter((e) => e.source && e.target);
+        await api.putGlossary(safeWorkId, cleaned);
+        bridge.haptic('success');
+        showToast(`已保存 ${cleaned.length} 条术语`, 'success');
+        close();
+        if (onChanged) onChanged(cleaned);
+      });
+    },
+  });
+}
+
+/**
+ * 创建绑定于当前阅读器会话的 AI 翻译叠层控制器
+ */
+export function createTranslateController(ctx) {
+  const validModes = ['original', 'translated', 'bilingual'];
+  const defaultMode = validModes.includes(store.appSettings.default_translate_mode)
+    ? store.appSettings.default_translate_mode
+    : 'original';
+
+  const state = {
+    mode: defaultMode,
+    cache: new Map(),      // pageIndex -> PageTranslationResult
+    inflight: new Map(),   // pageIndex -> Promise
+    errors: new Map(),     // pageIndex -> string
+    selected: null,        // { pageIndex, bubbleId } | null
+    editing: false,
+    lastPrefetchedPage: -1,
+    destroyed: false,
+    resizeObservers: new Map(), // frameEl -> ResizeObserver
+  };
+
+  function getMode() {
+    return state.mode;
+  }
+
+  function setMode(nextMode) {
+    if (!validModes.includes(nextMode)) return;
+    state.mode = nextMode;
+    if (nextMode === 'original') {
+      state.selected = null;
+      state.editing = false;
+      clearBilingualCard();
+    }
+    bridge.haptic('light');
+    ctx.onStateChange?.();
+    ctx.onReRenderOverlays?.();
+    if (nextMode !== 'original') {
+      const visible = ctx.getVisiblePages?.() || [];
+      ensurePagesTranslated(visible);
+    }
+  }
+
+  function cycleMode() {
+    const order = ['original', 'translated', 'bilingual'];
+    const next = order[(order.indexOf(state.mode) + 1) % order.length];
+    setMode(next);
+    const labelMap = { original: '原图模式', translated: '译文叠层模式', bilingual: '双语对照模式' };
+    showToast(labelMap[next], 'info', 1400);
+  }
+
+  function collectPrevSummaries(pageIndex) {
+    const summaries = [];
+    for (let i = Math.max(0, pageIndex - 2); i < pageIndex; i++) {
+      const prev = state.cache.get(i);
+      if (prev?.page_summary) summaries.push(String(prev.page_summary));
+    }
+    return summaries;
+  }
+
+  async function translateSinglePage(pageIndex, { force = false } = {}) {
+    if (state.destroyed) return null;
+    if (!force && state.cache.has(pageIndex)) {
+      return state.cache.get(pageIndex);
+    }
+    if (!force && state.inflight.has(pageIndex)) {
+      return state.inflight.get(pageIndex);
+    }
+
+    const workId = ctx.getWorkId?.() || 'default';
+    const bookId = ctx.getBookId?.() || '';
+    const sourceId = ctx.getSourceId?.() || '';
+    const imageUrl = !bookId ? (ctx.getPageUrl?.(pageIndex) || '') : '';
+
+    const payload = {
+      work_id: workId,
+      prev_summaries: collectPrevSummaries(pageIndex),
+      force: Boolean(force),
+    };
+    if (bookId) {
+      payload.book_id = bookId;
+      payload.page_index = pageIndex;
+    } else if (sourceId && imageUrl) {
+      payload.source_id = sourceId;
+      payload.image_url = imageUrl;
+      payload.page_index = pageIndex;
+    } else {
+      state.errors.set(pageIndex, '当前页缺少可翻译图片源');
+      ctx.onStateChange?.();
+      return null;
+    }
+
+    state.errors.delete(pageIndex);
+    const task = (async () => {
+      try {
+        const result = await api.translatePage(payload);
+        if (state.destroyed) return null;
+        if (result && typeof result === 'object') {
+          state.cache.set(pageIndex, result);
+          state.errors.delete(pageIndex);
+          // 双语模式下若当前没有选中气泡，自动聚焦第 1 个气泡但不打断用户操作
+          ctx.onReRenderOverlays?.();
+          ctx.onStateChange?.();
+          return result;
+        }
+        throw new Error('译文返回格式无效');
+      } catch (err) {
+        if (state.destroyed) return null;
+        state.errors.set(pageIndex, err?.message || '翻译失败，请检查模型配置或网络');
+        ctx.onStateChange?.();
+        return null;
+      } finally {
+        state.inflight.delete(pageIndex);
+        if (!state.destroyed) ctx.onStateChange?.();
+      }
+    })();
+
+    state.inflight.set(pageIndex, task);
+    ctx.onStateChange?.();
+    return task;
+  }
+
+  function triggerPrefetch(anchorPage) {
+    if (state.destroyed || state.mode === 'original') return;
+    const bookId = ctx.getBookId?.() || '';
+    if (!bookId) return; // 在线源按需单页请求，避免浪费外部带宽
+    if (anchorPage === state.lastPrefetchedPage) return;
+    state.lastPrefetchedPage = anchorPage;
+    const total = ctx.getTotalPages?.() || 0;
+    if (total <= 1) return;
+    api.prefetchTranslate({
+      work_id: ctx.getWorkId?.() || bookId,
+      book_id: bookId,
+      current_page: anchorPage,
+      total_pages: total,
+      direction: 'forward',
+      prev_summaries: collectPrevSummaries(anchorPage),
+    }).catch(() => {
+      // 静默预译失败不打扰阅读
+    });
+  }
+
+  async function ensurePagesTranslated(pageIndices = [], { force = false } = {}) {
+    if (state.destroyed) return;
+    if (state.mode === 'original' && !force) return;
+    const unique = [...new Set(pageIndices.filter((i) => Number.isInteger(i) && i >= 0))];
+    if (!unique.length) return;
+    await Promise.all(unique.map((idx) => translateSinglePage(idx, { force })));
+    if (!state.destroyed && state.mode !== 'original') {
+      triggerPrefetch(Math.max(...unique));
+    }
+  }
+
+  function handleSseDone(payload) {
+    if (state.destroyed || !payload) return;
+    const workId = ctx.getWorkId?.() || '';
+    if (payload.work_id && workId && payload.work_id !== workId) return;
+    const pageIndex = Number(payload.page_index);
+    if (!Number.isInteger(pageIndex) || pageIndex < 0) return;
+
+    const result = payload.result || payload;
+    if (result && Array.isArray(result.bubbles)) {
+      state.cache.set(pageIndex, result);
+      state.errors.delete(pageIndex);
+      ctx.onReRenderOverlays?.();
+      ctx.onStateChange?.();
+      return;
+    }
+
+    // 后端 SSE 为轻量通知（仅含 page_hash），收到后按 page_hash 秒拉缓存译文
+    if (payload.page_hash) {
+      api.getTranslateCache(payload.page_hash, { silent: true }).then((cached) => {
+        if (state.destroyed || !cached || !Array.isArray(cached.bubbles)) return;
+        state.cache.set(pageIndex, cached);
+        state.errors.delete(pageIndex);
+        ctx.onReRenderOverlays?.();
+        ctx.onStateChange?.();
+      }).catch(() => {
+        // 缓存拉取容错
+      });
+    }
+  }
+
+  function handleSseFailed(payload) {
+    if (state.destroyed || !payload) return;
+    const workId = ctx.getWorkId?.() || '';
+    if (payload.work_id && workId && payload.work_id !== workId) return;
+    const pageIndex = Number(payload.page_index);
+    if (Number.isInteger(pageIndex) && !state.cache.has(pageIndex)) {
+      // 仅对当前可见页展示预译错误，不打扰后台页
+      const visible = ctx.getVisiblePages?.() || [];
+      if (visible.includes(pageIndex)) {
+        state.errors.set(pageIndex, payload.error || '预译失败');
+        ctx.onStateChange?.();
+      }
+    }
+  }
+
+  function clearBilingualCard() {
+    const root = ctx.getReaderRoot?.();
+    root?.querySelector('.bilingual-card')?.remove();
+  }
+
+  function selectBubble(pageIndex, bubbleId) {
+    state.selected = { pageIndex, bubbleId };
+    state.editing = false;
+    ctx.onReRenderOverlays?.();
+    renderBilingualCard();
+  }
+
+  function renderBilingualCard() {
+    clearBilingualCard();
+    if (state.destroyed || state.mode === 'original' || !state.selected) return;
+    const root = ctx.getReaderRoot?.();
+    if (!root) return;
+
+    const { pageIndex, bubbleId } = state.selected;
+    const result = state.cache.get(pageIndex);
+    const bubbles = Array.isArray(result?.bubbles) ? result.bubbles : [];
+    const idx = bubbles.findIndex((b) => String(b.id) === String(bubbleId));
+    if (idx < 0) return;
+    const bubble = bubbles[idx];
+    const kindText = KIND_LABELS[bubble.kind] || bubble.kind || '对白';
+
+    const card = document.createElement('div');
+    card.className = 'bilingual-card';
+    card.setAttribute('role', 'region');
+    card.setAttribute('aria-label', '双语气泡对照');
+
+    card.innerHTML = `
+      <div class="bilingual-head">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <span class="badge badge-accent">#${idx + 1} / ${bubbles.length}</span>
+          <span class="badge badge-neutral">${esc(kindText)}</span>
+          ${bubble.user_edited ? '<span class="badge badge-green">已微调</span>' : ''}
+          <span class="text-muted" style="font-size:11px;">第 ${pageIndex + 1} 页</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:2px;">
+          <button type="button" class="icon-btn" data-bi="prev" ${idx <= 0 ? 'disabled' : ''} aria-label="上一气泡">${iconHtml('chevron-left', 'icon-sm')}</button>
+          <button type="button" class="icon-btn" data-bi="next" ${idx >= bubbles.length - 1 ? 'disabled' : ''} aria-label="下一气泡">${iconHtml('chevron-right', 'icon-sm')}</button>
+          <button type="button" class="icon-btn" data-bi="close" aria-label="关闭对照卡">${iconHtml('close', 'icon-sm')}</button>
+        </div>
+      </div>
+
+      ${bubble.original ? `<div class="bilingual-original"><strong style="font-size:11px;color:var(--ink-3);margin-right:6px;">原文</strong>${esc(bubble.original)}</div>` : ''}
+
+      ${state.editing ? `
+        <div class="field-group" style="margin-bottom:8px;">
+          <textarea id="bi-edit-translated" class="textarea" style="min-height:68px;" placeholder="修改译文">${esc(bubble.translated || '')}</textarea>
+        </div>
+        <div class="field-group" style="margin-bottom:10px;">
+          <input id="bi-edit-notes" class="input" type="text" value="${esc(bubble.notes || '')}" placeholder="语境注释（可选）" style="min-height:38px;" />
+        </div>
+        <div class="bilingual-actions">
+          <button type="button" class="btn btn-primary btn-sm" data-bi="save-edit">保存修改</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-bi="cancel-edit">取消</button>
+        </div>
+      ` : `
+        <div class="bilingual-translated">${esc(bubble.translated || '（无译文）')}</div>
+        ${bubble.notes ? `<div class="bilingual-notes">注释：${esc(bubble.notes)}</div>` : ''}
+        <div class="bilingual-actions">
+          <button type="button" class="btn btn-secondary btn-sm" data-bi="edit">
+            ${iconHtml('edit', 'icon-sm')}<span>微调译文</span>
+          </button>
+          ${bubble.original ? `
+            <button type="button" class="btn btn-secondary btn-sm" data-bi="lock-term">
+              ${iconHtml('lock', 'icon-sm')}<span>锁定到术语表</span>
+            </button>
+          ` : ''}
+          <button type="button" class="btn btn-ghost btn-sm" data-bi="open-glossary">
+            ${iconHtml('glossary', 'icon-sm')}<span>术语表</span>
+          </button>
+        </div>
+      `}
+    `;
+
+    // 阻止冒泡到阅读画布，避免误翻页或隐藏顶栏
+    card.addEventListener('click', (e) => e.stopPropagation());
+    card.addEventListener('pointerdown', (e) => e.stopPropagation());
+
+    card.querySelector('[data-bi="close"]')?.addEventListener('click', () => {
+      state.selected = null;
+      state.editing = false;
+      clearBilingualCard();
+      ctx.onReRenderOverlays?.();
+    });
+
+    card.querySelector('[data-bi="prev"]')?.addEventListener('click', () => {
+      if (idx > 0) selectBubble(pageIndex, bubbles[idx - 1].id);
+    });
+
+    card.querySelector('[data-bi="next"]')?.addEventListener('click', () => {
+      if (idx < bubbles.length - 1) selectBubble(pageIndex, bubbles[idx + 1].id);
+    });
+
+    card.querySelector('[data-bi="edit"]')?.addEventListener('click', () => {
+      state.editing = true;
+      renderBilingualCard();
+    });
+
+    card.querySelector('[data-bi="cancel-edit"]')?.addEventListener('click', () => {
+      state.editing = false;
+      renderBilingualCard();
+    });
+
+    card.querySelector('[data-bi="save-edit"]')?.addEventListener('click', async () => {
+      const nextTranslated = card.querySelector('#bi-edit-translated').value.trim();
+      const nextNotes = card.querySelector('#bi-edit-notes').value.trim();
+      if (!nextTranslated) {
+        showToast('译文不能为空', 'error');
+        return;
+      }
+      const updated = await api.updateBubble(result.page_hash, bubble.id, {
+        translated: nextTranslated,
+        notes: nextNotes,
+      });
+      if (updated && Array.isArray(updated.bubbles)) {
+        state.cache.set(pageIndex, updated);
+      } else {
+        bubble.translated = nextTranslated;
+        bubble.notes = nextNotes;
+        bubble.user_edited = true;
+      }
+      state.editing = false;
+      bridge.haptic('success');
+      showToast('已保存气泡译文微调', 'success');
+      ctx.onReRenderOverlays?.();
+      renderBilingualCard();
+    });
+
+    card.querySelector('[data-bi="lock-term"]')?.addEventListener('click', async () => {
+      const workId = ctx.getWorkId?.() || 'default';
+      openModal({
+        title: '锁定到本书术语表',
+        bodyHtml: `
+          <p class="text-muted" style="margin:0 0 12px;font-size:13px;">可截取其中的专有名词或人名片段后锁定，后续页翻译将严格一致。</p>
+          <div class="field-group">
+            <label class="field-label" for="lock-term-src">原文词条</label>
+            <input id="lock-term-src" class="input" type="text" value="${esc(bubble.original || '')}" />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="lock-term-dst">锁定译文</label>
+            <input id="lock-term-dst" class="input" type="text" value="${esc(bubble.translated || '')}" />
+          </div>
+          <div class="field-group" style="margin-bottom:0;">
+            <label class="field-label" for="lock-term-note">备注（可选）</label>
+            <input id="lock-term-note" class="input" type="text" value="${esc(bubble.notes || '')}" placeholder="如：主角名 / 必杀技" />
+          </div>
+        `,
+        footerHtml: `
+          <button type="button" class="btn btn-secondary" data-modal-close>取消</button>
+          <button type="button" class="btn btn-primary" id="lock-term-save">锁定并保存</button>
+        `,
+        onMount: (panel, close) => {
+          panel.querySelector('#lock-term-save')?.addEventListener('click', async () => {
+            const source = panel.querySelector('#lock-term-src').value.trim();
+            const target = panel.querySelector('#lock-term-dst').value.trim();
+            const note = panel.querySelector('#lock-term-note').value.trim();
+            if (!source || !target) {
+              showToast('请填写原文与译文', 'error');
+              return;
+            }
+            let current = [];
+            try {
+              current = normalizeGlossaryList(await api.getGlossary(workId));
+            } catch {
+              current = [];
+            }
+            const nextList = current.filter((e) => String(e.source || '').trim() !== source);
+            nextList.unshift({ source, target, note, locked: true });
+            await api.putGlossary(workId, nextList);
+            close();
+            bridge.haptic('success');
+            showToast(`已锁定术语：${source} → ${target}`, 'success');
+          });
+        },
+      });
+    });
+
+    card.querySelector('[data-bi="open-glossary"]')?.addEventListener('click', () => {
+      openGlossaryDrawer(ctx.getWorkId?.(), ctx.getTitle?.(), {
+        suggestedEntries: result?.suggested_glossary || [],
+      });
+    });
+
+    root.appendChild(card);
+  }
+
+  /**
+   * 将当前页翻译气泡无损叠加到 .page-media-frame（不改写原图）
+   */
+  function renderOverlayInto(frameEl, pageIndex) {
+    if (!frameEl) return;
+    const prevObs = state.resizeObservers.get(frameEl);
+    if (prevObs) {
+      prevObs.disconnect();
+      state.resizeObservers.delete(frameEl);
+    }
+    frameEl.querySelector('.translate-overlay-layer')?.remove();
+
+    if (state.destroyed || state.mode === 'original') return;
+    const result = state.cache.get(pageIndex);
+    if (!result || !Array.isArray(result.bubbles) || result.bubbles.length === 0) return;
+
+    const layer = document.createElement('div');
+    layer.className = `translate-overlay-layer ${state.mode === 'bilingual' ? 'mode-bilingual' : ''}`;
+
+    const bubbleEntries = [];
+
+    result.bubbles.forEach((b, idx) => {
+      const box = Array.isArray(b.box_2d) && b.box_2d.length === 4 ? b.box_2d : null;
+      if (!box) return;
+      const ymin = Math.max(0, Math.min(995, Number(box[0]) || 0));
+      const xmin = Math.max(0, Math.min(995, Number(box[1]) || 0));
+      const ymax = Math.max(ymin + 5, Math.min(1000, Number(box[2]) || ymin + 40));
+      const xmax = Math.max(xmin + 5, Math.min(1000, Number(box[3]) || xmin + 40));
+
+      const topPct = ymin / 10;
+      const leftPct = xmin / 10;
+      const heightPct = (ymax - ymin) / 10;
+      const widthPct = (xmax - xmin) / 10;
+
+      const isVertical = b.direction === 'vertical'
+        || (b.direction !== 'horizontal' && (ymax - ymin) > (xmax - xmin) * 1.45);
+      const isSelected = state.selected
+        && state.selected.pageIndex === pageIndex
+        && String(state.selected.bubbleId) === String(b.id);
+
+      const kindCls = b.kind ? `kind-${String(b.kind).replace(/[^a-z0-9_-]/gi, '')}` : '';
+      const el = document.createElement('button');
+      el.type = 'button';
+      el.className = `translate-bubble ${isVertical ? 'is-vertical' : ''} ${kindCls} ${isSelected ? 'is-selected' : ''}`;
+      el.style.top = `${topPct}%`;
+      el.style.left = `${leftPct}%`;
+      el.style.width = `${widthPct}%`;
+      el.style.height = `${heightPct}%`;
+
+      if (state.mode === 'translated') {
+        const bg = hexToSoftRgba(b.bg_color || '#FFFFFF', b.kind === 'sfx' ? 0.86 : 0.95);
+        const fg = sanitizeColor(b.text_color || '#141416', '#141416');
+        el.style.background = bg;
+        el.style.color = fg;
+      }
+
+      el.setAttribute('aria-label', `气泡 ${idx + 1}：${b.translated || b.original || ''}`);
+      el.innerHTML = state.mode === 'bilingual'
+        ? `<span class="translate-bubble-badge">${idx + 1}</span>`
+        : `<span class="translate-bubble-text">${esc(b.translated || '')}</span>`;
+
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        selectBubble(pageIndex, b.id);
+      });
+
+      layer.appendChild(el);
+      if (state.mode === 'translated') {
+        bubbleEntries.push({ el, text: b.translated || '', isVertical });
+      }
+    });
+
+    frameEl.appendChild(layer);
+
+    if (bubbleEntries.length > 0) {
+      const refitAll = () => {
+        for (const item of bubbleEntries) {
+          fitBubbleElement(item.el, item.text, item.isVertical);
+        }
+      };
+      requestAnimationFrame(refitAll);
+      if (typeof ResizeObserver !== 'undefined') {
+        const ro = new ResizeObserver(refitAll);
+        ro.observe(frameEl);
+        state.resizeObservers.set(frameEl, ro);
+      }
+    }
+  }
+
+  function renderModePillHtml() {
+    const items = [
+      { id: 'original', label: '原图' },
+      { id: 'translated', label: '译文' },
+      { id: 'bilingual', label: '双语' },
+    ];
+    return `
+      <div class="translate-mode-pill" role="tablist" aria-label="翻译显示模式">
+        ${items.map((it) => `
+          <button type="button"
+                  class="translate-mode-btn ${state.mode === it.id ? 'active' : ''}"
+                  data-tr-mode="${it.id}"
+                  role="tab"
+                  aria-selected="${state.mode === it.id}">
+            ${it.label}
+          </button>
+        `).join('')}
+      </div>
+    `;
+  }
+
+  function renderStatusPillHtml() {
+    if (state.mode === 'original') return '';
+    const visible = ctx.getVisiblePages?.() || [];
+    if (!visible.length) return '';
+
+    const loadingPages = visible.filter((p) => state.inflight.has(p));
+    if (loadingPages.length > 0) {
+      return `
+        <div class="translate-status-pill" role="status">
+          <span class="spinner" style="width:14px;height:14px;border-width:2px;"></span>
+          <span>正在多模态识别并翻译第 ${loadingPages.map((p) => p + 1).join('-')} 页…</span>
+        </div>
+      `;
+    }
+
+    const errPage = visible.find((p) => state.errors.has(p));
+    if (errPage !== undefined) {
+      const msg = state.errors.get(errPage);
+      return `
+        <button type="button" class="translate-status-pill is-error" data-tr-retry="${errPage}">
+          ${iconHtml('alert', 'icon-sm')}
+          <span>${esc(msg)}（轻点重试）</span>
+        </button>
+      `;
+    }
+
+    const cachedResults = visible.map((p) => state.cache.get(p)).filter(Boolean);
+    if (cachedResults.length > 0) {
+      const totalBubbles = cachedResults.reduce((acc, r) => acc + (r.bubbles?.length || 0), 0);
+      const fromCache = cachedResults.every((r) => r.from_cache);
+      if (totalBubbles === 0) {
+        return `<div class="translate-status-pill">本页未检出文字气泡</div>`;
+      }
+      if (state.mode === 'bilingual' && !state.selected) {
+        return `<div class="translate-status-pill">轻点任意高亮气泡查看原文与双语对照（共 ${totalBubbles} 处）</div>`;
+      }
+      if (fromCache) {
+        return `<div class="translate-status-pill is-cached">${iconHtml('sparkles', 'icon-sm')}<span>缓存命中 · ${totalBubbles} 处译文</span></div>`;
+      }
+    }
+    return '';
+  }
+
+  function openTranslateDrawer() {
+    const visible = ctx.getVisiblePages?.() || [0];
+    const currentPage = visible[0] ?? 0;
+    const result = state.cache.get(currentPage) || null;
+    const total = ctx.getTotalPages?.() || 0;
+    const suggested = Array.isArray(result?.suggested_glossary) ? result.suggested_glossary : [];
+
+    openModal({
+      title: 'AI 多模态翻译与术语',
+      sheet: true,
+      wide: true,
+      bodyHtml: `
+        <div class="pop-section">
+          <div class="pop-row">
+            <span class="pop-label">叠层显示模式（快捷键 T）</span>
+            <div class="segmented" id="tr-drawer-mode">
+              <button type="button" class="segmented-item ${state.mode === 'original' ? 'active' : ''}" data-mode="original">原图</button>
+              <button type="button" class="segmented-item ${state.mode === 'translated' ? 'active' : ''}" data-mode="translated">译文</button>
+              <button type="button" class="segmented-item ${state.mode === 'bilingual' ? 'active' : ''}" data-mode="bilingual">双语</button>
+            </div>
+          </div>
+          <p class="text-muted" style="margin:0;font-size:12px;">
+            译文完全以无损向量叠层覆盖在原图上方，原图文件永不被改动；切换「原图」即可瞬间复原。
+          </p>
+        </div>
+
+        <div class="pop-section">
+          <div class="pop-row" style="flex-wrap:wrap;">
+            <span class="pop-label">本页翻译操作（第 ${currentPage + 1} / ${total || '?'} 页）</span>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button type="button" class="btn btn-primary btn-sm" id="tr-force-retranslate">
+                ${iconHtml('refresh', 'icon-sm')}<span>单页强制重译</span>
+              </button>
+              <button type="button" class="btn btn-secondary btn-sm" id="tr-prefetch-chapter">
+                ${iconHtml('sparkles', 'icon-sm')}<span>整章静默预译</span>
+              </button>
+            </div>
+          </div>
+          ${result ? `
+            <div style="padding:10px 12px;border-radius:var(--r-md);background:var(--bg-secondary);font-size:12px;color:var(--ink-2);">
+              <div>模型：<strong>${esc(result.model || '默认模型')}</strong> · 气泡：${result.bubbles?.length || 0} 处 · ${result.from_cache ? '本地缓存秒开' : `耗时 ${result.latency_ms || 0}ms`}</div>
+              ${result.page_summary ? `<div style="margin-top:4px;">剧情语境摘要：${esc(result.page_summary)}</div>` : ''}
+            </div>
+          ` : `
+            <div style="font-size:12px;color:var(--ink-3);">当前页尚未加载译文，切换至「译文」或点击「单页强制重译」立即开始。</div>
+          `}
+        </div>
+
+        ${suggested.length ? `
+          <div class="pop-section">
+            <div class="pop-label">AI 本页识别的新专有名词</div>
+            <div class="chip-row">
+              ${suggested.map((s) => `<span class="badge badge-neutral">${esc(s.source)} → ${esc(s.target)}</span>`).join('')}
+            </div>
+          </div>
+        ` : ''}
+
+        <div class="pop-section">
+          <div class="pop-row" style="flex-wrap:wrap;">
+            <div>
+              <div class="pop-label">本书术语表（Glossary）</div>
+              <div class="text-muted" style="font-size:12px;">维护人名、地名与招式译法并锁定，确保整部漫画译名统一。</div>
+            </div>
+            <div style="display:flex;gap:8px;">
+              <button type="button" class="btn btn-secondary btn-sm" id="tr-open-glossary">
+                ${iconHtml('glossary', 'icon-sm')}<span>编辑术语表</span>
+              </button>
+              <button type="button" class="btn btn-ghost btn-sm" id="tr-goto-settings">
+                ${iconHtml('settings', 'icon-sm')}<span>模型设置</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      `,
+      onMount: (panel, close) => {
+        panel.querySelectorAll('#tr-drawer-mode [data-mode]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            setMode(btn.dataset.mode);
+            close();
+          });
+        });
+        panel.querySelector('#tr-force-retranslate')?.addEventListener('click', () => {
+          if (state.mode === 'original') state.mode = 'translated';
+          close();
+          ensurePagesTranslated(visible, { force: true });
+        });
+        panel.querySelector('#tr-prefetch-chapter')?.addEventListener('click', async () => {
+          const bookId = ctx.getBookId?.() || '';
+          const workId = ctx.getWorkId?.() || bookId || 'default';
+          if (bookId) {
+            await api.prefetchTranslate({
+              work_id: workId,
+              book_id: bookId,
+              current_page: currentPage,
+              total_pages: total,
+              direction: 'forward',
+              prev_summaries: collectPrevSummaries(currentPage),
+            });
+            showToast('已启动后台静默预译队列，翻页时将零延迟呈现', 'success');
+          } else {
+            const nextTargets = [currentPage, currentPage + 1, currentPage + 2].filter((p) => p < total);
+            if (state.mode === 'original') state.mode = 'translated';
+            ensurePagesTranslated(nextTargets);
+            showToast(`已开始预译后续 ${nextTargets.length} 页`, 'info');
+          }
+          close();
+        });
+        panel.querySelector('#tr-open-glossary')?.addEventListener('click', () => {
+          close();
+          openGlossaryDrawer(ctx.getWorkId?.(), ctx.getTitle?.(), {
+            suggestedEntries: suggested,
+          });
+        });
+        panel.querySelector('#tr-goto-settings')?.addEventListener('click', () => {
+          close();
+          ctx.onRequestCloseReader?.();
+          navigate('settings');
+        });
+      },
+    });
+  }
+
+  function destroy() {
+    state.destroyed = true;
+    clearBilingualCard();
+    for (const ro of state.resizeObservers.values()) {
+      try { ro.disconnect(); } catch { /* ignore */ }
+    }
+    state.resizeObservers.clear();
+  }
+
+  return {
+    getMode,
+    setMode,
+    cycleMode,
+    ensurePagesTranslated,
+    renderOverlayInto,
+    renderModePillHtml,
+    renderStatusPillHtml,
+    renderBilingualCard,
+    openTranslateDrawer,
+    handleSseDone,
+    handleSseFailed,
+    destroy,
+  };
+}

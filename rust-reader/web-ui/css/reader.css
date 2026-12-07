@@ -1,0 +1,487 @@
+/* ==========================================================================
+   页间 v6 · Apple Books 级沉浸式漫画阅读器样式
+   - 日漫 RTL / 美漫 LTR 单双页（智能跨页 + spreadOffset 校正）
+   - 条漫虚拟窗口连续纵滚（仅渲染 ±3 页 DOM 回收位图内存 E03 + 锚点恢复 E05）
+   - 悬浮毛玻璃顶栏/底栏、Aa 四级继承浮层、缩略图/书签抽屉
+   ========================================================================== */
+
+.reader-root {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-reader);
+  background: var(--bg-reader);
+  color: var(--ink);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* ── 暖色护眼与亮度叠加蒙层（可逆、不阻塞触控） ── */
+.reader-warmth-tint {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  pointer-events: none;
+  background: rgba(255, 178, 86, 0);
+  mix-blend-mode: multiply;
+  transition: background-color var(--t-fast) linear;
+}
+
+/* ── 阅读画布视口 ── */
+.reader-stage {
+  position: relative;
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: none;
+}
+
+.reader-stage.is-webtoon {
+  display: block;
+  overflow-y: auto;
+  overflow-x: hidden;
+  touch-action: pan-y pinch-zoom;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* ── 单/双页分页画布（支持缩放和平移） ── */
+.reader-paged-canvas {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transform-origin: center center;
+  will-change: transform;
+  padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+}
+
+.reader-spread {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  max-width: 100%;
+  max-height: 100%;
+}
+
+.reader-spread.is-rtl {
+  flex-direction: row-reverse;
+}
+
+.reader-page-slot {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  max-height: 100dvh;
+  max-width: 100vw;
+}
+
+.reader-spread.is-double .reader-page-slot {
+  max-width: 50vw;
+}
+
+.page-media-frame {
+  position: relative;
+  display: inline-block;
+  line-height: 0;
+  max-width: 100%;
+  max-height: 100dvh;
+}
+
+.reader-page-img {
+  display: block;
+  max-width: 100%;
+  max-height: 100dvh;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  transition: filter var(--t-fast) linear;
+}
+
+.reader-spread.is-double .reader-page-img {
+  max-width: 50vw;
+}
+
+/* 安全自动裁边（可逆 CSS 轻裁白边，不破坏原图） */
+.reader-root.is-crop .page-media-frame {
+  overflow: hidden;
+}
+
+.reader-root.is-crop .reader-page-img {
+  transform: scale(1.06);
+}
+
+/* ── 条漫虚拟窗口连续纵滚 ── */
+.reader-strip-track {
+  width: min(860px, 100%);
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: calc(12px + var(--safe-top)) 0 calc(90px + var(--safe-bottom));
+}
+
+.strip-page-slot {
+  width: 100%;
+  min-height: 520px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  background: transparent;
+}
+
+.strip-page-slot .page-media-frame {
+  width: 100%;
+  max-height: none;
+}
+
+.strip-page-slot .reader-page-img {
+  width: 100%;
+  height: auto;
+  max-height: none;
+}
+
+.strip-placeholder {
+  width: 100%;
+  height: 100%;
+  min-height: 480px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-3);
+  font-size: var(--text-caption);
+  background: var(--bg-secondary);
+  border-bottom: 1px solid var(--sep);
+}
+
+/* ── 沉浸角落静谧页码（HUD 隐藏时轻量展示） ── */
+.reader-corner-pill {
+  position: absolute;
+  right: calc(16px + var(--safe-right));
+  bottom: calc(14px + var(--safe-bottom));
+  z-index: 15;
+  padding: 4px 10px;
+  border-radius: var(--r-pill);
+  background: rgba(18, 18, 22, 0.56);
+  color: rgba(255, 255, 255, 0.90);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  opacity: 0.86;
+  transition: opacity var(--t-fast) var(--ease-apple);
+}
+
+.reader-root.hud-visible .reader-corner-pill {
+  opacity: 0;
+}
+
+/* ── 快速回跳刚才位置胶囊 ── */
+.reader-jumpback-pill {
+  position: absolute;
+  left: 50%;
+  bottom: calc(96px + var(--safe-bottom));
+  transform: translateX(-50%);
+  z-index: var(--z-reader-hud);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 0 14px;
+  border-radius: var(--r-pill);
+  background: var(--glass-thick);
+  backdrop-filter: blur(22px) saturate(180%);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--shadow-float);
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  color: var(--ink);
+}
+
+/* ── 极简悬浮毛玻璃顶栏 ── */
+.reader-topbar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: var(--z-reader-hud);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: calc(10px + var(--safe-top)) calc(14px + var(--safe-right)) 10px calc(14px + var(--safe-left));
+  background: var(--glass);
+  backdrop-filter: blur(24px) saturate(185%);
+  -webkit-backdrop-filter: blur(24px) saturate(185%);
+  border-bottom: 1px solid var(--glass-border);
+  transition: transform var(--t-base) var(--ease-apple),
+              opacity var(--t-base) var(--ease-apple);
+}
+
+.reader-root:not(.hud-visible) .reader-topbar {
+  opacity: 0;
+  transform: translateY(-100%);
+  pointer-events: none;
+}
+
+.reader-top-left,
+.reader-top-right {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.reader-top-left {
+  flex: 1 1 0;
+}
+
+.reader-title-stack {
+  min-width: 0;
+  padding-left: 4px;
+}
+
+.reader-book-title {
+  font-size: var(--text-subhead);
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reader-chapter-sub {
+  font-size: var(--text-micro);
+  color: var(--ink-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── 极简悬浮毛玻璃底栏 ── */
+.reader-bottombar {
+  position: absolute;
+  left: 50%;
+  bottom: calc(14px + var(--safe-bottom));
+  transform: translateX(-50%);
+  z-index: var(--z-reader-hud);
+  width: min(680px, calc(100vw - 24px));
+  padding: 10px 16px;
+  border-radius: var(--r-xl);
+  background: var(--glass-thick);
+  backdrop-filter: blur(26px) saturate(190%);
+  -webkit-backdrop-filter: blur(26px) saturate(190%);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--shadow-float), inset 0 1px 0 var(--glass-highlight);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: transform var(--t-base) var(--ease-apple),
+              opacity var(--t-base) var(--ease-apple);
+}
+
+.reader-root:not(.hud-visible) .reader-bottombar {
+  opacity: 0;
+  transform: translate(-50%, 120%);
+  pointer-events: none;
+}
+
+.reader-scrubber-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.reader-scrubber {
+  flex: 1 1 auto;
+  accent-color: var(--accent);
+  height: 28px;
+  cursor: pointer;
+}
+
+.reader-page-label {
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--ink);
+  min-width: 78px;
+  text-align: right;
+}
+
+.reader-bottom-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.reader-quick-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* ── Aa 阅读设置浮层（呈现四级预设继承链与生效项提示） ── */
+.reader-popover {
+  position: absolute;
+  top: calc(66px + var(--safe-top));
+  right: calc(14px + var(--safe-right));
+  z-index: var(--z-reader-pop);
+  width: min(380px, calc(100vw - 24px));
+  max-height: calc(100dvh - 140px - var(--safe-top) - var(--safe-bottom));
+  overflow-y: auto;
+  border-radius: var(--r-xl);
+  background: var(--glass-thick);
+  backdrop-filter: blur(28px) saturate(190%);
+  -webkit-backdrop-filter: blur(28px) saturate(190%);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--shadow-sheet);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  animation: popIn var(--t-fast) var(--ease-apple);
+}
+
+.pop-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--sep);
+}
+
+.pop-section:last-child {
+  padding-bottom: 0;
+  border-bottom: none;
+}
+
+.pop-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.pop-label {
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.pop-source-tag {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: var(--r-pill);
+  background: var(--fill);
+  color: var(--ink-2);
+}
+
+.pop-slider {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
+.inherit-chain {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+/* ── 缩略图抽屉网格（快捷键 G） ── */
+.thumb-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(92px, 1fr));
+  gap: 12px;
+}
+
+.thumb-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  padding: 4px;
+  border-radius: var(--r-md);
+  border: 2px solid transparent;
+  cursor: pointer;
+}
+
+.thumb-item.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.thumb-img-wrap {
+  width: 100%;
+  aspect-ratio: 2 / 3;
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--bg-secondary);
+}
+
+.thumb-img-wrap img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.thumb-num {
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-2);
+}
+
+/* ── 书签与摘录行 ── */
+.bookmark-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--r-md);
+  background: var(--bg-secondary);
+  margin-bottom: 8px;
+}
+
+.bookmark-body {
+  flex: 1 1 0;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.bookmark-page {
+  font-size: var(--text-footnote);
+  font-weight: 700;
+}
+
+.bookmark-note {
+  font-size: var(--text-caption);
+  color: var(--ink-2);
+  margin-top: 3px;
+  word-break: break-word;
+}
+
+@media (max-width: 520px) {
+  .reader-topbar {
+    padding: calc(8px + var(--safe-top)) 8px 8px 8px;
+  }
+  .reader-bottombar {
+    width: calc(100vw - 16px);
+    padding: 8px 12px;
+  }
+}

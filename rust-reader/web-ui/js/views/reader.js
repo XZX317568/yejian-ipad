@@ -1,0 +1,1699 @@
+/* ==========================================================================
+   页间 v6 · Apple Books 级沉浸式漫画阅读器画布
+   - 日漫 RTL / 美漫 LTR 单双页（智能跨页检测 + spreadOffset 校正，根治 E20）
+   - 条漫连续纵滚（虚拟窗口仅渲染当前 ±3 页及时卸载释放内存 E03 + 旋转/分屏锚点恢复 E05）
+   - 单指双击缩放 / 双指捏合缩放 / 拖曳平移 / 键盘快捷键 (←/→/Space/G/T/Esc)
+   - Aa 四级预设继承浮层（切模式保留生效图像项可见可关，根治 E21）
+   - 缩略图抽屉(G)、快速回跳胶囊、书签与摘录、沉浸式 AI 翻译三态叠层
+   ========================================================================== */
+
+import { api, withTokenUrl } from '../api.js';
+import { bridge } from '../bridge.js';
+import { sse } from '../sse.js';
+import { iconHtml } from '../icons.js';
+import {
+  store,
+  updateAppSettings,
+  openModal,
+  closeModal,
+  showToast,
+  esc,
+  formatRelativeTime,
+} from '../state.js';
+import { createTranslateController } from './translate-overlay.js';
+
+const DEFAULT_PREFS = {
+  direction: 'rtl',     // rtl | ltr | webtoon
+  spread: 'auto',       // auto | single | double
+  spread_offset: 0,     // 0 | 1
+  crop: false,          // 安全自动裁边（可逆）
+  warmth: 0,            // 0..40
+  brightness: 100,      // 60..115
+  contrast: 100,        // 85..125
+};
+
+const VIRTUAL_RADIUS = 3;
+
+let activeSession = null;
+
+export function isReaderOpen() {
+  return Boolean(activeSession);
+}
+
+function clamp(val, min, max) {
+  return Math.max(min, Math.min(max, val));
+}
+
+function normalizePrefs(raw = {}, viewerHint = '') {
+  const merged = { ...DEFAULT_PREFS };
+  const dir = String(raw.direction || raw.reading_mode || raw.mode || '').toLowerCase();
+  if (dir === 'rtl' || dir === 'paged_rtl') {
+    merged.direction = 'rtl';
+  } else if (dir === 'ltr' || dir === 'paged_ltr') {
+    merged.direction = 'ltr';
+  } else if (dir === 'webtoon' || dir === 'vertical' || dir === 'strip' || dir === 'scroll') {
+    merged.direction = 'webtoon';
+  } else if (viewerHint) {
+    const h = String(viewerHint).toLowerCase();
+    if (h.includes('webtoon') || h.includes('vertical') || h.includes('scroll')) merged.direction = 'webtoon';
+    else if (h.includes('ltr')) merged.direction = 'ltr';
+    else if (h.includes('rtl')) merged.direction = 'rtl';
+  }
+
+  const spread = String(raw.spread || raw.spread_mode || raw.page_layout || '').toLowerCase();
+  if (['auto', 'single', 'double'].includes(spread)) merged.spread = spread;
+  else if (typeof raw.double_page === 'boolean') merged.spread = raw.double_page ? 'double' : 'single';
+
+  if (raw.spread_offset !== undefined && raw.spread_offset !== null) {
+    merged.spread_offset = Boolean(raw.spread_offset) ? 1 : 0;
+  }
+  if (raw.crop !== undefined && raw.crop !== null) merged.crop = Boolean(raw.crop);
+  else if (raw.auto_crop !== undefined && raw.auto_crop !== null) merged.crop = Boolean(raw.auto_crop);
+
+  if (raw.warmth !== undefined && raw.warmth !== null) {
+    const w = Number(raw.warmth);
+    if (Number.isFinite(w) && w >= 0) {
+      merged.warmth = clamp(Math.round(w <= 1 ? w * 100 : w), 0, 40);
+    }
+  }
+  if (raw.brightness !== undefined && raw.brightness !== null) {
+    const b = Number(raw.brightness);
+    if (Number.isFinite(b) && b > 0) {
+      merged.brightness = clamp(Math.round(b <= 2.5 ? b * 100 : b), 60, 115);
+    }
+  }
+  if (raw.contrast !== undefined && raw.contrast !== null) {
+    const c = Number(raw.contrast);
+    if (Number.isFinite(c) && c > 0) {
+      merged.contrast = clamp(Math.round(c <= 2.5 ? c * 100 : c), 85, 125);
+    }
+  }
+  return merged;
+}
+
+function toBackendPrefsPatch(patch = {}) {
+  const out = {};
+  if (patch.direction !== undefined) {
+    const d = String(patch.direction).toLowerCase();
+    out.reading_mode = d === 'ltr' ? 'paged_ltr' : (d === 'webtoon' ? 'webtoon' : 'paged_rtl');
+  }
+  if (patch.spread !== undefined) {
+    out.page_layout = patch.spread;
+  }
+  if (patch.spread_offset !== undefined) {
+    out.spread_offset = Boolean(patch.spread_offset);
+  }
+  if (patch.crop !== undefined) {
+    out.auto_crop = Boolean(patch.crop);
+  }
+  if (patch.warmth !== undefined) {
+    const w = clamp(Number(patch.warmth) || 0, 0, 100);
+    out.warmth = Number((w <= 1 && w > 0 ? w : w / 100).toFixed(3));
+  }
+  if (patch.brightness !== undefined) {
+    const b = clamp(Number(patch.brightness) || 100, 50, 130);
+    out.brightness = Number((b <= 2.5 ? b : b / 100).toFixed(3));
+  }
+  if (patch.contrast !== undefined) {
+    const c = clamp(Number(patch.contrast) || 100, 60, 150);
+    out.contrast = Number((c <= 2.5 ? c : c / 100).toFixed(3));
+  }
+  return out;
+}
+
+function resolveLayerLabel(layers = {}) {
+  const hasKeys = (obj) => obj && typeof obj === 'object' && Object.keys(obj).some((k) => obj[k] !== null && obj[k] !== undefined);
+  if (hasKeys(layers.book_override)) return '作品覆盖';
+  if (hasKeys(layers.source_override)) return '来源覆盖';
+  if (hasKeys(layers.user_default)) return '用户默认';
+  return '内置预设';
+}
+
+function isLandscapeWide() {
+  return window.innerWidth >= 880 && window.innerWidth > window.innerHeight;
+}
+
+function isPageLandscape(page) {
+  const w = Number(page?.width) || 0;
+  const h = Number(page?.height) || 0;
+  return w > 0 && h > 0 && w > h * 1.08;
+}
+
+/**
+ * 根据单/双页设置、spreadOffset 与智能跨页检测，将 0..N-1 划分为精确的展示分组
+ */
+function buildSpreads(pages, prefs) {
+  const n = pages.length;
+  if (n === 0) return [];
+  const wantDouble = prefs.direction !== 'webtoon'
+    && (prefs.spread === 'double' || (prefs.spread === 'auto' && isLandscapeWide()));
+
+  if (!wantDouble) {
+    return pages.map((_, idx) => [idx]);
+  }
+
+  const groups = [];
+  let i = 0;
+  // spread_offset === 1 时首页单张作为封面独享
+  if (prefs.spread_offset === 1 && n > 0) {
+    groups.push([0]);
+    i = 1;
+  }
+  while (i < n) {
+    if (isPageLandscape(pages[i])) {
+      groups.push([i]);
+      i += 1;
+      continue;
+    }
+    if (i + 1 < n && !isPageLandscape(pages[i + 1])) {
+      groups.push([i, i + 1]);
+      i += 2;
+    } else {
+      groups.push([i]);
+      i += 1;
+    }
+  }
+  return groups;
+}
+
+function findSpreadIndexForPage(spreads, pageIdx) {
+  const idx = spreads.findIndex((g) => g.includes(pageIdx));
+  return idx >= 0 ? idx : 0;
+}
+
+function formatPageRange(visiblePages, total) {
+  if (!total) return '0 / 0';
+  if (!visiblePages.length) return `1 / ${total}`;
+  const first = visiblePages[0] + 1;
+  const last = visiblePages[visiblePages.length - 1] + 1;
+  if (first === last) return `${first} / ${total}`;
+  return `${first}-${last} / ${total}`;
+}
+
+export async function openReader(opts = {}, actions = {}) {
+  if (activeSession) {
+    await closeReader({ silent: true });
+  }
+
+  const root = document.getElementById('reader-root');
+  if (!root) return;
+
+  root.hidden = false;
+  root.classList.add('hud-visible');
+  root.innerHTML = `
+    <div class="empty-state" style="margin:auto;">
+      <div class="spinner" style="width:28px;height:28px;"></div>
+      <p class="empty-desc" style="margin-top:14px;">正在准备阅读画布…</p>
+    </div>
+  `;
+
+  bridge.setKeepAwake(true);
+  bridge.setStatusBarHidden(false);
+
+  const session = {
+    online: Boolean(opts.online),
+    bookId: opts.bookId || '',
+    sourceId: opts.sourceId || '',
+    mangaKey: opts.mangaKey || '',
+    chapterKey: opts.chapterKey || '',
+    workId: opts.workId || opts.mangaKey || opts.bookId || 'default',
+    title: opts.title || '阅读器',
+    chapterTitle: opts.chapterTitle || '',
+    chapters: Array.isArray(opts.chapters) ? opts.chapters : [],
+    chapterIndex: Number.isInteger(opts.chapterIndex) ? opts.chapterIndex : -1,
+    viewerHint: opts.viewerHint || '',
+    actions,
+
+    pages: [],
+    currentPage: Math.max(0, Number(opts.startPage) || 0),
+    pageFraction: 0,
+    prefs: { ...DEFAULT_PREFS },
+    prefsLayers: {},
+    prefsExplanations: null,
+    activeScope: opts.bookId ? 'book' : (opts.sourceId ? 'source' : 'user_default'),
+
+    hudVisible: true,
+    aaOpen: false,
+    jumpBackPage: null,
+    jumpBackTimer: null,
+
+    // 缩放与平移状态（单/双页）
+    zoom: 1,
+    panX: 0,
+    panY: 0,
+    lastTapAt: 0,
+    lastTapX: 0,
+    lastTapY: 0,
+
+    // 条漫虚拟窗口状态（E03 / E05）
+    pageHeights: new Map(),
+    mountedStripPages: new Set(),
+    scrollRaf: 0,
+    resizeTimer: null,
+    isRestoringAnchor: false,
+
+    // 进度节流
+    saveTimer: null,
+    lastSavedKey: '',
+    destroyed: false,
+
+    // 事件清理函数集
+    cleanups: [],
+    translator: null,
+  };
+
+  activeSession = session;
+
+  try {
+    // 并行拉取页面列表与四级预设
+    const [pagesRes, prefsRes] = await Promise.all([
+      session.online
+        ? api.getSourcePages(session.sourceId, session.mangaKey, session.chapterKey)
+        : api.getReaderPages(session.bookId),
+      api.getReaderPrefs({ bookId: session.bookId, sourceId: session.sourceId }, { silent: true }).catch(() => null),
+    ]);
+
+    if (session.destroyed) return;
+
+    if (session.online) {
+      const rawPages = Array.isArray(pagesRes) ? pagesRes : (pagesRes?.pages || []);
+      session.pages = rawPages.map((p, idx) => {
+        const directUrl = p.base64_data
+          ? (p.base64_data.startsWith('data:') ? p.base64_data : `data:image/jpeg;base64,${p.base64_data}`)
+          : api.proxyImageUrl(session.sourceId, p.url);
+        return {
+          index: Number.isInteger(p.index) ? p.index : idx,
+          url: directUrl,
+          rawUrl: p.url || '',
+          thumb_url: directUrl,
+          width: Number(p.width) || 0,
+          height: Number(p.height) || 0,
+        };
+      });
+    } else {
+      const rawPages = Array.isArray(pagesRes?.pages) ? pagesRes.pages : [];
+      session.pages = rawPages.map((p, idx) => ({
+        index: Number.isInteger(p.index) ? p.index : idx,
+        url: withTokenUrl(p.url || api.readerPageUrl(session.bookId, idx)),
+        rawUrl: p.url || '',
+        thumb_url: withTokenUrl(p.thumb_url || api.readerPageUrl(session.bookId, idx, 240)),
+        width: Number(p.width) || 0,
+        height: Number(p.height) || 0,
+      }));
+      if (opts.startPage === undefined || opts.startPage === null) {
+        session.currentPage = clamp(Number(pagesRes?.current_page) || 0, 0, Math.max(0, session.pages.length - 1));
+        session.pageFraction = clamp(Number(pagesRes?.page_fraction) || 0, 0, 0.99);
+      }
+    }
+
+    if (prefsRes && typeof prefsRes === 'object') {
+      session.prefsLayers = prefsRes.layers || {};
+      session.prefsExplanations = prefsRes.explanations || null;
+      const effective = prefsRes.effective || prefsRes;
+      session.prefs = normalizePrefs(effective, session.viewerHint);
+    } else {
+      session.prefs = normalizePrefs({}, session.viewerHint);
+    }
+  } catch (err) {
+    if (session.destroyed) return;
+    root.innerHTML = `
+      <div class="empty-state" style="margin:auto;max-width:460px;">
+        <div class="empty-icon">${iconHtml('alert', 'icon-lg')}</div>
+        <h2 class="empty-title">无法加载章节页面</h2>
+        <p class="empty-desc">${esc(err?.message || '请检查网络连接或返回重试。')}</p>
+        <div class="empty-actions">
+          <button type="button" class="btn btn-primary" id="reader-err-close">返回</button>
+        </div>
+      </div>
+    `;
+    root.querySelector('#reader-err-close')?.addEventListener('click', () => closeReader());
+    return;
+  }
+
+  if (session.pages.length === 0) {
+    root.innerHTML = `
+      <div class="empty-state" style="margin:auto;max-width:460px;">
+        <div class="empty-icon">${iconHtml('book-open', 'icon-lg')}</div>
+        <h2 class="empty-title">本章节暂无可显示页面</h2>
+        <p class="empty-desc">该归档或在线章节未解析出图片文件，请返回检查源或文件完整性。</p>
+        <div class="empty-actions">
+          <button type="button" class="btn btn-primary" id="reader-empty-close">返回</button>
+        </div>
+      </div>
+    `;
+    root.querySelector('#reader-empty-close')?.addEventListener('click', () => closeReader());
+    return;
+  }
+
+  session.currentPage = clamp(session.currentPage, 0, session.pages.length - 1);
+
+  // 初始化沉浸式 AI 翻译控制器
+  session.translator = createTranslateController({
+    getWorkId: () => session.workId,
+    getBookId: () => (session.online ? '' : session.bookId),
+    getSourceId: () => session.sourceId,
+    getTitle: () => session.title,
+    getPageUrl: (idx) => session.pages[idx]?.rawUrl || session.pages[idx]?.url || '',
+    getTotalPages: () => session.pages.length,
+    getDirection: () => session.prefs.direction,
+    getVisiblePages: () => getVisiblePages(session),
+    getReaderRoot: () => root,
+    onStateChange: () => updateHud(session),
+    onReRenderOverlays: () => refreshVisibleOverlays(session),
+    onRequestCloseReader: () => closeReader(),
+  });
+
+  // 订阅 SSE 翻译完成/失败事件
+  session.cleanups.push(sse.on('translate_done', (p) => session.translator?.handleSseDone(p)));
+  session.cleanups.push(sse.on('translate_failed', (p) => session.translator?.handleSseFailed(p)));
+
+  mountReaderShell(session, root);
+  applyVisualPrefs(session, root);
+  renderStage(session, root, { restoreAnchor: true });
+  updateHud(session);
+  bindGlobalListeners(session, root);
+
+  // 如果默认开启译文/双语模式，自动触发首屏翻译
+  if (session.translator.getMode() !== 'original') {
+    session.translator.ensurePagesTranslated(getVisiblePages(session));
+  }
+}
+
+export async function closeReader({ silent = false } = {}) {
+  const session = activeSession;
+  if (!session) return;
+  activeSession = null;
+  session.destroyed = true;
+
+  if (session.saveTimer) {
+    clearTimeout(session.saveTimer);
+    session.saveTimer = null;
+  }
+  if (session.jumpBackTimer) {
+    clearTimeout(session.jumpBackTimer);
+    session.jumpBackTimer = null;
+  }
+  if (session.resizeTimer) {
+    clearTimeout(session.resizeTimer);
+    session.resizeTimer = null;
+  }
+  if (session.scrollRaf) {
+    cancelAnimationFrame(session.scrollRaf);
+    session.scrollRaf = 0;
+  }
+
+  if (!silent && !session.online && session.bookId && session.pages.length > 0) {
+    persistProgressNow(session);
+  }
+
+  session.translator?.destroy();
+  for (const fn of session.cleanups) {
+    try { fn(); } catch { /* ignore */ }
+  }
+  session.cleanups = [];
+
+  // 主动卸载所有图片 src，立刻释放 iPad WKWebView 内存
+  const root = document.getElementById('reader-root');
+  if (root) {
+    root.querySelectorAll('img').forEach((img) => { img.src = ''; });
+    root.innerHTML = '';
+    root.hidden = true;
+    root.classList.remove('hud-visible', 'is-crop');
+  }
+
+  bridge.setKeepAwake(false);
+  bridge.setStatusBarHidden(false);
+}
+
+function getVisiblePages(session) {
+  if (!session.pages.length) return [];
+  if (session.prefs.direction === 'webtoon') {
+    return [clamp(session.currentPage, 0, session.pages.length - 1)];
+  }
+  const spreads = buildSpreads(session.pages, session.prefs);
+  const spreadIdx = findSpreadIndexForPage(spreads, session.currentPage);
+  return spreads[spreadIdx] || [session.currentPage];
+}
+
+function getImageFilterCss(prefs) {
+  const parts = [];
+  if (prefs.brightness !== 100) parts.push(`brightness(${prefs.brightness}%)`);
+  if (prefs.contrast !== 100) parts.push(`contrast(${prefs.contrast}%)`);
+  return parts.length ? parts.join(' ') : 'none';
+}
+
+function applyVisualPrefs(session, root) {
+  root.classList.toggle('is-crop', Boolean(session.prefs.crop));
+  const tint = root.querySelector('.reader-warmth-tint');
+  if (tint) {
+    const alpha = clamp((Number(session.prefs.warmth) || 0) / 100, 0, 0.42);
+    tint.style.backgroundColor = `rgba(255, 178, 86, ${alpha.toFixed(3)})`;
+  }
+  const filterVal = getImageFilterCss(session.prefs);
+  root.querySelectorAll('.reader-page-img').forEach((img) => {
+    img.style.filter = filterVal;
+  });
+}
+
+function mountReaderShell(session, root) {
+  root.innerHTML = `
+    <div class="reader-warmth-tint" aria-hidden="true"></div>
+    <div class="reader-stage" id="reader-stage"></div>
+    <div class="reader-corner-pill" id="reader-corner-pill"></div>
+    <div id="reader-status-slot"></div>
+    <div id="reader-jumpback-slot"></div>
+
+    <header class="reader-topbar" id="reader-topbar">
+      <div class="reader-top-left">
+        <button type="button" class="icon-btn" data-rd="close" aria-label="退出阅读器">
+          ${iconHtml('chevron-left')}
+        </button>
+        <div class="reader-title-stack">
+          <div class="reader-book-title">${esc(session.title)}</div>
+          <div class="reader-chapter-sub" id="reader-sub-text">${esc(session.chapterTitle || (session.online ? '在线阅读' : '本地离线'))}</div>
+        </div>
+      </div>
+      <div class="reader-top-right">
+        <div id="reader-tr-pill-host"></div>
+        <button type="button" class="icon-btn" data-rd="tr-drawer" title="翻译与术语表抽屉" aria-label="翻译与术语表">
+          ${iconHtml('sparkles')}
+        </button>
+        <button type="button" class="icon-btn" data-rd="aa" title="阅读设置 (Aa)" aria-label="阅读设置">
+          ${iconHtml('aa')}
+        </button>
+      </div>
+    </header>
+
+    <div id="reader-aa-host"></div>
+
+    <footer class="reader-bottombar" id="reader-bottombar">
+      <div class="reader-scrubber-row">
+        <input id="reader-scrubber" class="reader-scrubber" type="range"
+               min="0" max="${Math.max(0, session.pages.length - 1)}"
+               value="${session.currentPage}" aria-label="阅读进度条" />
+        <span class="reader-page-label" id="reader-page-label"></span>
+      </div>
+      <div class="reader-bottom-actions">
+        <div class="reader-quick-group">
+          <button type="button" class="btn btn-ghost btn-sm" data-rd="thumbs" title="页面缩略图 (G)">
+            ${iconHtml('grid', 'icon-sm')}<span>缩略图</span>
+          </button>
+          ${!session.online ? `
+            <button type="button" class="btn btn-ghost btn-sm" data-rd="bookmarks" title="书签与摘录 (B)">
+              ${iconHtml('bookmark', 'icon-sm')}<span>书签</span>
+            </button>
+          ` : ''}
+          <button type="button" class="btn btn-ghost btn-sm" data-rd="night-toggle" title="临时夜读（不覆盖日间主题）">
+            ${iconHtml(store.appSettings.night_override ? 'sun' : 'moon', 'icon-sm')}
+            <span id="reader-night-label">${store.appSettings.night_override ? '退夜读' : '夜读'}</span>
+          </button>
+        </div>
+        <div class="reader-quick-group">
+          ${session.chapters.length > 1 ? `
+            <button type="button" class="btn btn-secondary btn-sm" data-rd="prev-chapter" ${session.chapterIndex <= 0 ? 'disabled' : ''}>上一话</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-rd="next-chapter" ${session.chapterIndex < 0 || session.chapterIndex >= session.chapters.length - 1 ? 'disabled' : ''}>下一话</button>
+          ` : `
+            <button type="button" class="icon-btn" data-rd="prev-page" aria-label="上一页">${iconHtml('chevron-left', 'icon-sm')}</button>
+            <button type="button" class="icon-btn" data-rd="next-page" aria-label="下一页">${iconHtml('chevron-right', 'icon-sm')}</button>
+          `}
+        </div>
+      </div>
+    </footer>
+  `;
+
+  // 顶栏与底栏阻止事件冒泡至画布
+  root.querySelector('#reader-topbar')?.addEventListener('click', (e) => e.stopPropagation());
+  root.querySelector('#reader-bottombar')?.addEventListener('click', (e) => e.stopPropagation());
+
+  root.querySelector('[data-rd="close"]')?.addEventListener('click', () => closeReader());
+  root.querySelector('[data-rd="tr-drawer"]')?.addEventListener('click', () => {
+    session.aaOpen = false;
+    renderAaPopover(session, root);
+    session.translator?.openTranslateDrawer();
+  });
+  root.querySelector('[data-rd="aa"]')?.addEventListener('click', () => {
+    session.aaOpen = !session.aaOpen;
+    renderAaPopover(session, root);
+  });
+  root.querySelector('[data-rd="thumbs"]')?.addEventListener('click', () => openThumbsDrawer(session, root));
+  root.querySelector('[data-rd="bookmarks"]')?.addEventListener('click', () => openBookmarksDrawer(session, root));
+  root.querySelector('[data-rd="night-toggle"]')?.addEventListener('click', async () => {
+    await updateAppSettings({ night_override: !store.appSettings.night_override });
+    const btn = root.querySelector('[data-rd="night-toggle"]');
+    if (btn) {
+      btn.innerHTML = `${iconHtml(store.appSettings.night_override ? 'sun' : 'moon', 'icon-sm')}<span id="reader-night-label">${store.appSettings.night_override ? '退夜读' : '夜读'}</span>`;
+    }
+    bridge.haptic('light');
+  });
+
+  root.querySelector('[data-rd="prev-page"]')?.addEventListener('click', () => stepPage(session, root, -1));
+  root.querySelector('[data-rd="next-page"]')?.addEventListener('click', () => stepPage(session, root, 1));
+  root.querySelector('[data-rd="prev-chapter"]')?.addEventListener('click', () => switchChapter(session, -1));
+  root.querySelector('[data-rd="next-chapter"]')?.addEventListener('click', () => switchChapter(session, 1));
+
+  // 进度条拖曳
+  const scrubber = root.querySelector('#reader-scrubber');
+  let scrubOrigin = session.currentPage;
+  scrubber?.addEventListener('pointerdown', () => {
+    scrubOrigin = session.currentPage;
+  });
+  scrubber?.addEventListener('input', () => {
+    const target = clamp(Number(scrubber.value) || 0, 0, session.pages.length - 1);
+    const label = root.querySelector('#reader-page-label');
+    if (label) label.textContent = `${target + 1} / ${session.pages.length}`;
+  });
+  scrubber?.addEventListener('change', () => {
+    const target = clamp(Number(scrubber.value) || 0, 0, session.pages.length - 1);
+    jumpToPage(session, root, target, { recordJumpBackFrom: scrubOrigin });
+  });
+}
+
+function updateHud(session) {
+  if (session.destroyed) return;
+  const root = document.getElementById('reader-root');
+  if (!root) return;
+
+  const visible = getVisiblePages(session);
+  const rangeText = formatPageRange(visible, session.pages.length);
+
+  const label = root.querySelector('#reader-page-label');
+  if (label) label.textContent = rangeText;
+  const corner = root.querySelector('#reader-corner-pill');
+  if (corner) {
+    const modeTag = session.prefs.direction === 'webtoon' ? '条漫' : (session.prefs.direction === 'ltr' ? 'LTR' : 'RTL');
+    corner.textContent = `${modeTag} · ${rangeText}`;
+  }
+  const scrubber = root.querySelector('#reader-scrubber');
+  if (scrubber) {
+    scrubber.value = String(session.currentPage);
+    // 日漫 RTL 下把进度条设为从右向左自然符合直觉（条漫/LTR 从左到右）
+    scrubber.style.direction = session.prefs.direction === 'rtl' ? 'rtl' : 'ltr';
+  }
+
+  // 更新顶栏三态翻译胶囊
+  const trHost = root.querySelector('#reader-tr-pill-host');
+  if (trHost && session.translator) {
+    trHost.innerHTML = session.translator.renderModePillHtml();
+    trHost.querySelectorAll('[data-tr-mode]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        session.translator.setMode(btn.dataset.trMode);
+      });
+    });
+  }
+
+  // 更新翻译状态轻胶囊
+  const statusHost = root.querySelector('#reader-status-slot');
+  if (statusHost && session.translator) {
+    statusHost.innerHTML = session.translator.renderStatusPillHtml();
+    const retryBtn = statusHost.querySelector('[data-tr-retry]');
+    if (retryBtn) {
+      retryBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const pg = Number(retryBtn.dataset.trRetry);
+        session.translator.ensurePagesTranslated([pg], { force: true });
+      });
+    }
+  }
+}
+
+function showJumpBack(session, root, fromPage) {
+  if (fromPage === null || fromPage === undefined) return;
+  if (Math.abs(session.currentPage - fromPage) < 3) return;
+  session.jumpBackPage = fromPage;
+  if (session.jumpBackTimer) clearTimeout(session.jumpBackTimer);
+
+  const slot = root.querySelector('#reader-jumpback-slot');
+  if (!slot) return;
+  slot.innerHTML = `
+    <button type="button" class="reader-jumpback-pill" id="reader-jumpback-btn">
+      ${iconHtml('restore', 'icon-sm')}
+      <span>回到第 ${fromPage + 1} 页</span>
+    </button>
+  `;
+  slot.querySelector('#reader-jumpback-btn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const target = session.jumpBackPage;
+    clearJumpBack(session, root);
+    if (target !== null) jumpToPage(session, root, target, { recordJumpBackFrom: null });
+  });
+
+  session.jumpBackTimer = setTimeout(() => clearJumpBack(session, root), 10000);
+}
+
+function clearJumpBack(session, root) {
+  session.jumpBackPage = null;
+  if (session.jumpBackTimer) {
+    clearTimeout(session.jumpBackTimer);
+    session.jumpBackTimer = null;
+  }
+  const slot = root.querySelector('#reader-jumpback-slot');
+  if (slot) slot.innerHTML = '';
+}
+
+function setHudVisible(session, root, visible) {
+  session.hudVisible = Boolean(visible);
+  root.classList.toggle('hud-visible', session.hudVisible);
+  if (!session.hudVisible && session.aaOpen) {
+    session.aaOpen = false;
+    renderAaPopover(session, root);
+  }
+  bridge.setStatusBarHidden(!session.hudVisible);
+}
+
+function resetZoom(session, root) {
+  session.zoom = 1;
+  session.panX = 0;
+  session.panY = 0;
+  applyCanvasTransform(session, root);
+}
+
+function applyCanvasTransform(session, root) {
+  const canvas = root.querySelector('.reader-paged-canvas');
+  if (!canvas) return;
+  if (session.zoom <= 1.01) {
+    canvas.style.transform = 'translate3d(0, 0, 0) scale(1)';
+  } else {
+    canvas.style.transform = `translate3d(${session.panX.toFixed(1)}px, ${session.panY.toFixed(1)}px, 0) scale(${session.zoom.toFixed(3)})`;
+  }
+}
+
+function renderStage(session, root, { restoreAnchor = false } = {}) {
+  const stage = root.querySelector('#reader-stage');
+  if (!stage) return;
+
+  // 先回收旧画布图片内存
+  stage.querySelectorAll('img').forEach((img) => { img.src = ''; });
+  session.mountedStripPages.clear();
+  resetZoom(session, root);
+
+  if (session.prefs.direction === 'webtoon') {
+    stage.classList.add('is-webtoon');
+    renderWebtoonStage(session, root, stage, { restoreAnchor });
+  } else {
+    stage.classList.remove('is-webtoon');
+    renderPagedStage(session, root, stage);
+  }
+}
+
+/**
+ * 单/双页分页模式渲染（支持日漫 RTL / 美漫 LTR + 智能跨页检测 + 缩放平移）
+ */
+function renderPagedStage(session, root, stage) {
+  const spreads = buildSpreads(session.pages, session.prefs);
+  const spreadIdx = findSpreadIndexForPage(spreads, session.currentPage);
+  const visiblePages = spreads[spreadIdx] || [session.currentPage];
+  const isDouble = visiblePages.length > 1;
+  const isRtl = session.prefs.direction === 'rtl';
+  const filterCss = getImageFilterCss(session.prefs);
+
+  stage.innerHTML = `
+    <div class="reader-paged-canvas" id="reader-paged-canvas">
+      <div class="reader-spread ${isRtl ? 'is-rtl' : ''} ${isDouble ? 'is-double' : ''}">
+        ${visiblePages.map((pgIdx) => {
+          const page = session.pages[pgIdx];
+          return `
+            <div class="reader-page-slot" data-page-slot="${pgIdx}">
+              <div class="page-media-frame" data-frame-page="${pgIdx}">
+                <img class="reader-page-img"
+                     data-img-page="${pgIdx}"
+                     src="${esc(page.url)}"
+                     alt="第 ${pgIdx + 1} 页"
+                     draggable="false"
+                     style="filter:${filterCss};" />
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    </div>
+  `;
+
+  // 监听图片实际尺寸，若在双页状态下发现某页实为横版宽跨页，立即自动独享整页（根治 E20）
+  stage.querySelectorAll('.reader-page-img').forEach((img) => {
+    const pgIdx = Number(img.dataset.imgPage);
+    const frame = img.closest('.page-media-frame');
+    const onImgReady = () => {
+      if (session.destroyed) return;
+      const page = session.pages[pgIdx];
+      if (page && img.naturalWidth > 0 && img.naturalHeight > 0) {
+        const hadDims = page.width > 0 && page.height > 0;
+        page.width = img.naturalWidth;
+        page.height = img.naturalHeight;
+        if (!hadDims && isDouble && isPageLandscape(page)) {
+          // 刚探测出宽跨页，重新排布单/双页避免挤坏跨页
+          renderPagedStage(session, root, stage);
+          updateHud(session);
+          return;
+        }
+      }
+      if (frame && session.translator) {
+        session.translator.renderOverlayInto(frame, pgIdx);
+      }
+    };
+    if (img.complete && img.naturalWidth > 0) {
+      onImgReady();
+    } else {
+      img.addEventListener('load', onImgReady, { once: true });
+    }
+    img.addEventListener('error', () => {
+      if (frame) {
+        frame.insertAdjacentHTML(
+          'beforeend',
+          `<div class="badge badge-red" style="position:absolute;top:12px;left:12px;">第 ${pgIdx + 1} 页加载失败</div>`,
+        );
+      }
+    }, { once: true });
+  });
+
+  // 绑定单指点击翻页 / 中心开关HUD / 双击缩放 / 双指捏合缩放
+  bindPagedGestures(session, root, stage);
+
+  // 触发相邻页浏览器预热（仅 1~2 张轻量预热）
+  preloadAdjacent(session, visiblePages);
+  // 触发翻译与进度保存
+  session.translator?.ensurePagesTranslated(visiblePages);
+  scheduleSaveProgress(session);
+  updateHud(session);
+}
+
+function preloadAdjacent(session, visiblePages) {
+  if (!visiblePages.length) return;
+  const maxV = Math.max(...visiblePages);
+  const targets = [maxV + 1, maxV + 2].filter((i) => i >= 0 && i < session.pages.length);
+  for (const idx of targets) {
+    const img = new Image();
+    img.decoding = 'async';
+    img.src = session.pages[idx].url;
+  }
+}
+
+function bindPagedGestures(session, root, stage) {
+  const pointers = new Map();
+  let pinchStartDist = 0;
+  let pinchStartZoom = 1;
+  let dragStartX = 0;
+  let dragStartY = 0;
+  let panStartX = 0;
+  let panStartY = 0;
+  let moved = false;
+  let singleTapTimer = null;
+
+  const dist2 = (a, b) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+
+  const clampPan = () => {
+    const maxX = Math.max(0, (stage.clientWidth * (session.zoom - 1)) / 2 + 40);
+    const maxY = Math.max(0, (stage.clientHeight * (session.zoom - 1)) / 2 + 40);
+    session.panX = clamp(session.panX, -maxX, maxX);
+    session.panY = clamp(session.panY, -maxY, maxY);
+  };
+
+  stage.onpointerdown = (e) => {
+    if (e.target.closest('.translate-bubble')) return;
+    pointers.set(e.pointerId, e);
+    moved = false;
+    if (pointers.size === 1) {
+      dragStartX = e.clientX;
+      dragStartY = e.clientY;
+      panStartX = session.panX;
+      panStartY = session.panY;
+    } else if (pointers.size === 2) {
+      const [a, b] = Array.from(pointers.values());
+      pinchStartDist = Math.max(10, dist2(a, b));
+      pinchStartZoom = session.zoom;
+    }
+  };
+
+  stage.onpointermove = (e) => {
+    if (!pointers.has(e.pointerId)) return;
+    pointers.set(e.pointerId, e);
+
+    if (pointers.size === 2) {
+      const [a, b] = Array.from(pointers.values());
+      const ratio = dist2(a, b) / pinchStartDist;
+      session.zoom = clamp(pinchStartZoom * ratio, 1, 4);
+      if (session.zoom <= 1.02) {
+        session.zoom = 1;
+        session.panX = 0;
+        session.panY = 0;
+      } else {
+        clampPan();
+      }
+      moved = true;
+      applyCanvasTransform(session, root);
+      return;
+    }
+
+    if (pointers.size === 1) {
+      const dx = e.clientX - dragStartX;
+      const dy = e.clientY - dragStartY;
+      if (Math.hypot(dx, dy) > 8) moved = true;
+      if (session.zoom > 1.02) {
+        session.panX = panStartX + dx;
+        session.panY = panStartY + dy;
+        clampPan();
+        applyCanvasTransform(session, root);
+      }
+    }
+  };
+
+  const endPointer = (e) => {
+    if (!pointers.has(e.pointerId)) return;
+    const dx = e.clientX - dragStartX;
+    const dy = e.clientY - dragStartY;
+    const wasSingle = pointers.size === 1;
+    pointers.delete(e.pointerId);
+
+    if (!wasSingle) return;
+
+    // 未放大时支持水平轻扫翻页
+    if (session.zoom <= 1.02 && Math.abs(dx) > 54 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+      const isRtl = session.prefs.direction === 'rtl';
+      const delta = dx < 0 ? (isRtl ? -1 : 1) : (isRtl ? 1 : -1);
+      stepPage(session, root, delta);
+      return;
+    }
+
+    if (moved) return;
+
+    // 检测单指双击缩放
+    const now = Date.now();
+    const isDoubleTap = (now - session.lastTapAt < 280)
+      && Math.hypot(e.clientX - session.lastTapX, e.clientY - session.lastTapY) < 32;
+    session.lastTapAt = now;
+    session.lastTapX = e.clientX;
+    session.lastTapY = e.clientY;
+
+    if (isDoubleTap) {
+      if (singleTapTimer) {
+        clearTimeout(singleTapTimer);
+        singleTapTimer = null;
+      }
+      if (session.zoom > 1.15) {
+        resetZoom(session, root);
+      } else {
+        const rect = stage.getBoundingClientRect();
+        session.zoom = 2.2;
+        session.panX = (rect.width / 2 - (e.clientX - rect.left)) * 0.9;
+        session.panY = (rect.height / 2 - (e.clientY - rect.top)) * 0.9;
+        clampPan();
+        applyCanvasTransform(session, root);
+      }
+      bridge.haptic('light');
+      return;
+    }
+
+    // 单击：短延迟等待双击判定，左 30% / 中 40% / 右 30%
+    const tapX = e.clientX;
+    const rect = stage.getBoundingClientRect();
+    const relX = (tapX - rect.left) / Math.max(1, rect.width);
+
+    singleTapTimer = setTimeout(() => {
+      singleTapTimer = null;
+      if (session.destroyed) return;
+      if (session.aaOpen) {
+        session.aaOpen = false;
+        renderAaPopover(session, root);
+        return;
+      }
+      if (session.zoom > 1.02) {
+        setHudVisible(session, root, !session.hudVisible);
+        return;
+      }
+      if (relX < 0.30) {
+        stepPage(session, root, session.prefs.direction === 'rtl' ? 1 : -1);
+      } else if (relX > 0.70) {
+        stepPage(session, root, session.prefs.direction === 'rtl' ? -1 : 1);
+      } else {
+        setHudVisible(session, root, !session.hudVisible);
+      }
+    }, 220);
+  };
+
+  stage.onpointerup = endPointer;
+  stage.onpointercancel = (e) => pointers.delete(e.pointerId);
+}
+
+/**
+ * 条漫连续纵滚虚拟窗口（严格仅挂载当前 ±3 页 DOM 及时回收内存 E03 + 锚点恢复 E05）
+ */
+function estimateSlotHeight(session, pageIdx, trackWidth) {
+  const remembered = session.pageHeights.get(pageIdx);
+  if (remembered && remembered > 120) return remembered;
+  const page = session.pages[pageIdx];
+  if (page && page.width > 0 && page.height > 0) {
+    return Math.max(240, Math.round((trackWidth * page.height) / page.width));
+  }
+  return Math.max(540, Math.round(trackWidth * 1.42));
+}
+
+function renderWebtoonStage(session, root, stage, { restoreAnchor = false } = {}) {
+  const trackWidth = Math.min(860, stage.clientWidth || window.innerWidth || 820);
+  stage.innerHTML = `
+    <div class="reader-strip-track" id="reader-strip-track">
+      ${session.pages.map((_, idx) => {
+        const h = estimateSlotHeight(session, idx, trackWidth);
+        return `
+          <div class="strip-page-slot" data-strip-idx="${idx}" style="min-height:${h}px;">
+            <div class="strip-placeholder" style="min-height:${h}px;">第 ${idx + 1} 页</div>
+          </div>
+        `;
+      }).join('')}
+    </div>
+  `;
+
+  stage.onpointerdown = null;
+  stage.onpointermove = null;
+  stage.onpointerup = null;
+  stage.onpointercancel = null;
+
+  // 条漫轻点画布开关 HUD
+  stage.onclick = (e) => {
+    if (e.target.closest('.translate-bubble')) return;
+    if (session.aaOpen) {
+      session.aaOpen = false;
+      renderAaPopover(session, root);
+      return;
+    }
+    setHudVisible(session, root, !session.hudVisible);
+  };
+
+  const syncScrollState = () => {
+    if (session.destroyed || session.isRestoringAnchor || session.prefs.direction !== 'webtoon') return;
+    const anchorY = stage.scrollTop + stage.clientHeight * 0.25;
+    const slots = stage.querySelectorAll('.strip-page-slot');
+    let foundIdx = session.currentPage;
+    let foundFrac = 0;
+
+    for (let i = 0; i < slots.length; i++) {
+      const slot = slots[i];
+      const top = slot.offsetTop;
+      const height = Math.max(1, slot.offsetHeight);
+      if (anchorY >= top && anchorY <= top + height) {
+        foundIdx = i;
+        foundFrac = clamp((stage.scrollTop - top) / height, 0, 0.99);
+        break;
+      }
+      if (top > anchorY) {
+        foundIdx = Math.max(0, i - 1);
+        const prev = slots[foundIdx];
+        foundFrac = prev ? clamp((stage.scrollTop - prev.offsetTop) / Math.max(1, prev.offsetHeight), 0, 0.99) : 0;
+        break;
+      }
+      if (i === slots.length - 1) {
+        foundIdx = i;
+        foundFrac = clamp((stage.scrollTop - top) / height, 0, 0.99);
+      }
+    }
+
+    const pageChanged = foundIdx !== session.currentPage;
+    session.currentPage = foundIdx;
+    session.pageFraction = foundFrac;
+
+    if (pageChanged) {
+      updateWebtoonWindow(session, stage);
+      updateHud(session);
+      session.translator?.ensurePagesTranslated([foundIdx]);
+    }
+    scheduleSaveProgress(session);
+  };
+
+  stage.onscroll = () => {
+    if (session.scrollRaf) return;
+    session.scrollRaf = requestAnimationFrame(() => {
+      session.scrollRaf = 0;
+      syncScrollState();
+    });
+  };
+
+  updateWebtoonWindow(session, stage);
+
+  if (restoreAnchor) {
+    scrollWebtoonToAnchor(session, stage, session.currentPage, session.pageFraction);
+  }
+  updateHud(session);
+  session.translator?.ensurePagesTranslated([session.currentPage]);
+}
+
+function scrollWebtoonToAnchor(session, stage, pageIdx, fraction = 0) {
+  const slot = stage.querySelector(`.strip-page-slot[data-strip-idx="${pageIdx}"]`);
+  if (!slot) return;
+  session.isRestoringAnchor = true;
+  const targetTop = slot.offsetTop + clamp(fraction, 0, 0.99) * slot.offsetHeight;
+  stage.scrollTop = Math.max(0, Math.round(targetTop));
+  updateWebtoonWindow(session, stage);
+  requestAnimationFrame(() => {
+    session.isRestoringAnchor = false;
+  });
+}
+
+function updateWebtoonWindow(session, stage) {
+  const minKeep = Math.max(0, session.currentPage - VIRTUAL_RADIUS);
+  const maxKeep = Math.min(session.pages.length - 1, session.currentPage + VIRTUAL_RADIUS);
+  const filterCss = getImageFilterCss(session.prefs);
+
+  // 1. 卸载离开 ±3 窗口的页面 DOM 与位图内存（根治 E03）
+  for (const mountedIdx of Array.from(session.mountedStripPages)) {
+    if (mountedIdx < minKeep || mountedIdx > maxKeep) {
+      const slot = stage.querySelector(`.strip-page-slot[data-strip-idx="${mountedIdx}"]`);
+      if (slot) {
+        const measuredH = slot.offsetHeight || session.pageHeights.get(mountedIdx) || 560;
+        session.pageHeights.set(mountedIdx, measuredH);
+        slot.style.minHeight = `${measuredH}px`;
+        slot.querySelectorAll('img').forEach((img) => { img.src = ''; });
+        slot.innerHTML = `<div class="strip-placeholder" style="min-height:${measuredH}px;">第 ${mountedIdx + 1} 页</div>`;
+      }
+      session.mountedStripPages.delete(mountedIdx);
+    }
+  }
+
+  // 2. 挂载进入 ±3 窗口的页面
+  for (let idx = minKeep; idx <= maxKeep; idx++) {
+    if (session.mountedStripPages.has(idx)) continue;
+    const slot = stage.querySelector(`.strip-page-slot[data-strip-idx="${idx}"]`);
+    const page = session.pages[idx];
+    if (!slot || !page) continue;
+
+    slot.innerHTML = `
+      <div class="page-media-frame" data-frame-page="${idx}">
+        <img class="reader-page-img"
+             data-img-page="${idx}"
+             src="${esc(page.url)}"
+             alt="第 ${idx + 1} 页"
+             decoding="async"
+             draggable="false"
+             style="filter:${filterCss};" />
+      </div>
+    `;
+    session.mountedStripPages.add(idx);
+
+    const frame = slot.querySelector('.page-media-frame');
+    const img = slot.querySelector('.reader-page-img');
+    const onLoad = () => {
+      if (session.destroyed) return;
+      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+        page.width = img.naturalWidth;
+        page.height = img.naturalHeight;
+        const renderedH = img.offsetHeight || slot.offsetHeight;
+        if (renderedH > 80) {
+          session.pageHeights.set(idx, renderedH);
+          slot.style.minHeight = `${renderedH}px`;
+        }
+      }
+      if (frame && session.translator) {
+        session.translator.renderOverlayInto(frame, idx);
+      }
+    };
+    if (img.complete && img.naturalWidth > 0) onLoad();
+    else img.addEventListener('load', onLoad, { once: true });
+  }
+}
+
+function refreshVisibleOverlays(session) {
+  if (session.destroyed || !session.translator) return;
+  const root = document.getElementById('reader-root');
+  if (!root) return;
+  root.querySelectorAll('.page-media-frame[data-frame-page]').forEach((frame) => {
+    const pgIdx = Number(frame.dataset.framePage);
+    session.translator.renderOverlayInto(frame, pgIdx);
+  });
+}
+
+function stepPage(session, root, delta) {
+  if (!session.pages.length) return;
+  const stage = root.querySelector('#reader-stage');
+  if (session.prefs.direction === 'webtoon') {
+    if (!stage) return;
+    stage.scrollBy({ top: delta * Math.round(stage.clientHeight * 0.82), behavior: 'smooth' });
+    return;
+  }
+
+  const spreads = buildSpreads(session.pages, session.prefs);
+  const curSpreadIdx = findSpreadIndexForPage(spreads, session.currentPage);
+  const nextSpreadIdx = curSpreadIdx + delta;
+
+  if (nextSpreadIdx < 0) {
+    if (session.chapters.length > 1 && session.chapterIndex > 0) {
+      switchChapter(session, -1);
+    } else {
+      showToast('已是第一页', 'info', 1300);
+    }
+    return;
+  }
+  if (nextSpreadIdx >= spreads.length) {
+    if (session.chapters.length > 1 && session.chapterIndex >= 0 && session.chapterIndex < session.chapters.length - 1) {
+      switchChapter(session, 1);
+    } else {
+      persistProgressNow(session, { completed: true });
+      showToast('已读完本册最后一页', 'success', 1800);
+    }
+    return;
+  }
+
+  session.currentPage = spreads[nextSpreadIdx][0];
+  session.pageFraction = 0;
+  bridge.haptic('light');
+  resetZoom(session, root);
+  renderPagedStage(session, root, stage);
+}
+
+function jumpToPage(session, root, targetPage, { recordJumpBackFrom = null } = {}) {
+  const clamped = clamp(Number(targetPage) || 0, 0, Math.max(0, session.pages.length - 1));
+  if (recordJumpBackFrom !== null && recordJumpBackFrom !== undefined) {
+    showJumpBack(session, root, recordJumpBackFrom);
+  }
+  session.currentPage = clamped;
+  session.pageFraction = 0;
+  const stage = root.querySelector('#reader-stage');
+  if (!stage) return;
+
+  if (session.prefs.direction === 'webtoon') {
+    scrollWebtoonToAnchor(session, stage, clamped, 0);
+    updateHud(session);
+    session.translator?.ensurePagesTranslated([clamped]);
+    scheduleSaveProgress(session);
+  } else {
+    resetZoom(session, root);
+    renderPagedStage(session, root, stage);
+  }
+}
+
+async function switchChapter(session, delta) {
+  const nextIdx = session.chapterIndex + delta;
+  if (nextIdx < 0 || nextIdx >= session.chapters.length) return;
+  const ch = session.chapters[nextIdx];
+  if (!ch) return;
+
+  if (session.online) {
+    await openReader({
+      online: true,
+      sourceId: session.sourceId,
+      mangaKey: session.mangaKey,
+      chapterKey: ch.key || ch.id,
+      workId: session.workId,
+      title: session.title,
+      chapterTitle: ch.title || `第 ${ch.chapter_number ?? nextIdx + 1} 话`,
+      chapters: session.chapters,
+      chapterIndex: nextIdx,
+      viewerHint: session.viewerHint,
+    }, session.actions);
+  } else if (ch.book_id || ch.id) {
+    await openReader({
+      online: false,
+      bookId: ch.book_id || ch.id,
+      sourceId: session.sourceId,
+      workId: session.workId,
+      title: session.title,
+      chapterTitle: ch.title || '',
+      chapters: session.chapters,
+      chapterIndex: nextIdx,
+      startPage: 0,
+    }, session.actions);
+  }
+}
+
+function scheduleSaveProgress(session) {
+  if (session.online || !session.bookId || session.destroyed) return;
+  if (session.saveTimer) clearTimeout(session.saveTimer);
+  session.saveTimer = setTimeout(() => {
+    session.saveTimer = null;
+    persistProgressNow(session);
+  }, 750);
+}
+
+function persistProgressNow(session, extra = {}) {
+  if (session.online || !session.bookId || !session.pages.length) return;
+  const visible = getVisiblePages(session);
+  const maxVisible = visible.length ? Math.max(...visible) : session.currentPage;
+  const completed = extra.completed ?? (maxVisible >= session.pages.length - 1);
+  const key = `${session.currentPage}:${session.pageFraction.toFixed(2)}:${completed ? 1 : 0}`;
+  if (key === session.lastSavedKey && !extra.completed) return;
+  session.lastSavedKey = key;
+
+  api.saveProgress(session.bookId, {
+    page: session.currentPage,
+    page_fraction: Number(session.pageFraction.toFixed(3)),
+    completed: Boolean(completed),
+    explicitly_unread: false,
+  }).catch(() => {
+    // 离线容错
+  });
+
+  // 同步更新本地内存书库进度，回到书库立刻呈现最新进度
+  const localBook = store.books.find((b) => b.id === session.bookId);
+  if (localBook) {
+    localBook.current_page = session.currentPage;
+    localBook.completed = Boolean(completed);
+    localBook.last_read_at = Date.now();
+  }
+}
+
+async function savePrefPatch(session, root, patch, { rerenderStage = false, reset = false } = {}) {
+  const prevDir = session.prefs.direction;
+  const prevSpread = session.prefs.spread;
+  const prevOffset = session.prefs.spread_offset;
+
+  session.prefs = reset
+    ? normalizePrefs({}, session.viewerHint)
+    : normalizePrefs({ ...session.prefs, ...patch }, session.viewerHint);
+  applyVisualPrefs(session, root);
+  if (rerenderStage) {
+    renderStage(session, root, { restoreAnchor: true });
+  }
+  updateHud(session);
+
+  const scope = session.activeScope;
+  const scopeId = scope === 'book' ? session.bookId : (scope === 'source' ? session.sourceId : null);
+  try {
+    const res = await api.putReaderPrefs({
+      scope,
+      scope_id: scopeId || null,
+      patch: reset ? {} : toBackendPrefsPatch(patch),
+      reset,
+      book_id: session.bookId || null,
+      source_id: session.sourceId || null,
+    }, { silent: true });
+    if (res?.layers) session.prefsLayers = res.layers;
+    if (res?.explanations) session.prefsExplanations = res.explanations;
+    if (res?.effective) {
+      const nextEffective = normalizePrefs(res.effective, session.viewerHint);
+      const layoutChanged = nextEffective.direction !== session.prefs.direction
+        || nextEffective.spread !== session.prefs.spread
+        || nextEffective.spread_offset !== session.prefs.spread_offset
+        || (reset && (nextEffective.direction !== prevDir || nextEffective.spread !== prevSpread || nextEffective.spread_offset !== prevOffset));
+      session.prefs = nextEffective;
+      applyVisualPrefs(session, root);
+      if (layoutChanged) {
+        renderStage(session, root, { restoreAnchor: true });
+        updateHud(session);
+      }
+    }
+  } catch {
+    // 本地即时生效，静默容忍离线
+  }
+  if (session.aaOpen) renderAaPopover(session, root);
+}
+
+/**
+ * Aa 阅读设置浮层：四级预设继承链 + 生效项永久可见可关（根治 E21）
+ */
+function renderAaPopover(session, root) {
+  const host = root.querySelector('#reader-aa-host');
+  if (!host) return;
+  if (!session.aaOpen) {
+    host.innerHTML = '';
+    return;
+  }
+
+  const p = session.prefs;
+  const activeLayer = resolveLayerLabel(session.prefsLayers);
+  const isWebtoon = p.direction === 'webtoon';
+  const activeImageBadges = [];
+  if (p.crop) activeImageBadges.push('裁边');
+  if (p.warmth > 0) activeImageBadges.push(`暖色 ${p.warmth}%`);
+  if (p.brightness !== 100) activeImageBadges.push(`亮度 ${p.brightness}%`);
+  if (p.contrast !== 100) activeImageBadges.push(`对比 ${p.contrast}%`);
+
+  host.innerHTML = `
+    <div class="reader-popover" role="dialog" aria-label="阅读显示设置">
+      <div class="pop-section">
+        <div class="pop-row">
+          <span class="pop-label">四级预设继承</span>
+          <span class="pop-source-tag">当前生效：${esc(activeLayer)}</span>
+        </div>
+        <div class="inherit-chain">
+          <span class="${activeLayer === '内置预设' ? 'badge badge-accent' : ''}">内置预设</span>
+          <span>→</span>
+          <span class="${activeLayer === '用户默认' ? 'badge badge-accent' : ''}">用户默认</span>
+          <span>→</span>
+          <span class="${activeLayer === '来源覆盖' ? 'badge badge-accent' : ''}">来源覆盖</span>
+          <span>→</span>
+          <span class="${activeLayer === '作品覆盖' ? 'badge badge-accent' : ''}">作品覆盖</span>
+        </div>
+        <div class="pop-row" style="margin-top:4px;">
+          <div class="segmented" style="width:100%;" id="aa-scope-seg">
+            ${session.bookId ? `<button type="button" class="segmented-item ${session.activeScope === 'book' ? 'active' : ''}" data-scope="book" style="flex:1;">仅本书</button>` : ''}
+            ${session.sourceId ? `<button type="button" class="segmented-item ${session.activeScope === 'source' ? 'active' : ''}" data-scope="source" style="flex:1;">此来源</button>` : ''}
+            <button type="button" class="segmented-item ${session.activeScope === 'user_default' ? 'active' : ''}" data-scope="user_default" style="flex:1;">全局默认</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="pop-section">
+        <div class="pop-label">阅读方向与模式</div>
+        <div class="segmented" style="width:100%;" id="aa-dir-seg">
+          <button type="button" class="segmented-item ${p.direction === 'rtl' ? 'active' : ''}" data-dir="rtl" style="flex:1;">日漫 RTL</button>
+          <button type="button" class="segmented-item ${p.direction === 'ltr' ? 'active' : ''}" data-dir="ltr" style="flex:1;">美漫 LTR</button>
+          <button type="button" class="segmented-item ${p.direction === 'webtoon' ? 'active' : ''}" data-dir="webtoon" style="flex:1;">条漫纵滚</button>
+        </div>
+
+        ${!isWebtoon ? `
+          <div class="pop-row" style="margin-top:6px;">
+            <span class="pop-label">单 / 双页排布</span>
+            <div class="segmented" id="aa-spread-seg">
+              <button type="button" class="segmented-item ${p.spread === 'auto' ? 'active' : ''}" data-spread="auto">自动</button>
+              <button type="button" class="segmented-item ${p.spread === 'single' ? 'active' : ''}" data-spread="single">单页</button>
+              <button type="button" class="segmented-item ${p.spread === 'double' ? 'active' : ''}" data-spread="double">双页</button>
+            </div>
+          </div>
+          <div class="pop-row">
+            <div>
+              <div class="pop-label">双页偏移校正</div>
+              <div class="text-muted" style="font-size:11px;">跨页错位时切换，自动保护横版大跨页</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="aa-offset-chk" ${p.spread_offset ? 'checked' : ''} />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+        ` : `
+          <div class="text-muted" style="font-size:11px;">条漫模式已开启 ±3 页虚拟窗口内存保护与旋转锚点恢复。</div>
+        `}
+      </div>
+
+      <div class="pop-section">
+        <div class="pop-row">
+          <span class="pop-label">画面与护眼微调</span>
+          ${activeImageBadges.length ? `<span class="badge badge-amber">${esc(activeImageBadges.join(' · '))}</span>` : '<span class="text-muted" style="font-size:11px;">原画未修饰</span>'}
+        </div>
+        <div class="pop-row">
+          <div>
+            <div class="pop-label">安全自动裁边（可逆）</div>
+            <div class="text-muted" style="font-size:11px;">轻柔裁去白边，切条漫/分页均保持可见可关</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="aa-crop-chk" ${p.crop ? 'checked' : ''} />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+
+        <div>
+          <div class="pop-row"><span class="pop-label">暖色护眼</span><span class="text-muted" style="font-size:12px;">${p.warmth}%</span></div>
+          <input type="range" class="pop-slider" id="aa-warmth" min="0" max="40" step="2" value="${p.warmth}" />
+        </div>
+        <div>
+          <div class="pop-row"><span class="pop-label">画面亮度</span><span class="text-muted" style="font-size:12px;">${p.brightness}%</span></div>
+          <input type="range" class="pop-slider" id="aa-brightness" min="60" max="115" step="5" value="${p.brightness}" />
+        </div>
+        <div>
+          <div class="pop-row"><span class="pop-label">画面对比度</span><span class="text-muted" style="font-size:12px;">${p.contrast}%</span></div>
+          <input type="range" class="pop-slider" id="aa-contrast" min="85" max="125" step="5" value="${p.contrast}" />
+        </div>
+      </div>
+
+      <div class="pop-row">
+        <button type="button" class="btn btn-secondary btn-sm" id="aa-reset-btn">
+          ${iconHtml('restore', 'icon-sm')}<span>恢复默认</span>
+        </button>
+        <button type="button" class="btn btn-primary btn-sm" id="aa-done-btn">完成</button>
+      </div>
+    </div>
+  `;
+
+  const pop = host.querySelector('.reader-popover');
+  pop?.addEventListener('click', (e) => e.stopPropagation());
+  pop?.addEventListener('pointerdown', (e) => e.stopPropagation());
+
+  pop?.querySelectorAll('#aa-scope-seg [data-scope]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      session.activeScope = btn.dataset.scope;
+      renderAaPopover(session, root);
+    });
+  });
+
+  pop?.querySelectorAll('#aa-dir-seg [data-dir]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      savePrefPatch(session, root, { direction: btn.dataset.dir }, { rerenderStage: true });
+    });
+  });
+
+  pop?.querySelectorAll('#aa-spread-seg [data-spread]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      savePrefPatch(session, root, { spread: btn.dataset.spread }, { rerenderStage: true });
+    });
+  });
+
+  pop?.querySelector('#aa-offset-chk')?.addEventListener('change', (e) => {
+    savePrefPatch(session, root, { spread_offset: e.target.checked ? 1 : 0 }, { rerenderStage: true });
+  });
+
+  pop?.querySelector('#aa-crop-chk')?.addEventListener('change', (e) => {
+    savePrefPatch(session, root, { crop: e.target.checked });
+  });
+
+  const bindSlider = (id, key) => {
+    const el = pop?.querySelector(id);
+    if (!el) return;
+    el.addEventListener('input', () => {
+      session.prefs[key] = Number(el.value);
+      applyVisualPrefs(session, root);
+    });
+    el.addEventListener('change', () => {
+      savePrefPatch(session, root, { [key]: Number(el.value) });
+    });
+  };
+  bindSlider('#aa-warmth', 'warmth');
+  bindSlider('#aa-brightness', 'brightness');
+  bindSlider('#aa-contrast', 'contrast');
+
+  pop?.querySelector('#aa-reset-btn')?.addEventListener('click', async () => {
+    await savePrefPatch(session, root, {}, { rerenderStage: true, reset: true });
+    showToast('已恢复默认阅读设置', 'info');
+  });
+
+  pop?.querySelector('#aa-done-btn')?.addEventListener('click', () => {
+    session.aaOpen = false;
+    renderAaPopover(session, root);
+  });
+}
+
+function openThumbsDrawer(session, root) {
+  const visible = new Set(getVisiblePages(session));
+  const originPage = session.currentPage;
+
+  openModal({
+    title: `页面缩略图（共 ${session.pages.length} 页）`,
+    sheet: true,
+    wide: true,
+    bodyHtml: `
+      <div class="thumb-grid">
+        ${session.pages.map((p, idx) => `
+          <button type="button" class="thumb-item ${visible.has(idx) ? 'active' : ''}" data-thumb-idx="${idx}">
+            <div class="thumb-img-wrap">
+              <img src="${esc(p.thumb_url || p.url)}" alt="第 ${idx + 1} 页" loading="lazy" />
+            </div>
+            <span class="thumb-num">${idx + 1}</span>
+          </button>
+        `).join('')}
+      </div>
+    `,
+    onMount: (panel, close) => {
+      const activeEl = panel.querySelector('.thumb-item.active');
+      activeEl?.scrollIntoView({ block: 'center', behavior: 'instant' });
+      panel.querySelectorAll('[data-thumb-idx]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const idx = Number(btn.dataset.thumbIdx);
+          close();
+          jumpToPage(session, root, idx, { recordJumpBackFrom: originPage });
+        });
+      });
+    },
+  });
+}
+
+async function openBookmarksDrawer(session, root) {
+  if (session.online || !session.bookId) return;
+  let list = [];
+  try {
+    const res = await api.getBookmarks(session.bookId, { silent: true });
+    list = Array.isArray(res) ? res : (res?.bookmarks || []);
+  } catch {
+    list = [];
+  }
+
+  const originPage = session.currentPage;
+
+  const renderListHtml = () => {
+    if (!list.length) {
+      return `<div class="empty-state" style="padding:28px 12px;"><p class="empty-desc" style="margin:0;">暂无书签或摘录。可一键收藏当前第 ${session.currentPage + 1} 页并写下笔记。</p></div>`;
+    }
+    return list.map((bm) => `
+      <div class="bookmark-row" data-bm-id="${esc(bm.id)}">
+        <div class="bookmark-body" data-bm-jump="${Number(bm.page) || 0}">
+          <div class="bookmark-page">第 ${(Number(bm.page) || 0) + 1} 页 · <span class="text-muted" style="font-weight:400;font-size:12px;">${esc(formatRelativeTime(bm.created_at))}</span></div>
+          ${bm.excerpt ? `<div class="bookmark-note" style="font-style:italic;">“${esc(bm.excerpt)}”</div>` : ''}
+          ${bm.note ? `<div class="bookmark-note">${esc(bm.note)}</div>` : ''}
+        </div>
+        <button type="button" class="icon-btn" data-bm-del="${esc(bm.id)}" aria-label="删除书签" style="color:var(--red);">
+          ${iconHtml('trash', 'icon-sm')}
+        </button>
+      </div>
+    `).join('');
+  };
+
+  openModal({
+    title: '书签与摘录',
+    sheet: true,
+    bodyHtml: `
+      <div style="padding:12px;border-radius:var(--r-md);background:var(--bg-secondary);margin-bottom:14px;">
+        <div style="font-size:13px;font-weight:700;margin-bottom:8px;">收藏当前页（第 ${session.currentPage + 1} 页）</div>
+        <div class="field-group" style="margin-bottom:8px;">
+          <input id="bm-excerpt" class="input" type="text" placeholder="摘录台词（可选）" />
+        </div>
+        <div class="field-group" style="margin-bottom:10px;">
+          <input id="bm-note" class="input" type="text" placeholder="写点阅读笔记（可选）" />
+        </div>
+        <button type="button" class="btn btn-primary btn-sm" id="bm-add-btn">
+          ${iconHtml('bookmark-fill', 'icon-sm')}<span>添加到书签</span>
+        </button>
+      </div>
+      <div id="bm-list-host">${renderListHtml()}</div>
+    `,
+    onMount: (panel, close) => {
+      const bindRows = () => {
+        panel.querySelectorAll('[data-bm-jump]').forEach((el) => {
+          el.addEventListener('click', () => {
+            const target = Number(el.dataset.bmJump) || 0;
+            close();
+            jumpToPage(session, root, target, { recordJumpBackFrom: originPage });
+          });
+        });
+        panel.querySelectorAll('[data-bm-del]').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            const id = btn.dataset.bmDel;
+            await api.deleteBookmark(id);
+            list = list.filter((b) => String(b.id) !== String(id));
+            panel.querySelector('#bm-list-host').innerHTML = renderListHtml();
+            bindRows();
+            showToast('已删除书签', 'info');
+          });
+        });
+      };
+
+      bindRows();
+
+      panel.querySelector('#bm-add-btn')?.addEventListener('click', async () => {
+        const excerpt = panel.querySelector('#bm-excerpt').value.trim();
+        const note = panel.querySelector('#bm-note').value.trim();
+        const created = await api.addBookmark({
+          book_id: session.bookId,
+          page: session.currentPage,
+          note,
+          excerpt,
+        });
+        list.unshift(created?.bookmark || created || {
+          id: `local_${Date.now()}`,
+          book_id: session.bookId,
+          page: session.currentPage,
+          note,
+          excerpt,
+          created_at: Date.now(),
+        });
+        panel.querySelector('#bm-excerpt').value = '';
+        panel.querySelector('#bm-note').value = '';
+        panel.querySelector('#bm-list-host').innerHTML = renderListHtml();
+        bindRows();
+        bridge.haptic('success');
+        showToast('已收藏当前页书签', 'success');
+      });
+    },
+  });
+}
+
+function bindGlobalListeners(session, root) {
+  const onKeyDown = (e) => {
+    if (session.destroyed) return;
+    // 若模态框已打开，让模态框自己的 Escape 处理
+    const modalRoot = document.getElementById('modal-root');
+    if (modalRoot && modalRoot.children.length > 0) return;
+
+    const tag = (e.target?.tagName || '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target?.isContentEditable) {
+      return;
+    }
+
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      if (session.aaOpen) {
+        session.aaOpen = false;
+        renderAaPopover(session, root);
+      } else {
+        closeReader();
+      }
+      return;
+    }
+
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      stepPage(session, root, session.prefs.direction === 'rtl' ? 1 : -1);
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      stepPage(session, root, session.prefs.direction === 'rtl' ? -1 : 1);
+    } else if (e.key === ' ') {
+      e.preventDefault();
+      stepPage(session, root, e.shiftKey ? -1 : 1);
+    } else if (e.key === 'g' || e.key === 'G') {
+      e.preventDefault();
+      openThumbsDrawer(session, root);
+    } else if (e.key === 't' || e.key === 'T') {
+      e.preventDefault();
+      session.translator?.cycleMode();
+    } else if ((e.key === 'b' || e.key === 'B') && !session.online) {
+      e.preventDefault();
+      openBookmarksDrawer(session, root);
+    }
+  };
+
+  // 旋转与 iPad 分屏切换监听：条漫按页内锚点精确恢复(E05)，双页自动模式重新计算单/双页
+  let lastWidth = window.innerWidth;
+  let lastHeight = window.innerHeight;
+  const onResize = () => {
+    if (session.destroyed) return;
+    const anchorPage = session.currentPage;
+    const anchorFraction = session.pageFraction;
+    if (session.resizeTimer) clearTimeout(session.resizeTimer);
+    session.resizeTimer = setTimeout(() => {
+      if (session.destroyed) return;
+      const wChanged = Math.abs(window.innerWidth - lastWidth) > 20;
+      const hChanged = Math.abs(window.innerHeight - lastHeight) > 20;
+      if (!wChanged && !hChanged) return;
+      lastWidth = window.innerWidth;
+      lastHeight = window.innerHeight;
+
+      const stage = root.querySelector('#reader-stage');
+      if (!stage) return;
+
+      if (session.prefs.direction === 'webtoon') {
+        // 宽度变化后清空旧像素高度估算，按新宽度比例重构槽位并精确恢复锚点（E05）
+        session.pageHeights.clear();
+        const trackWidth = Math.min(860, stage.clientWidth || window.innerWidth || 820);
+        stage.querySelectorAll('.strip-page-slot').forEach((slot) => {
+          const idx = Number(slot.dataset.stripIdx);
+          const est = estimateSlotHeight(session, idx, trackWidth);
+          slot.style.minHeight = `${est}px`;
+          const ph = slot.querySelector('.strip-placeholder');
+          if (ph) ph.style.minHeight = `${est}px`;
+        });
+        scrollWebtoonToAnchor(session, stage, anchorPage, anchorFraction);
+      } else if (session.prefs.spread === 'auto') {
+        renderPagedStage(session, root, stage);
+      }
+    }, 120);
+  };
+
+  const onPageHide = () => {
+    persistProgressNow(session);
+  };
+
+  document.addEventListener('keydown', onKeyDown);
+  window.addEventListener('resize', onResize);
+  window.addEventListener('orientationchange', onResize);
+  window.addEventListener('pagehide', onPageHide);
+
+  session.cleanups.push(() => {
+    document.removeEventListener('keydown', onKeyDown);
+    window.removeEventListener('resize', onResize);
+    window.removeEventListener('orientationchange', onResize);
+    window.removeEventListener('pagehide', onPageHide);
+  });
+}

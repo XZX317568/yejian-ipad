@@ -1,0 +1,355 @@
+/* ==========================================================================
+   页间 v6 · 作品详情视图
+   - 横屏双栏 / 竖屏居中清爽布局（零 3D 书脊）
+   - 封面、作者、简介、标签、进度、清晰操作按钮（继续阅读 / 换源迁移 / 本书术语表 / 软删）
+   - 章节列表清晰区分：已读 / 读到第 X 页 / 手动标未读 / 本地离线 vs 在线
+   - 长中文标题绝不挤坏按钮（根治 E17）
+   ========================================================================== */
+
+import { api } from '../api.js';
+import { bridge } from '../bridge.js';
+import { iconHtml } from '../icons.js';
+import {
+  store,
+  navigate,
+  openModal,
+  showToast,
+  esc,
+  bookProgressPercent,
+  formatRelativeTime,
+} from '../state.js';
+
+function normalizeChapters(detail) {
+  const book = detail.book || {};
+  const list = Array.isArray(detail.chapters) ? detail.chapters : [];
+  if (list.length > 0) return list;
+  // 本地单册 CBZ 若后端未展开章节数组，则合成主卷行
+  return [{
+    id: book.id,
+    book_id: book.id,
+    title: detail.chapter_link?.metadata?.chapter_title || book.title || '正文',
+    chapter_number: detail.chapter_link?.metadata?.chapter_number ?? 1,
+    volume_number: detail.chapter_link?.metadata?.volume_number ?? null,
+    current_page: Number(book.current_page) || 0,
+    page_count: Number(book.page_count) || 0,
+    completed: Boolean(detail.reading_state?.completed || book.completed),
+    explicitly_unread: Boolean(detail.reading_state?.explicitly_unread),
+    local: true,
+    updated_at: book.updated_at,
+  }];
+}
+
+function renderChapterStatus(ch) {
+  const badges = [];
+  if (ch.local !== false && ch.downloaded !== false) {
+    badges.push('<span class="badge badge-green">本地离线</span>');
+  } else {
+    badges.push('<span class="badge badge-neutral">在线</span>');
+  }
+  if (ch.explicitly_unread) {
+    badges.push('<span class="badge badge-amber">手动标未读</span>');
+  } else if (ch.completed) {
+    badges.push('<span class="badge badge-neutral">已读</span>');
+  } else if (Number(ch.current_page) > 0) {
+    const total = Number(ch.page_count) || 0;
+    badges.push(`<span class="badge badge-accent">读到第 ${Number(ch.current_page) + 1}${total ? `/${total}` : ''} 页</span>`);
+  }
+  return badges.join('');
+}
+
+export async function renderDetailView(container, actions, bookId) {
+  if (!bookId) {
+    navigate('library');
+    return;
+  }
+
+  container.innerHTML = `<div class="empty-state"><div class="spinner"></div><p class="empty-desc" style="margin-top:12px;">正在加载作品详情…</p></div>`;
+
+  let detail;
+  try {
+    detail = await api.getBookDetail(bookId);
+  } catch (err) {
+    container.innerHTML = `
+      <div class="detail-backbar">
+        <button type="button" class="btn btn-secondary" data-action="back">${iconHtml('chevron-left', 'icon-sm')}<span>返回书库</span></button>
+      </div>
+      <div class="diag-card is-error">
+        <div class="diag-copy">
+          <div class="diag-title">无法加载作品</div>
+          <p class="diag-msg">${esc(err.message)}</p>
+        </div>
+      </div>
+    `;
+    container.querySelector('[data-action="back"]')?.addEventListener('click', () => navigate('library'));
+    return;
+  }
+
+  const book = detail.book || detail;
+  const chapters = normalizeChapters(detail);
+  const bookmarks = Array.isArray(detail.bookmarks) ? detail.bookmarks : [];
+  const readingState = detail.reading_state || {};
+  const chapterLink = detail.chapter_link || null;
+  const pct = bookProgressPercent({ ...book, completed: readingState.completed || book.completed });
+  const coverUrl = api.coverUrl(book.id, book.cover_url);
+  const tags = Array.isArray(book.tags) ? book.tags : [];
+  const sourceId = chapterLink?.metadata?.source_id || book.source_id || '';
+  const workId = chapterLink?.metadata?.manga_id || book.id;
+
+  const isCompleted = Boolean(readingState.completed || book.completed);
+  const isExplicitUnread = Boolean(readingState.explicitly_unread);
+  const primaryReadText = (Number(book.current_page) > 0 && !isCompleted)
+    ? `继续阅读（第 ${Number(book.current_page) + 1} 页）`
+    : (isCompleted ? '重新阅读' : '开始阅读');
+
+  container.innerHTML = `
+    <section class="detail-view">
+      <div class="detail-backbar">
+        <button type="button" class="btn btn-ghost" data-action="back">
+          ${iconHtml('chevron-left', 'icon-sm')}<span>返回</span>
+        </button>
+        <div class="page-actions">
+          <button type="button" class="icon-btn ${book.favorite ? 'active' : ''}" data-action="toggle-fav" aria-label="收藏">
+            ${iconHtml(book.favorite ? 'heart-fill' : 'heart')}
+          </button>
+          <button type="button" class="icon-btn" data-action="edit-meta" aria-label="编辑信息" title="编辑标题与分类">
+            ${iconHtml('edit')}
+          </button>
+        </div>
+      </div>
+
+      <div class="detail-layout">
+        <div class="detail-cover-col">
+          <div class="detail-cover-box">
+            <div class="book-cover">
+              <img src="${esc(coverUrl)}" alt="${esc(book.title)}"
+                   onerror="this.style.display='none';this.nextElementSibling.hidden=false;" />
+              <div class="book-cover-fallback" hidden>${esc(book.title)}</div>
+            </div>
+          </div>
+          <div style="width:100%;max-width:220px;">
+            <div class="progress-track" style="max-width:none;"><div class="progress-fill" style="width:${pct}%"></div></div>
+            <div class="hero-progress-text" style="margin-top:6px;text-align:center;">
+              ${book.page_count ? `共 ${book.page_count} 页 · ${pct}%` : `${pct}%`}
+            </div>
+          </div>
+        </div>
+
+        <div class="detail-meta-col">
+          <h1 class="detail-title">${esc(book.title)}</h1>
+          <div class="detail-author">
+            ${esc(book.author || '未知作者')}
+            ${book.category ? ` · 分类：${esc(book.category)}` : ''}
+            ${sourceId ? ` · 来源：${esc(sourceId)}` : ' · 本地归档'}
+          </div>
+
+          <div class="detail-tags">
+            ${isCompleted ? '<span class="badge badge-green">已读完</span>' : ''}
+            ${isExplicitUnread ? '<span class="badge badge-amber">手动标未读</span>' : ''}
+            ${book.last_read_at ? `<span class="badge badge-neutral">上次阅读 ${esc(formatRelativeTime(book.last_read_at))}</span>` : ''}
+            ${tags.map((t) => `<span class="badge badge-neutral">${esc(t)}</span>`).join('')}
+          </div>
+
+          ${book.description ? `<p class="detail-desc">${esc(book.description)}</p>` : ''}
+
+          <div class="detail-actions">
+            <button type="button" class="btn btn-primary" data-action="read-now">
+              ${iconHtml('book-open', 'icon-sm')}<span>${esc(primaryReadText)}</span>
+            </button>
+            <button type="button" class="btn btn-secondary" data-action="migrate">
+              ${iconHtml('swap', 'icon-sm')}<span>换源迁移</span>
+            </button>
+            <button type="button" class="btn btn-secondary" data-action="glossary">
+              ${iconHtml('glossary', 'icon-sm')}<span>本书术语表</span>
+            </button>
+            <button type="button" class="btn btn-danger" data-action="soft-delete">
+              ${iconHtml('trash', 'icon-sm')}<span>移入回收站</span>
+            </button>
+          </div>
+
+          <div class="detail-section-title">
+            <span>章节与卷册（${chapters.length}）</span>
+            <div class="page-actions">
+              <button type="button" class="btn btn-ghost btn-sm" data-action="mark-all-read">标已读</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-action="mark-all-unread">标未读</button>
+            </div>
+          </div>
+
+          <div class="chapter-list">
+            ${chapters.map((ch, idx) => {
+              const targetBookId = ch.book_id || book.id;
+              const isRead = Boolean(ch.completed) && !ch.explicitly_unread;
+              const titleText = ch.title || (ch.chapter_number != null ? `第 ${ch.chapter_number} 话` : `章节 ${idx + 1}`);
+              return `
+                <div class="chapter-row ${isRead ? 'is-read' : ''}">
+                  <div class="chapter-main" data-chapter-read="${esc(targetBookId)}" data-chapter-page="${Number(ch.current_page) || 0}">
+                    <div class="chapter-title" title="${esc(titleText)}">${esc(titleText)}</div>
+                    <div class="chapter-sub">
+                      ${renderChapterStatus(ch)}
+                      ${ch.page_count ? `<span>${ch.page_count} 页</span>` : ''}
+                      ${ch.updated_at ? `<span>${esc(formatRelativeTime(ch.updated_at))}</span>` : ''}
+                    </div>
+                  </div>
+                  <div class="chapter-btns">
+                    <button type="button" class="btn btn-secondary btn-sm"
+                            data-chapter-toggle-unread="${esc(targetBookId)}"
+                            data-next-unread="${isRead ? '1' : '0'}">
+                      ${isRead ? '标未读' : '标已读'}
+                    </button>
+                    <button type="button" class="btn btn-primary btn-sm"
+                            data-chapter-read="${esc(targetBookId)}"
+                            data-chapter-page="${Number(ch.current_page) || 0}">
+                      阅读
+                    </button>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+
+          ${bookmarks.length ? `
+            <div class="detail-section-title">
+              <span>书签与摘录（${bookmarks.length}）</span>
+            </div>
+            <div>
+              ${bookmarks.map((bm) => `
+                <div class="bookmark-row">
+                  <div class="bookmark-body" data-bm-open="${Number(bm.page) || 0}">
+                    <div class="bookmark-page">第 ${(Number(bm.page) || 0) + 1} 页</div>
+                    ${bm.note || bm.excerpt ? `<div class="bookmark-note">${esc(bm.note || bm.excerpt)}</div>` : ''}
+                  </div>
+                  <button type="button" class="icon-btn" data-bm-del="${esc(bm.id)}" aria-label="删除书签">
+                    ${iconHtml('trash', 'icon-sm')}
+                  </button>
+                </div>
+              `).join('')}
+            </div>
+          ` : ''}
+        </div>
+      </div>
+    </section>
+  `;
+
+  container.onclick = async (e) => {
+    const bmOpen = e.target.closest('[data-bm-open]');
+    if (bmOpen) {
+      actions.openReader({
+        bookId: book.id,
+        title: book.title,
+        sourceId,
+        workId,
+        startPage: Number(bmOpen.getAttribute('data-bm-open')) || 0,
+      });
+      return;
+    }
+
+    const bmDel = e.target.closest('[data-bm-del]');
+    if (bmDel) {
+      await api.deleteBookmark(bmDel.getAttribute('data-bm-del'));
+      showToast('已删除书签', 'info');
+      renderDetailView(container, actions, bookId);
+      return;
+    }
+
+    const toggleUnread = e.target.closest('[data-chapter-toggle-unread]');
+    if (toggleUnread) {
+      const targetId = toggleUnread.getAttribute('data-chapter-toggle-unread');
+      const toUnread = toggleUnread.getAttribute('data-next-unread') === '1';
+      await api.patchBook(targetId, toUnread ? { mark_unread: true } : { mark_read: true });
+      bridge.haptic('light');
+      showToast(toUnread ? '已手动标为未读' : '已标为已读', 'success');
+      renderDetailView(container, actions, bookId);
+      return;
+    }
+
+    const chRead = e.target.closest('[data-chapter-read]');
+    if (chRead) {
+      const targetId = chRead.getAttribute('data-chapter-read');
+      const startPage = Number(chRead.getAttribute('data-chapter-page')) || 0;
+      actions.openReader({
+        bookId: targetId,
+        title: book.title,
+        sourceId,
+        workId,
+        startPage,
+      });
+      return;
+    }
+
+    const actionEl = e.target.closest('[data-action]');
+    if (!actionEl) return;
+    const act = actionEl.getAttribute('data-action');
+    if (act === 'back') {
+      navigate(store.previousRoute || 'library');
+    } else if (act === 'read-now') {
+      actions.openReader({
+        bookId: book.id,
+        title: book.title,
+        sourceId,
+        workId,
+      });
+    } else if (act === 'toggle-fav') {
+      await api.patchBook(book.id, { favorite: !book.favorite });
+      bridge.haptic('light');
+      renderDetailView(container, actions, bookId);
+    } else if (act === 'mark-all-read') {
+      await api.patchBook(book.id, { mark_read: true });
+      showToast('已标记为已读', 'success');
+      renderDetailView(container, actions, bookId);
+    } else if (act === 'mark-all-unread') {
+      await api.patchBook(book.id, { mark_unread: true });
+      showToast('已手动标为未读', 'success');
+      renderDetailView(container, actions, bookId);
+    } else if (act === 'glossary') {
+      actions.openGlossaryDrawer(workId, book.title);
+    } else if (act === 'migrate') {
+      actions.openMigrationModal({
+        fromSourceId: sourceId || 'local',
+        fromMangaKey: chapterLink?.metadata?.manga_id || book.id,
+        mangaTitle: book.title,
+        bookId: book.id,
+        chapters: chapters.map((ch) => ({
+          chapter_id: String(ch.id || ch.book_id || book.id),
+          title: ch.title || book.title,
+          chapter_number: ch.chapter_number ?? null,
+          volume_number: ch.volume_number ?? null,
+          current_page: Number(ch.current_page) || 0,
+          page_count: Number(ch.page_count) || 0,
+          completed: Boolean(ch.completed),
+          explicitly_unread: Boolean(ch.explicitly_unread),
+        })),
+      });
+    } else if (act === 'soft-delete') {
+      await api.softDeleteBook(book.id);
+      showToast('已移入回收站，可随时恢复', 'info');
+      navigate('library');
+    } else if (act === 'edit-meta') {
+      openModal({
+        title: '编辑作品信息',
+        bodyHtml: `
+          <div class="field-group">
+            <label class="field-label" for="edit-book-title">书名</label>
+            <input id="edit-book-title" class="input" value="${esc(book.title)}" />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="edit-book-cat">分类</label>
+            <input id="edit-book-cat" class="input" value="${esc(book.category || '')}" placeholder="默认" />
+          </div>
+        `,
+        footerHtml: `
+          <button type="button" class="btn btn-secondary" data-modal-close>取消</button>
+          <button type="button" class="btn btn-primary" id="save-book-meta">保存</button>
+        `,
+        onMount: (panel, close) => {
+          panel.querySelector('#save-book-meta')?.addEventListener('click', async () => {
+            const title = panel.querySelector('#edit-book-title').value.trim();
+            const category = panel.querySelector('#edit-book-cat').value.trim();
+            await api.patchBook(book.id, { title: title || undefined, category });
+            close();
+            showToast('作品信息已更新', 'success');
+            renderDetailView(container, actions, bookId);
+          });
+        },
+      });
+    }
+  };
+}
