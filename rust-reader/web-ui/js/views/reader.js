@@ -551,20 +551,29 @@ function mountReaderShell(session, root) {
   root.querySelector('[data-rd="prev-chapter"]')?.addEventListener('click', () => switchChapter(session, -1));
   root.querySelector('[data-rd="next-chapter"]')?.addEventListener('click', () => switchChapter(session, 1));
 
-  // 进度条拖曳
+  // 进度条拖曳（每次按下刷新起始页；支持键盘/脚本直接派发 input/change，避免拿到过期原页）
   const scrubber = root.querySelector('#reader-scrubber');
-  let scrubOrigin = session.currentPage;
+  let scrubOrigin = null;
   scrubber?.addEventListener('pointerdown', () => {
     scrubOrigin = session.currentPage;
   });
+  scrubber?.addEventListener('touchstart', () => {
+    scrubOrigin = session.currentPage;
+  }, { passive: true });
+  scrubber?.addEventListener('blur', () => {
+    scrubOrigin = null;
+  });
   scrubber?.addEventListener('input', () => {
+    if (scrubOrigin === null) scrubOrigin = session.currentPage;
     const target = clamp(Number(scrubber.value) || 0, 0, session.pages.length - 1);
     const label = root.querySelector('#reader-page-label');
     if (label) label.textContent = `${target + 1} / ${session.pages.length}`;
   });
   scrubber?.addEventListener('change', () => {
     const target = clamp(Number(scrubber.value) || 0, 0, session.pages.length - 1);
-    jumpToPage(session, root, target, { recordJumpBackFrom: scrubOrigin });
+    const fromPage = scrubOrigin !== null ? scrubOrigin : session.currentPage;
+    scrubOrigin = null;
+    jumpToPage(session, root, target, { recordJumpBackFrom: fromPage });
   });
 }
 
@@ -617,9 +626,9 @@ function updateHud(session) {
   }
 }
 
-function showJumpBack(session, root, fromPage) {
+function showJumpBack(session, root, fromPage, targetPage = session.currentPage) {
   if (fromPage === null || fromPage === undefined) return;
-  if (Math.abs(session.currentPage - fromPage) < 3) return;
+  if (Math.abs(targetPage - fromPage) < 3) return;
   session.jumpBackPage = fromPage;
   if (session.jumpBackTimer) clearTimeout(session.jumpBackTimer);
 
@@ -631,11 +640,16 @@ function showJumpBack(session, root, fromPage) {
       <span>回到第 ${fromPage + 1} 页</span>
     </button>
   `;
-  slot.querySelector('#reader-jumpback-btn')?.addEventListener('click', (e) => {
+  const btn = slot.querySelector('#reader-jumpback-btn');
+  btn?.addEventListener('pointerdown', (e) => e.stopPropagation());
+  btn?.addEventListener('click', (e) => {
     e.stopPropagation();
     const target = session.jumpBackPage;
     clearJumpBack(session, root);
-    if (target !== null) jumpToPage(session, root, target, { recordJumpBackFrom: null });
+    if (target !== null) {
+      bridge.haptic('light');
+      jumpToPage(session, root, target, { recordJumpBackFrom: null });
+    }
   });
 
   session.jumpBackTimer = setTimeout(() => clearJumpBack(session, root), 10000);
@@ -1159,11 +1173,11 @@ function stepPage(session, root, delta) {
 
 function jumpToPage(session, root, targetPage, { recordJumpBackFrom = null } = {}) {
   const clamped = clamp(Number(targetPage) || 0, 0, Math.max(0, session.pages.length - 1));
-  if (recordJumpBackFrom !== null && recordJumpBackFrom !== undefined) {
-    showJumpBack(session, root, recordJumpBackFrom);
-  }
   session.currentPage = clamped;
   session.pageFraction = 0;
+  if (recordJumpBackFrom !== null && recordJumpBackFrom !== undefined) {
+    showJumpBack(session, root, recordJumpBackFrom, clamped);
+  }
   const stage = root.querySelector('#reader-stage');
   if (!stage) return;
 

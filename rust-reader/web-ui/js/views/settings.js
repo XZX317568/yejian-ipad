@@ -703,8 +703,13 @@ export async function renderSettingsView(container, actions) {
       const fileName = res?.file_name || `yejian-backup-${new Date().toISOString().slice(0, 10)}.zip`;
       if (exportedPath) lastExportedBackupPath = exportedPath;
 
+      let shareErrorMsg = '';
       if (bridge.isIosNative() && exportedPath) {
-        await bridge.shareFile(exportedPath, fileName);
+        try {
+          await bridge.shareFile(exportedPath, fileName);
+        } catch (shareErr) {
+          shareErrorMsg = shareErr?.message || '系统分享面板打开失败';
+        }
       }
 
       const outHost = container.querySelector('#backup-export-result');
@@ -725,8 +730,13 @@ export async function renderSettingsView(container, actions) {
           openBackupRestoreModal(actions, exportedPath);
         });
       }
-      bridge.haptic('success');
-      showToast(`已导出备份：${fileName}`, 'success');
+      if (shareErrorMsg) {
+        bridge.haptic('warning');
+        showToast(`备份已导出，但系统分享失败：${shareErrorMsg}`, 'error', 4200);
+      } else {
+        bridge.haptic('success');
+        showToast(`已导出备份：${fileName}`, 'success');
+      }
     } finally {
       btn.disabled = false;
     }

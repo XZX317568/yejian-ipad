@@ -127,7 +127,15 @@ export const bridge = {
    */
   async shareFile(pathOrUrl, filename = 'yejian-export.json') {
     if (isIosNative()) {
-      return postNative('shareFile', { path: pathOrUrl, filename }, false);
+      const res = await postNative('shareFile', { path: pathOrUrl, filename }, true);
+      if (res && res.ok === false && res.error) {
+        throw new Error(String(res.error));
+      }
+      return {
+        native: true,
+        shared: Boolean(res?.ok ?? true),
+        ...(res && typeof res === 'object' ? res : {}),
+      };
     }
     if (typeof pathOrUrl === 'string' && pathOrUrl.startsWith('blob:')) {
       const a = document.createElement('a');

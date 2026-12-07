@@ -10,7 +10,7 @@
 .translate-mode-pill {
   display: inline-flex;
   align-items: center;
-  padding: 3px;
+  padding: 2px;
   border-radius: var(--r-pill);
   background: var(--fill-2);
   gap: 2px;
@@ -18,9 +18,9 @@
 }
 
 .translate-mode-btn {
-  min-height: 36px;
-  min-width: 44px;
-  padding: 0 10px;
+  min-height: var(--touch-min);
+  min-width: var(--touch-min);
+  padding: 0 11px;
   border-radius: var(--r-pill);
   font-size: 12px;
   font-weight: 700;
@@ -28,6 +28,13 @@
   white-space: nowrap;
   transition: background-color var(--t-fast) var(--ease-apple),
               color var(--t-fast) var(--ease-apple);
+}
+
+@media (max-width: 520px) {
+  .translate-mode-btn {
+    min-width: 40px;
+    padding: 0 8px;
+  }
 }
 
 .translate-mode-btn.active {
@@ -39,7 +46,7 @@
 /* ── 翻译状态轻胶囊（旋转 / 缓存命中 / 失败轻点重试） ── */
 .translate-status-pill {
   position: absolute;
-  top: calc(68px + var(--safe-top));
+  top: calc(70px + var(--safe-top));
   left: 50%;
   transform: translateX(-50%);
   z-index: var(--z-reader-hud);
@@ -109,12 +116,13 @@
   box-shadow: 0 2px 12px rgba(0, 122, 255, 0.28);
 }
 
-/* 竖排日漫气泡 */
+/* 竖排日漫气泡（增大列距与内边距留白，提升竖排与双语易读性） */
 .translate-bubble.is-vertical {
   writing-mode: vertical-rl;
   text-orientation: mixed;
-  line-height: 1.18;
-  letter-spacing: 0.02em;
+  padding: 6px 8px;
+  line-height: 1.36;
+  letter-spacing: 0.04em;
 }
 
 /* 拟声词/招牌轻柔和样式 */
@@ -180,7 +188,7 @@
   width: min(560px, calc(100vw - 24px));
   max-height: 44dvh;
   overflow-y: auto;
-  padding: 14px 16px;
+  padding: 12px 15px;
   border-radius: var(--r-xl);
   background: var(--glass-thick);
   backdrop-filter: blur(26px) saturate(190%);
@@ -190,8 +198,31 @@
   animation: slideUp var(--t-fast) var(--ease-apple);
 }
 
+/* HUD 展开时切换为轻盈紧凑态，与底栏保持透气缝隙、避免底部双条叠得过厚 */
 .reader-root.hud-visible .bilingual-card {
-  bottom: calc(116px + var(--safe-bottom));
+  bottom: calc(118px + var(--safe-bottom));
+  padding: 10px 14px;
+  border-radius: var(--r-lg);
+  max-height: 36dvh;
+}
+
+.reader-root.hud-visible .bilingual-card .bilingual-head {
+  margin-bottom: 6px;
+}
+
+.reader-root.hud-visible .bilingual-card .bilingual-original {
+  padding: 5px 9px;
+  margin-bottom: 6px;
+  font-size: var(--text-caption);
+}
+
+.reader-root.hud-visible .bilingual-card .bilingual-translated {
+  font-size: var(--text-subhead);
+  margin-bottom: 6px;
+}
+
+.reader-root.hud-visible .bilingual-card .bilingual-notes {
+  margin-bottom: 6px;
 }
 
 .bilingual-head {

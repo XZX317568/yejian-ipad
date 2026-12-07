@@ -149,6 +149,32 @@
   cursor: pointer;
 }
 
+@media (max-width: 560px) {
+  .library-categories {
+    padding-right: 28px;
+    -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 28px), transparent 100%);
+    mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 28px), transparent 100%);
+  }
+}
+
+@media (max-width: 480px) {
+  .library-toolbar {
+    gap: var(--sp-2);
+  }
+  .library-toolbar .search-field {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+  .library-toolbar-right {
+    flex: 1 1 100%;
+    justify-content: space-between;
+  }
+  .library-toolbar .sort-select {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+}
+
 /* ── 批量选择操作条 ── */
 .batch-bar {
   position: sticky;

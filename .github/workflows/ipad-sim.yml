@@ -1,18 +1,19 @@
-name: 页间 iPad 模拟器截图
+name: 页间 iPad 模拟器冒烟与自动打包
 
 on:
   workflow_dispatch:
   push:
     branches: [main]
     paths:
-      - "rust-reader/src/**"
       - "rust-reader/crates/reader-core/**"
       - "rust-reader/crates/source-engine/**"
-      - "rust-reader/vendor/**"
-      - "rust-reader/platform/**"
+      - "rust-reader/crates/translator/**"
+      - "rust-reader/crates/yejian-server/**"
+      - "rust-reader/web-ui/**"
+      - "rust-reader/platform/ios/**"
       - "rust-reader/Cargo*"
-      - "tools/*ipad*"
       - "tools/build-rust-ios.sh"
+      - "tools/capture-ipad-simulator.sh"
       - ".github/workflows/ipad-sim.yml"
 
 permissions:
@@ -32,31 +33,37 @@ jobs:
       CARGO_BUILD_JOBS: "3"
       CARGO_INCREMENTAL: "0"
       RUSTUP_TOOLCHAIN: "1.97.0"
+      IPHONEOS_DEPLOYMENT_TARGET: "15.0"
 
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - name: 检查验收关卡
-        run: python3 tools/test-ipad-snapshots.py
+      - name: 校验内置前端资源
+        run: |
+          test -f rust-reader/web-ui/index.html
+          test -f rust-reader/web-ui/js/app.js
 
       - name: 准备模拟器工具链
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-apple-ios-sim
           xcodebuild -version
 
-      - name: 编译模拟器版本
+      - name: 编译模拟器版本（v6 yejian-server）
         run: |
-          bash tools/build-rust-ios.sh --sim
+          bash tools/build-rust-ios.sh --sim --package yejian-server
           xcodebuild -project rust-reader/platform/ios/Yejian.xcodeproj -scheme Yejian \
             -configuration Debug -sdk iphonesimulator \
             -destination 'generic/platform=iOS Simulator' \
             ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
             ENABLE_DEBUG_DYLIB=NO \
             -derivedDataPath "$RUNNER_TEMP/sim-build" build-for-testing CODE_SIGN_IDENTITY=-
+          APP="$RUNNER_TEMP/sim-build/Build/Products/Debug-iphonesimulator/Yejian.app"
+          test -f "$APP/web-ui/index.html"
+          test -f "$APP/web-ui/js/app.js"
 
-      - name: 启动 iPad 模拟器并截图
+      - name: 启动 iPad 模拟器并运行 v6 WKWebView 旋转冒烟测试
         run: |
           mkdir -p artifacts/rust/ipad-sim
           bash tools/capture-ipad-simulator.sh \
@@ -64,10 +71,59 @@ jobs:
             artifacts/rust/ipad-sim "$RUNNER_TEMP/sim-build" \
             2>&1 | tee artifacts/rust/ipad-sim/capture.log
 
-      - name: 核对全部画面证据
-        run: python3 tools/verify-ipad-snapshots.py artifacts/rust/ipad-sim
+      - name: 核对模拟器冒烟证据
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, struct, sys
 
-      - name: 保存截图
+          out = pathlib.Path("artifacts/rust/ipad-sim")
+          report_path = out / "v6-smoke.json"
+          if not report_path.is_file():
+              sys.exit("missing artifacts/rust/ipad-sim/v6-smoke.json")
+          report = json.loads(report_path.read_text(encoding="utf-8"))
+          if report.get("webview_ready") is not True:
+              sys.exit(f"v6-smoke.json webview_ready != true: {report}")
+          if report.get("rotation_passed") is not True:
+              sys.exit(f"v6-smoke.json rotation_passed != true: {report}")
+
+          def display_size(png_bytes):
+              if len(png_bytes) <= 32 or png_bytes[:8] != b"\x89PNG\r\n\x1a\n" or png_bytes[12:16] != b"IHDR":
+                  raise ValueError("invalid PNG header")
+              width, height = struct.unpack(">II", png_bytes[16:24])
+              offset = 8
+              while offset + 12 <= len(png_bytes):
+                  size = struct.unpack_from(">I", png_bytes, offset)[0]
+                  kind = png_bytes[offset + 4:offset + 8]
+                  data = png_bytes[offset + 8:offset + 8 + size]
+                  if kind == b"eXIf" and len(data) >= 8 and data[:2] in (b"II", b"MM"):
+                      order = "<" if data[:2] == b"II" else ">"
+                      ifd = struct.unpack_from(order + "I", data, 4)[0]
+                      count = struct.unpack_from(order + "H", data, ifd)[0]
+                      for idx in range(count):
+                          entry = ifd + 2 + 12 * idx
+                          tag, _, _ = struct.unpack_from(order + "HHI", data, entry)
+                          if tag == 274:
+                              orient = struct.unpack_from(order + "H", data, entry + 8)[0]
+                              if orient >= 5:
+                                  return height, width
+                              return width, height
+                  offset += size + 12
+              return width, height
+
+          for fname, expect_landscape in (("v6-portrait.png", False), ("v6-landscape.png", True)):
+              p = out / fname
+              if not p.is_file():
+                  sys.exit(f"missing screenshot: {p}")
+              w, h = display_size(p.read_bytes())
+              if expect_landscape and not (w > h):
+                  sys.exit(f"{fname} expected landscape (w>h), got {w}x{h}")
+              if (not expect_landscape) and not (h > w):
+                  sys.exit(f"{fname} expected portrait (h>w), got {w}x{h}")
+              print(f"Verified {fname}: {w}x{h}")
+          print("Verified v6-smoke.json:", json.dumps(report, ensure_ascii=False))
+          PY
+
+      - name: 保存模拟器冒烟证据
         if: always()
         uses: actions/upload-artifact@v7
         with:

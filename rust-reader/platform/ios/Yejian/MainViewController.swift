@@ -142,6 +142,7 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
         let wv = WKWebView(frame: view.bounds, configuration: configuration)
         wv.translatesAutoresizingMaskIntoConstraints = false
+        wv.accessibilityIdentifier = "yejian.webview"
         wv.navigationDelegate = self
         wv.uiDelegate = self
         wv.isOpaque = false
@@ -174,6 +175,7 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private func setupOverlay() {
         overlayView.translatesAutoresizingMaskIntoConstraints = false
         overlayView.backgroundColor = Self.adaptivePaperBackground
+        overlayView.accessibilityIdentifier = "yejian.loading.overlay"
 
         let stack = UIStackView()
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -206,6 +208,7 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
             return outgoing
         }
         retryButton.configuration = retryConfig
+        retryButton.accessibilityIdentifier = "yejian.retry.button"
         retryButton.isHidden = true
         retryButton.addTarget(self, action: #selector(handleRetryTapped), for: .touchUpInside)
 
@@ -420,6 +423,29 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     // MARK: - WKUIDelegate
 
+    /// Returns the topmost view controller safe to present a JavaScript alert on,
+    /// or `nil` when presenting would be ignored by UIKit (not in window, active transition,
+    /// or a system modal sheet/picker already covering the scene).
+    private func topMostPresenter() -> UIViewController? {
+        guard view.window != nil else { return nil }
+        var current: UIViewController = self
+        while let presented = current.presentedViewController {
+            if presented.isBeingDismissed {
+                return nil
+            }
+            current = presented
+        }
+        if current.isBeingPresented || current.isBeingDismissed {
+            return nil
+        }
+        if current is UIAlertController
+            || current is UIDocumentPickerViewController
+            || current is UIActivityViewController {
+            return nil
+        }
+        return current
+    }
+
     func webView(
         _ webView: WKWebView,
         createWebViewWith configuration: WKWebViewConfiguration,
@@ -440,9 +466,20 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping () -> Void
     ) {
+        var settled = false
+        let finishOnce = {
+            guard !settled else { return }
+            settled = true
+            completionHandler()
+        }
+
+        guard let presenter = topMostPresenter() else {
+            finishOnce()
+            return
+        }
         let alert = UIAlertController(title: "页间", message: message, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "确定", style: .default) { _ in completionHandler() })
-        present(alert, animated: true)
+        alert.addAction(UIAlertAction(title: "确定", style: .default) { _ in finishOnce() })
+        presenter.present(alert, animated: true)
     }
 
     func webView(
@@ -451,10 +488,21 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping (Bool) -> Void
     ) {
+        var settled = false
+        let finishOnce: (Bool) -> Void = { confirmed in
+            guard !settled else { return }
+            settled = true
+            completionHandler(confirmed)
+        }
+
+        guard let presenter = topMostPresenter() else {
+            finishOnce(false)
+            return
+        }
         let alert = UIAlertController(title: "页间", message: message, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(false) })
-        alert.addAction(UIAlertAction(title: "确定", style: .default) { _ in completionHandler(true) })
-        present(alert, animated: true)
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in finishOnce(false) })
+        alert.addAction(UIAlertAction(title: "确定", style: .default) { _ in finishOnce(true) })
+        presenter.present(alert, animated: true)
     }
 
     func webView(
@@ -464,14 +512,25 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping (String?) -> Void
     ) {
+        var settled = false
+        let finishOnce: (String?) -> Void = { text in
+            guard !settled else { return }
+            settled = true
+            completionHandler(text)
+        }
+
+        guard let presenter = topMostPresenter() else {
+            finishOnce(nil)
+            return
+        }
         let alert = UIAlertController(title: "页间", message: prompt, preferredStyle: .alert)
         alert.addTextField { field in
             field.text = defaultText
         }
-        alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(nil) })
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in finishOnce(nil) })
         alert.addAction(UIAlertAction(title: "确定", style: .default) { _ in
-            completionHandler(alert.textFields?.first?.text)
+            finishOnce(alert.textFields?.first?.text)
         })
-        present(alert, animated: true)
+        presenter.present(alert, animated: true)
     }
 }

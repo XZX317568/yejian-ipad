@@ -1665,3 +1665,35 @@ fn cross_source_migration_preserves_all_six_boundary_invariants() {
     assert_eq!(imiss.preserve_read_state, "in_progress");
     assert!(imiss.warning.as_deref().is_some_and(|w| !w.is_empty()));
 }
+
+#[test]
+fn migration_chapter_input_defaults_omitted_progress_fields() {
+    let minimal: MigrationChapterInput = serde_json::from_value(json!({
+        "chapter_id": "ch-minimal-1",
+        "title": "Chapter 1"
+    }))
+    .expect("minimal MigrationChapterInput JSON must deserialize with defaults");
+
+    assert_eq!(minimal.chapter_id, "ch-minimal-1");
+    assert_eq!(minimal.title, "Chapter 1");
+    assert_eq!(minimal.chapter_number, None);
+    assert_eq!(minimal.volume_number, None);
+    assert_eq!(minimal.current_page, 0);
+    assert_eq!(minimal.page_count, 0);
+    assert!(!minimal.completed);
+    assert!(!minimal.explicitly_unread);
+
+    let target = vec![UnifiedChapter {
+        key: "new-1".into(),
+        title: "Chapter 1".into(),
+        chapter_number: Some(1.0),
+        volume_number: None,
+        date_uploaded: None,
+        scanlator: None,
+        lang: None,
+        url: None,
+    }];
+    let preview = preview_migration("js:a", "js:b", &[minimal], &target);
+    assert_eq!(preview.matched_count, 1);
+    assert_eq!(preview.items[0].preserve_read_state, "untouched");
+}

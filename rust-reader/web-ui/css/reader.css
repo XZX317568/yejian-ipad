@@ -189,14 +189,14 @@
 .reader-jumpback-pill {
   position: absolute;
   left: 50%;
-  bottom: calc(96px + var(--safe-bottom));
+  bottom: calc(24px + var(--safe-bottom));
   transform: translateX(-50%);
   z-index: var(--z-reader-hud);
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  min-height: 40px;
-  padding: 0 14px;
+  min-height: var(--touch-min);
+  padding: 0 16px;
   border-radius: var(--r-pill);
   background: var(--glass-thick);
   backdrop-filter: blur(22px) saturate(180%);
@@ -206,6 +206,11 @@
   font-size: var(--text-footnote);
   font-weight: 600;
   color: var(--ink);
+  transition: bottom var(--t-base) var(--ease-apple);
+}
+
+.reader-root.hud-visible .reader-jumpback-pill {
+  bottom: calc(118px + var(--safe-bottom));
 }
 
 /* ── 极简悬浮毛玻璃顶栏 ── */
@@ -275,7 +280,7 @@
   transform: translateX(-50%);
   z-index: var(--z-reader-hud);
   width: min(680px, calc(100vw - 24px));
-  padding: 10px 16px;
+  padding: 8px 14px;
   border-radius: var(--r-xl);
   background: var(--glass-thick);
   backdrop-filter: blur(26px) saturate(190%);
@@ -284,7 +289,7 @@
   box-shadow: var(--shadow-float), inset 0 1px 0 var(--glass-highlight);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   transition: transform var(--t-base) var(--ease-apple),
               opacity var(--t-base) var(--ease-apple);
 }

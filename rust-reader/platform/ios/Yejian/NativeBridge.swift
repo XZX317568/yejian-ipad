@@ -209,11 +209,18 @@ final class NativeBridge: NSObject, WKScriptMessageHandler, UIDocumentPickerDele
     // MARK: - 2. shareFile
 
     private func handleShareFile(params: [String: Any], callbackId: String?) {
+        var callbackSent = false
+        let resolveShare: (Bool, [String: Any]) -> Void = { [weak self] ok, payload in
+            guard !callbackSent else { return }
+            callbackSent = true
+            if let callbackId {
+                self?.sendCallback(callId: callbackId, ok: ok, payload: payload)
+            }
+        }
+
         guard let rawPath = (params["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawPath.isEmpty else {
-            if let callbackId {
-                sendCallback(callId: callbackId, ok: false, payload: ["error": "缺少分享文件路径"])
-            }
+            resolveShare(false, ["error": "缺少分享文件路径"])
             return
         }
 
@@ -227,81 +234,80 @@ final class NativeBridge: NSObject, WKScriptMessageHandler, UIDocumentPickerDele
             sourceURL = URL(fileURLWithPath: rawPath)
         }
 
-        guard FileManager.default.fileExists(atPath: sourceURL.path) else {
-            if let callbackId {
-                sendCallback(callId: callbackId, ok: false, payload: ["error": "待分享的文件不存在"])
-            }
-            return
-        }
-
-        var itemURL = sourceURL
-        var cleanupTempURL: URL?
-
-        if let requestedFilename,
-           !requestedFilename.isEmpty,
-           requestedFilename != sourceURL.lastPathComponent {
-            let safeName = YejianStorage.sanitizeFilename(requestedFilename)
-            let tempDir = FileManager.default.temporaryDirectory
-                .appendingPathComponent("yejian-share-\(UUID().uuidString)", isDirectory: true)
-            let stagedURL = tempDir.appendingPathComponent(safeName)
-            do {
-                try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-                try FileManager.default.copyItem(at: sourceURL, to: stagedURL)
-                itemURL = stagedURL
-                cleanupTempURL = tempDir
-            } catch {
-                // Fall back to sharing the original file URL directly.
-            }
-        }
-
-        DispatchQueue.main.async { [weak self] in
-            guard let self, let presenter = self.topPresenter() else {
-                if let cleanupTempURL {
-                    try? FileManager.default.removeItem(at: cleanupTempURL)
-                }
-                if let callbackId {
-                    self?.sendCallback(callId: callbackId, ok: false, payload: ["error": "当前无法弹出分享面板"])
-                }
+        fileQueue.async { [weak self] in
+            guard let self else {
+                resolveShare(false, ["error": "分享服务已释放"])
                 return
             }
 
-            let activity = UIActivityViewController(
-                activityItems: [itemURL],
-                applicationActivities: nil
-            )
-            activity.completionWithItemsHandler = { _, completed, _, error in
-                if let cleanupTempURL {
-                    try? FileManager.default.removeItem(at: cleanupTempURL)
+            let fm = FileManager.default
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: sourceURL.path, isDirectory: &isDir), !isDir.boolValue else {
+                resolveShare(false, ["error": "待分享的文件不存在"])
+                return
+            }
+
+            var itemURL = sourceURL
+            var cleanupTempURL: URL?
+
+            if let requestedFilename,
+               !requestedFilename.isEmpty,
+               requestedFilename != sourceURL.lastPathComponent {
+                let safeName = YejianStorage.sanitizeFilename(requestedFilename)
+                let tempDir = fm.temporaryDirectory
+                    .appendingPathComponent("yejian-share-\(UUID().uuidString)", isDirectory: true)
+                let stagedURL = tempDir.appendingPathComponent(safeName)
+                do {
+                    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                    try fm.copyItem(at: sourceURL, to: stagedURL)
+                    itemURL = stagedURL
+                    cleanupTempURL = tempDir
+                } catch {
+                    // Fall back to sharing the original file URL directly.
                 }
-                if let callbackId {
+            }
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let presenter = self.topPresenter() else {
+                    if let cleanupTempURL {
+                        try? FileManager.default.removeItem(at: cleanupTempURL)
+                    }
+                    resolveShare(false, ["error": "当前无法弹出分享面板"])
+                    return
+                }
+
+                let activity = UIActivityViewController(
+                    activityItems: [itemURL],
+                    applicationActivities: nil
+                )
+                activity.completionWithItemsHandler = { _, completed, _, error in
+                    if let cleanupTempURL {
+                        try? FileManager.default.removeItem(at: cleanupTempURL)
+                    }
                     if let error {
-                        self.sendCallback(
-                            callId: callbackId,
-                            ok: false,
-                            payload: ["error": error.localizedDescription]
-                        )
+                        resolveShare(false, ["error": error.localizedDescription])
                     } else {
-                        self.sendCallback(
-                            callId: callbackId,
-                            ok: true,
-                            payload: ["ok": completed]
-                        )
+                        resolveShare(true, [
+                            "ok": completed,
+                            "completed": completed,
+                            "cancelled": !completed,
+                        ])
                     }
                 }
-            }
 
-            if let popover = activity.popoverPresentationController {
-                popover.sourceView = presenter.view
-                popover.sourceRect = CGRect(
-                    x: presenter.view.bounds.midX,
-                    y: presenter.view.bounds.midY,
-                    width: 1,
-                    height: 1
-                )
-                popover.permittedArrowDirections = []
-            }
+                if let popover = activity.popoverPresentationController {
+                    popover.sourceView = presenter.view
+                    popover.sourceRect = CGRect(
+                        x: presenter.view.bounds.midX,
+                        y: presenter.view.bounds.midY,
+                        width: 1,
+                        height: 1
+                    )
+                    popover.permittedArrowDirections = []
+                }
 
-            presenter.present(activity, animated: true)
+                presenter.present(activity, animated: true)
+            }
         }
     }
 
@@ -452,9 +458,17 @@ final class NativeBridge: NSObject, WKScriptMessageHandler, UIDocumentPickerDele
     }
 
     private func topPresenter() -> UIViewController? {
-        var current = presenterProvider()
-        while let presented = current?.presentedViewController {
+        guard var current = presenterProvider(), current.view.window != nil else {
+            return nil
+        }
+        while let presented = current.presentedViewController {
+            if presented.isBeingDismissed {
+                return nil
+            }
             current = presented
+        }
+        if current.isBeingPresented || current.isBeingDismissed {
+            return nil
         }
         return current
     }

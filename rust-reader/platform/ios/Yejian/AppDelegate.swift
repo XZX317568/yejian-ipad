@@ -51,7 +51,7 @@ enum YejianStorage {
 
     static func isComicArchiveExtension(_ ext: String) -> Bool {
         switch ext.lowercased() {
-        case "cbz", "cbr", "cbt", "zip", "rar", "tar", "gz":
+        case "cbz", "cbr", "cbt", "zip", "rar", "tar":
             return true
         default:
             return false
@@ -261,7 +261,18 @@ final class YejianAppDelegate: UIResponder, UIApplicationDelegate {
     private func handleIncomingFileURLs(_ urls: [URL]) {
         importQueue.async { [weak self] in
             guard let self else { return }
-            let copied = YejianStorage.copyIntoInbox(urls: urls, removeIfInsideDocumentsInbox: true)
+            let archiveURLs = urls.filter { url in
+                let supported = YejianStorage.isComicArchiveExtension(url.pathExtension)
+                if !supported {
+                    NSLog(
+                        "YejianAppDelegate: skipping non-archive incoming file: %@",
+                        url.lastPathComponent
+                    )
+                }
+                return supported
+            }
+            guard !archiveURLs.isEmpty else { return }
+            let copied = YejianStorage.copyIntoInbox(urls: archiveURLs, removeIfInsideDocumentsInbox: true)
             guard !copied.isEmpty else { return }
             self.enqueueOrImport(paths: copied)
         }
@@ -283,7 +294,11 @@ final class YejianAppDelegate: UIResponder, UIApplicationDelegate {
             includingPropertiesForKeys: [.isRegularFileKey],
             options: [.skipsHiddenFiles]
         ) {
-            sources.append(contentsOf: inboxEntries.filter { isRegularFile($0) })
+            sources.append(
+                contentsOf: inboxEntries.filter {
+                    isRegularFile($0) && YejianStorage.isComicArchiveExtension($0.pathExtension)
+                }
+            )
         }
 
         // Also adopt comic archives dropped directly into Documents via Finder / Files sharing.

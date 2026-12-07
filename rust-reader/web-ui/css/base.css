@@ -211,8 +211,10 @@ img {
 
 /* 在触摸设备上保持热区不低于 44px */
 @media (pointer: coarse) {
-  .btn-sm {
-    min-height: 44px;
+  .btn-sm,
+  .segmented-item,
+  .chip {
+    min-height: var(--touch-min);
   }
 }
 
@@ -252,7 +254,7 @@ img {
 .segmented {
   display: inline-flex;
   align-items: center;
-  padding: 3px;
+  padding: 2px;
   border-radius: var(--r-pill);
   background: var(--fill);
   gap: 2px;
@@ -264,8 +266,8 @@ img {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  min-height: 38px;
-  min-width: 44px;
+  min-height: var(--touch-min);
+  min-width: var(--touch-min);
   padding: 0 14px;
   border-radius: var(--r-pill);
   font-size: var(--text-footnote);
@@ -304,8 +306,8 @@ img {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  min-height: 36px;
-  padding: 0 14px;
+  min-height: var(--touch-min);
+  padding: 0 15px;
   border-radius: var(--r-pill);
   background: var(--fill);
   color: var(--ink-2);

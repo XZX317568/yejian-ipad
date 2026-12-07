@@ -387,12 +387,19 @@ pub struct GlobalSearchReport {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MigrationChapterInput {
     pub chapter_id: String,
+    #[serde(default)]
     pub title: String,
+    #[serde(default)]
     pub chapter_number: Option<f64>,
+    #[serde(default)]
     pub volume_number: Option<f64>,
+    #[serde(default)]
     pub current_page: usize,
+    #[serde(default)]
     pub page_count: usize,
+    #[serde(default)]
     pub completed: bool,
+    #[serde(default)]
     pub explicitly_unread: bool,
 }
 
