@@ -1,0 +1,49 @@
+[package]
+name = "yejian-server"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-only"
+description = "Embedded local HTTP/SSE core server, static WebUI host, and iOS C-ABI entrypoint for Yejian v6."
+publish = false
+
+[lib]
+name = "yejian_server"
+crate-type = ["rlib", "staticlib"]
+path = "src/lib.rs"
+
+[[bin]]
+name = "yejian-desktop"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+bytes = "1"
+chrono = "0.4"
+futures-util = "0.3"
+hex = "0.4"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "server"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+log = "0.4"
+once_cell = "1.21"
+parking_lot = "0.12"
+percent-encoding = "2.3"
+rand = "0.9"
+reqwest = { version = "0.13.2", default-features = false, features = ["http2", "rustls", "gzip", "brotli"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
+url = "2.5"
+yejian-core = { path = "../reader-core" }
+yejian-sources = { path = "../source-engine" }
+yejian-translator = { path = "../translator" }
+zip = { version = "8.5", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3"

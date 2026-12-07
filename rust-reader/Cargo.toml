@@ -19,7 +19,7 @@ path = "src/bin/acceptance.rs"
 required-features = ["acceptance"]
 
 [workspace]
-members = ["crates/reader-core", "crates/source-engine", "platform"]
+members = ["crates/reader-core", "crates/source-engine", "crates/translator", "crates/yejian-server", "platform"]
 resolver = "3"
 
 [patch.crates-io]
