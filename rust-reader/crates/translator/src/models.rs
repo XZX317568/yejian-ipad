@@ -1,0 +1,369 @@
+//! Core public data models for `yejian-translator`.
+//!
+//! All field names and serde representations strictly follow
+//! `rust-reader/API_CONTRACT.md` Section 2.
+
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// Default Gemini Native API base URL.
+pub const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com";
+/// Default OpenAI-compatible API base URL.
+pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+/// Default Gemini multimodal model.
+pub const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash";
+/// Default OpenAI-compatible multimodal model.
+pub const DEFAULT_OPENAI_MODEL: &str = "gpt-4o";
+/// Default target translation language.
+pub const DEFAULT_TARGET_LANG: &str = "zh-CN";
+/// Default source language (`auto` lets the VLM detect Japanese/Korean/English/etc.).
+pub const DEFAULT_SOURCE_LANG: &str = "auto";
+/// Default manga translation style guidance.
+pub const DEFAULT_STYLE_PROMPT: &str =
+    "自然流畅的现代中文口语，忠实保留角色性格、情绪张力与漫画节奏，拒绝生硬机翻腔。";
+
+/// Multimodal VLM protocol provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    #[default]
+    #[serde(alias = "gemini")]
+    GeminiNative,
+    #[serde(alias = "openai_compatible", alias = "openai")]
+    OpenAiCompatible,
+}
+
+impl ProviderKind {
+    /// Canonical snake_case identifier stored in SQLite and serialized over HTTP.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GeminiNative => "gemini_native",
+            Self::OpenAiCompatible => "open_ai_compatible",
+        }
+    }
+
+    /// Parses canonical or alias provider names.
+    pub fn from_db(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "gemini_native" | "gemini" => Ok(Self::GeminiNative),
+            "open_ai_compatible" | "openai_compatible" | "openai" => Ok(Self::OpenAiCompatible),
+            other => bail!("unknown translator provider kind: {other}"),
+        }
+    }
+
+    /// Default endpoint base URL for this provider.
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            Self::GeminiNative => DEFAULT_GEMINI_BASE_URL,
+            Self::OpenAiCompatible => DEFAULT_OPENAI_BASE_URL,
+        }
+    }
+
+    /// Default model name for this provider.
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Self::GeminiNative => DEFAULT_GEMINI_MODEL,
+            Self::OpenAiCompatible => DEFAULT_OPENAI_MODEL,
+        }
+    }
+}
+
+/// Persistent translator configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TranslatorConfig {
+    pub enabled: bool,
+    pub provider: ProviderKind,
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub target_lang: String,
+    pub source_lang: String,
+    pub style_prompt: String,
+    pub prefetch_ahead: usize,
+    pub max_image_edge: u32,
+    pub strip_aspect_threshold: f32,
+    pub timeout_secs: u64,
+}
+
+impl Default for TranslatorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: ProviderKind::GeminiNative,
+            base_url: DEFAULT_GEMINI_BASE_URL.to_string(),
+            api_key: String::new(),
+            model: DEFAULT_GEMINI_MODEL.to_string(),
+            target_lang: DEFAULT_TARGET_LANG.to_string(),
+            source_lang: DEFAULT_SOURCE_LANG.to_string(),
+            style_prompt: DEFAULT_STYLE_PROMPT.to_string(),
+            prefetch_ahead: 2,
+            max_image_edge: 1600,
+            strip_aspect_threshold: 2.4,
+            timeout_secs: 45,
+        }
+    }
+}
+
+impl TranslatorConfig {
+    /// Returns a safely masked representation of `api_key` suitable for UI display and logs.
+    pub fn masked_api_key(&self) -> String {
+        mask_secret(&self.api_key)
+    }
+
+    /// Returns true if `value` looks like a masked placeholder previously sent to the UI.
+    pub fn is_masked_placeholder(value: &str) -> bool {
+        let trimmed = value.trim();
+        trimmed.contains("••••") || trimmed.contains("****")
+    }
+
+    /// Returns whether a non-empty API key is configured.
+    pub fn has_api_key(&self) -> bool {
+        !self.api_key.trim().is_empty()
+    }
+
+    /// Returns whether `base_url` points to a local loopback endpoint (e.g., Ollama/vLLM/mock).
+    pub fn is_local_endpoint(&self) -> bool {
+        is_loopback_url(&self.normalized_base_url())
+    }
+
+    /// Returns whether the translator is enabled and has enough configuration to serve requests.
+    pub fn is_ready(&self) -> bool {
+        if !self.enabled || self.effective_model().is_empty() {
+            return false;
+        }
+        if self.has_api_key() {
+            return true;
+        }
+        self.provider == ProviderKind::OpenAiCompatible && self.is_local_endpoint()
+    }
+
+    /// Returns trimmed `base_url` without trailing slashes, falling back to provider default.
+    pub fn normalized_base_url(&self) -> String {
+        let trimmed = self.base_url.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            self.provider.default_base_url().to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    /// Returns trimmed model name, falling back to provider default if empty.
+    pub fn effective_model(&self) -> String {
+        let trimmed = self.model.trim();
+        if trimmed.is_empty() {
+            self.provider.default_model().to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    /// Returns trimmed target language, defaulting to `zh-CN`.
+    pub fn effective_target_lang(&self) -> String {
+        let trimmed = self.target_lang.trim();
+        if trimmed.is_empty() {
+            DEFAULT_TARGET_LANG.to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    /// Returns trimmed source language, defaulting to `auto`.
+    pub fn effective_source_lang(&self) -> String {
+        let trimmed = self.source_lang.trim();
+        if trimmed.is_empty() {
+            DEFAULT_SOURCE_LANG.to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    /// Returns clamped maximum longest image edge (`512..=4096`).
+    pub fn effective_max_image_edge(&self) -> u32 {
+        if self.max_image_edge == 0 {
+            1600
+        } else {
+            self.max_image_edge.clamp(512, 4096)
+        }
+    }
+
+    /// Returns validated vertical-strip aspect ratio threshold (`>= 1.2`).
+    pub fn effective_strip_aspect_threshold(&self) -> f32 {
+        if !self.strip_aspect_threshold.is_finite() || self.strip_aspect_threshold < 1.2 {
+            2.4
+        } else {
+            self.strip_aspect_threshold.clamp(1.2, 20.0)
+        }
+    }
+
+    /// Returns validated request timeout in seconds (`5..=300`).
+    pub fn effective_timeout_secs(&self) -> u64 {
+        if self.timeout_secs == 0 {
+            45
+        } else {
+            self.timeout_secs.clamp(5, 300)
+        }
+    }
+
+    /// Returns a log-safe summary string that never contains the raw API key.
+    pub fn redacted_summary(&self) -> String {
+        format!(
+            "provider={} base_url={} model={} key={}",
+            self.provider.as_str(),
+            self.normalized_base_url(),
+            self.effective_model(),
+            if self.has_api_key() {
+                self.masked_api_key()
+            } else {
+                "<empty>".to_string()
+            }
+        )
+    }
+}
+
+/// One translated manga speech bubble / caption / SFX overlay box.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BubbleTranslation {
+    pub id: String,
+    /// Normalized `[ymin, xmin, ymax, xmax]` in `0..=1000`.
+    pub box_2d: [u16; 4],
+    /// `"dialogue" | "thought" | "narration" | "sfx" | "sign"`
+    pub kind: String,
+    /// `"vertical" | "horizontal"`
+    pub direction: String,
+    pub original: String,
+    pub translated: String,
+    #[serde(default)]
+    pub notes: String,
+    pub bg_color: String,
+    pub text_color: String,
+    pub confidence: f32,
+    #[serde(default)]
+    pub user_edited: bool,
+}
+
+/// One work-scoped glossary term for consistent character/term translation across pages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlossaryEntry {
+    pub source: String,
+    pub target: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub locked: bool,
+}
+
+/// Full translation result for a single manga page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PageTranslationResult {
+    pub page_hash: String,
+    pub provider: ProviderKind,
+    pub model: String,
+    pub target_lang: String,
+    pub page_summary: String,
+    pub bubbles: Vec<BubbleTranslation>,
+    pub suggested_glossary: Vec<GlossaryEntry>,
+    pub from_cache: bool,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub latency_ms: u64,
+    pub created_at: i64,
+}
+
+/// Aggregate cache and token usage statistics.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranslationStats {
+    pub cached_pages: u64,
+    pub total_prompt_tokens: u64,
+    pub total_completion_tokens: u64,
+    pub edited_bubbles: u64,
+}
+
+/// Computes the canonical lowercase hex SHA-256 digest of raw page image bytes.
+pub fn compute_page_hash(page_bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(page_bytes);
+    hex::encode(hasher.finalize())
+}
+
+/// Masks a secret string without leaking short keys.
+pub fn mask_secret(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let len = chars.len();
+    if len <= 6 {
+        "••••••••".to_string()
+    } else if len <= 10 {
+        let head: String = chars[..2].iter().collect();
+        let tail: String = chars[len - 2..].iter().collect();
+        format!("{head}••••{tail}")
+    } else {
+        let head: String = chars[..4].iter().collect();
+        let tail: String = chars[len - 4..].iter().collect();
+        format!("{head}••••{tail}")
+    }
+}
+
+/// Returns true if the URL points to a loopback host (`127.0.0.1`, `localhost`, `[::1]`).
+pub(crate) fn is_loopback_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        after_bracket.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1" | "0.0.0.0"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masked_api_key_handles_empty_short_and_long() {
+        let mut cfg = TranslatorConfig::default();
+        assert_eq!(cfg.masked_api_key(), "");
+        assert!(!cfg.has_api_key());
+
+        cfg.api_key = "123456".to_string();
+        assert_eq!(cfg.masked_api_key(), "••••••••");
+        assert!(TranslatorConfig::is_masked_placeholder(&cfg.masked_api_key()));
+
+        cfg.api_key = "demo-key-1234567890xyz".to_string();
+        assert_eq!(cfg.masked_api_key(), "demo••••0xyz");
+        assert!(!cfg.redacted_summary().contains("demo-key-1234567890xyz"));
+    }
+
+    #[test]
+    fn provider_kind_serde_contract() {
+        let g = serde_json::to_string(&ProviderKind::GeminiNative).unwrap();
+        let o = serde_json::to_string(&ProviderKind::OpenAiCompatible).unwrap();
+        assert_eq!(g, "\"gemini_native\"");
+        assert_eq!(o, "\"open_ai_compatible\"");
+
+        // Alias compatibility
+        let parsed: ProviderKind = serde_json::from_str("\"openai_compatible\"").unwrap();
+        assert_eq!(parsed, ProviderKind::OpenAiCompatible);
+    }
+
+    #[test]
+    fn loopback_detection_works() {
+        assert!(is_loopback_url("http://127.0.0.1:11434/v1"));
+        assert!(is_loopback_url("http://localhost:8080"));
+        assert!(is_loopback_url("http://[::1]:8000/v1"));
+        assert!(!is_loopback_url("https://generativelanguage.googleapis.com"));
+        assert!(!is_loopback_url("https://api.openai.com/v1"));
+    }
+}

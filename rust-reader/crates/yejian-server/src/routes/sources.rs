@@ -1,0 +1,1607 @@
+//! Unified multi-ecosystem manga source routes:
+//! - Ecosystem 1: Aidoku `.aix` (WASM + QuickJS)
+//! - Ecosystem 2: Mihon / Tachiyomi via Suwayomi Server (GraphQL + REST)
+//! - Ecosystem 3: Sandboxed QuickJS JS extensions (Yejian/Venera, Mangayomi, Paperback/Suwatte)
+//! - Global concurrent search with generation guard
+//! - Image proxy with source headers & shared Cookie JAR
+//! - Cloudflare/WebView cookie write-back
+//! - Lossless cross-source migration preview & apply (E04-safe)
+//!
+//! IMPORTANT: All `UnifiedSourceHub` methods are synchronous (`pub fn`) and may invoke
+//! `reqwest::blocking`. Every network/script call MUST run inside `tokio::task::spawn_blocking`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use http::{HeaderMap, HeaderValue, Request, Response, StatusCode, header};
+use hyper::body::Incoming;
+use serde::Deserialize;
+use yejian_sources::unified::{
+    MigrationChapterInput, SuwayomiServerConfig, UnifiedChapter, UnifiedSourceHub,
+};
+
+use crate::extra_db::{ChapterReadState, FollowedWorkRecord, mask_secret};
+use crate::http_util::{
+    MAX_UPLOAD_BODY_BYTES, ServerBody, bytes_response, compute_etag, detect_image_mime,
+    empty_response, error_response, if_none_match_matches, now_millis, ok_json, parse_query,
+    read_body_limited, read_json_body, read_optional_json_body,
+};
+use crate::state::AppState;
+
+/// `GET /api/sources`
+pub async fn handle_list_sources(state: Arc<AppState>) -> Response<ServerBody> {
+    let hub = state.sources.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let sources = hub.list_sources();
+        let servers = hub.list_suwayomi_servers();
+        let aidoku_repos = hub.list_aidoku_repos();
+        let js_repos = hub.list_js_repos();
+        (sources, servers, aidoku_repos, js_repos)
+    })
+    .await;
+
+    match res {
+        Ok((sources, servers, aidoku_repos, js_repos)) => {
+            let safe_servers: Vec<serde_json::Value> =
+                servers.iter().map(sanitize_suwayomi_server).collect();
+            ok_json(&serde_json::json!({
+                "sources": sources,
+                "suwayomi_servers": safe_servers,
+                "aidoku_repos": aidoku_repos,
+                "js_repos": js_repos,
+            }))
+        }
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "sources_list_error",
+            format!("{err}"),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PatchSourceRequest {
+    enabled: bool,
+}
+
+/// `PATCH /api/sources/:id`
+pub async fn handle_patch_source(
+    state: Arc<AppState>,
+    source_id: &str,
+    req: Request<Incoming>,
+) -> Response<ServerBody> {
+    let body: PatchSourceRequest = match read_json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let hub = state.sources.clone();
+    let sid = source_id.to_string();
+    let enabled = body.enabled;
+    let res = tokio::task::spawn_blocking(move || hub.set_source_enabled(&sid, enabled)).await;
+    match res {
+        Ok(Ok(())) => ok_json(&serde_json::json!({
+            "ok": true,
+            "id": source_id,
+            "enabled": enabled,
+        })),
+        Ok(Err(err)) => error_response(StatusCode::NOT_FOUND, "source_update_failed", format!("{err:#}")),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "source_update_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
+/// `DELETE /api/sources/:id`
+pub async fn handle_delete_source(state: Arc<AppState>, source_id: &str) -> Response<ServerBody> {
+    let hub = state.sources.clone();
+    let sid = source_id.to_string();
+    let res = tokio::task::spawn_blocking(move || hub.remove_source(&sid)).await;
+    match res {
+        Ok(Ok(())) => ok_json(&serde_json::json!({
+            "ok": true,
+            "id": source_id,
+            "deleted": true,
+        })),
+        Ok(Err(err)) => error_response(StatusCode::NOT_FOUND, "source_delete_failed", format!("{err:#}")),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "source_delete_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Aidoku (.aix) repositories & installation
+// -----------------------------------------------------------------------------
+
+/// `GET /api/sources/aidoku/repos`
+pub async fn handle_list_aidoku_repos(state: Arc<AppState>) -> Response<ServerBody> {
+    let hub = state.sources.clone();
+    match tokio::task::spawn_blocking(move || hub.list_aidoku_repos()).await {
+        Ok(repos) => ok_json(&serde_json::json!({ "repos": repos })),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "aidoku_repos_error",
+            format!("{err}"),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct UrlRequest {
+    url: String,
+}
+
+/// `POST /api/sources/aidoku/repos`
+pub async fn handle_add_aidoku_repo(
+    state: Arc<AppState>,
+    req: Request<Incoming>,
+) -> Response<ServerBody> {
+    let body: UrlRequest = match read_json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let url = body.url.trim().to_string();
+    if url.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "missing_url", "repo url is required");
+    }
+    let hub = state.sources.clone();
+    let url_for_call = url.clone();
+    let res = tokio::task::spawn_blocking(move || hub.add_aidoku_repo(&url_for_call)).await;
+    match res {
+        Ok(Ok(index)) => ok_json(&serde_json::json!({
+            "ok": true,
+            "repo_url": url,
+            "index": index,
+        })),
+        Ok(Err(err)) => error_response(
+            StatusCode::BAD_GATEWAY,
+            "aidoku_repo_failed",
+            format!("{err:#}"),
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "aidoku_repo_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct InstallAidokuRequest {
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+/// `POST /api/sources/aidoku/install`
+///
+/// Accepts JSON `{ "url": "https://.../source.aix" }`, JSON `{ "path": "/local/file.aix" }`,
+/// or raw `.aix` binary upload.
+pub async fn handle_install_aidoku(
+    state: Arc<AppState>,
+    req: Request<Incoming>,
+) -> Response<ServerBody> {
+    let ct = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let hub = state.sources.clone();
+    if ct.starts_with("application/json") {
+        let body: InstallAidokuRequest = match read_json_body(req).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        if let Some(local_path) = body
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+        {
+            let meta = match std::fs::metadata(&local_path) {
+                Ok(m) if m.is_file() => m,
+                Ok(_) => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_aix_path",
+                        format!("path is not a regular file: {}", local_path.display()),
+                    );
+                }
+                Err(_) => {
+                    return error_response(
+                        StatusCode::NOT_FOUND,
+                        "aix_file_not_found",
+                        format!("local .aix file not found: {}", local_path.display()),
+                    );
+                }
+            };
+            if meta.len() == 0 {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "empty_upload",
+                    "local .aix file is empty",
+                );
+            }
+            if meta.len() > MAX_UPLOAD_BODY_BYTES as u64 {
+                return error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "aix_file_too_large",
+                    "local .aix file exceeds upload limit",
+                );
+            }
+            let res = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let bytes = std::fs::read(&local_path)?;
+                hub.install_aidoku_bytes(&bytes)
+            })
+            .await;
+            return match res {
+                Ok(Ok(info)) => ok_json(&serde_json::json!({ "ok": true, "source": info })),
+                Ok(Err(err)) => error_response(
+                    StatusCode::BAD_REQUEST,
+                    "aidoku_install_failed",
+                    format!("{err:#}"),
+                ),
+                Err(err) => error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "aidoku_install_failed",
+                    format!("{err}"),
+                ),
+            };
+        }
+
+        if let Some(url) = body
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        {
+            let res =
+                tokio::task::spawn_blocking(move || hub.install_aidoku_from_url(&url)).await;
+            return match res {
+                Ok(Ok(info)) => ok_json(&serde_json::json!({ "ok": true, "source": info })),
+                Ok(Err(err)) => error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "aidoku_install_failed",
+                    format!("{err:#}"),
+                ),
+                Err(err) => error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "aidoku_install_failed",
+                    format!("{err}"),
+                ),
+            };
+        }
+
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "missing_aidoku_payload",
+            "provide either `url` or `path`",
+        );
+    }
+
+    let bytes = match read_body_limited(req, MAX_UPLOAD_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if bytes.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "empty_upload", "empty .aix package body");
+    }
+    let res = tokio::task::spawn_blocking(move || hub.install_aidoku_bytes(&bytes)).await;
+    match res {
+        Ok(Ok(info)) => ok_json(&serde_json::json!({ "ok": true, "source": info })),
+        Ok(Err(err)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "aidoku_install_failed",
+            format!("{err:#}"),
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "aidoku_install_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Suwayomi (Mihon / Tachiyomi) server & extension management
+// -----------------------------------------------------------------------------
+
+/// `GET /api/sources/suwayomi/servers`
+pub async fn handle_list_suwayomi_servers(state: Arc<AppState>) -> Response<ServerBody> {
+    let hub = state.sources.clone();
+    match tokio::task::spawn_blocking(move || hub.list_suwayomi_servers()).await {
+        Ok(servers) => {
+            let safe: Vec<serde_json::Value> = servers.iter().map(sanitize_suwayomi_server).collect();
+            ok_json(&serde_json::json!({ "servers": safe }))
+        }
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "suwayomi_list_error",
+            format!("{err}"),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct UpsertSuwayomiRequest {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    base_url: String,
+    #[serde(default = "default_auth_mode")]
+    auth_mode: String,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    sync: bool,
+}
+
+fn default_auth_mode() -> String {
+    "none".to_string()
+}
+
+/// `POST /api/sources/suwayomi/servers`
+pub async fn handle_upsert_suwayomi_server(
+    state: Arc<AppState>,
+    req: Request<Incoming>,
+) -> Response<ServerBody> {
+    let body: UpsertSuwayomiRequest = match read_json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let base_url = body.base_url.trim().trim_end_matches('/').to_string();
+    if base_url.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "missing_base_url", "base_url is required");
+    }
+
+    let hub = state.sources.clone();
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<(SuwayomiServerConfig, Option<usize>)> {
+        let existing = if !body.id.trim().is_empty() {
+            hub.list_suwayomi_servers()
+                .into_iter()
+                .find(|s| s.id == body.id.trim())
+        } else {
+            None
+        };
+
+        let id = if body.id.trim().is_empty() {
+            format!("suw_{:08x}", rand::random::<u32>())
+        } else {
+            body.id.trim().to_string()
+        };
+        let name = if body.name.trim().is_empty() {
+            base_url.clone()
+        } else {
+            body.name.trim().to_string()
+        };
+
+        // Preserve existing credentials if omitted or masked (E06).
+        let password = match body.password.as_deref().map(str::trim) {
+            Some(p) if !p.is_empty() && !p.contains('•') => Some(p.to_string()),
+            _ => existing.as_ref().and_then(|e| e.password.clone()),
+        };
+        let token = match body.token.as_deref().map(str::trim) {
+            Some(t) if !t.is_empty() && !t.contains('•') => Some(t.to_string()),
+            _ => existing.as_ref().and_then(|e| e.token.clone()),
+        };
+
+        let cfg = SuwayomiServerConfig {
+            id,
+            name,
+            base_url,
+            auth_mode: body.auth_mode.trim().to_ascii_lowercase(),
+            username: body
+                .username
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty()),
+            password,
+            token,
+        };
+        let saved = hub.upsert_suwayomi_server(cfg)?;
+        let synced_count = if body.sync {
+            hub.sync_suwayomi_sources(&saved.id).ok().map(|v| v.len())
+        } else {
+            None
+        };
+        Ok((saved, synced_count))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((saved, synced_count))) => ok_json(&serde_json::json!({
+            "ok": true,
+            "server": sanitize_suwayomi_server(&saved),
+            "synced_count": synced_count,
+        })),
+        Ok(Err(err)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "suwayomi_save_failed",
+            format!("{err:#}"),
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "suwayomi_save_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
+/// `DELETE /api/sources/suwayomi/servers/:id`
+pub async fn handle_delete_suwayomi_server(
+    state: Arc<AppState>,
+    server_id: &str,
+) -> Response<ServerBody> {
+    let hub = state.sources.clone();
+    let sid = server_id.to_string();
+    let res = tokio::task::spawn_blocking(move || hub.remove_suwayomi_server(&sid)).await;
+    match res {
+        Ok(Ok(())) => ok_json(&serde_json::json!({ "ok": true, "id": server_id })),
+        Ok(Err(err)) => error_response(
+            StatusCode::NOT_FOUND,
+            "suwayomi_delete_failed",
+            format!("{err:#}"),
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "suwayomi_delete_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
+/// `POST /api/sources/suwayomi/servers/:id/test`
+pub async fn handle_test_suwayomi_server(
+    state: Arc<AppState>,
+    server_id: &str,
+) -> Response<ServerBody> {
+    let hub = state.sources.clone();
+    let sid = server_id.to_string();
+    let res = tokio::task::spawn_blocking(move || hub.test_suwayomi_server(&sid)).await;
+    match res {
+        Ok(Ok(report)) => ok_json(&report),
+        Ok(Err(err)) => error_response(
+            StatusCode::BAD_GATEWAY,
+            "suwayomi_test_failed",
+            format!("{err:#}"),
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "suwayomi_test_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
+/// `POST /api/sources/suwayomi/servers/:id/sync`
+pub async fn handle_sync_suwayomi_server(
+    state: Arc<AppState>,
+    server_id: &str,
+) -> Response<ServerBody> {
+    let hub = state.sources.clone();
+    let sid = server_id.to_string();
+    let res = tokio::task::spawn_blocking(move || hub.sync_suwayomi_sources(&sid)).await;
+    match res {
+        Ok(Ok(sources)) => ok_json(&serde_json::json!({
+            "ok": true,
+            "server_id": server_id,
+            "sources": sources,
+        })),
+        Ok(Err(err)) => error_response(
+            StatusCode::BAD_GATEWAY,
+            "suwayomi_sync_failed",
+            format!("{err:#}"),
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "suwayomi_sync_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
+/// `GET /api/sources/suwayomi/servers/:id/extensions`
+pub async fn handle_list_suwayomi_extensions(
+    state: Arc<AppState>,
+    server_id: &str,
+) -> Response<ServerBody> {
+    let hub = state.sources.clone();
+    let sid = server_id.to_string();
+    let res = tokio::task::spawn_blocking(move || hub.list_suwayomi_extensions(&sid)).await;
+    match res {
+        Ok(Ok(extensions)) => ok_json(&serde_json::json!({
+            "server_id": server_id,
+            "extensions": extensions,
+        })),
+        Ok(Err(err)) => error_response(
+            StatusCode::BAD_GATEWAY,
+            "suwayomi_extensions_failed",
+            format!("{err:#}"),
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "suwayomi_extensions_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct InstallSuwayomiExtRequest {
+    pkg_name: String,
+    #[serde(default)]
+    uninstall: bool,
+}
+
+/// `POST /api/sources/suwayomi/servers/:id/extensions/install`
+pub async fn handle_install_suwayomi_extension(
+    state: Arc<AppState>,
+    server_id: &str,
+    req: Request<Incoming>,
+) -> Response<ServerBody> {
+    let body: InstallSuwayomiExtRequest = match read_json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let pkg = body.pkg_name.trim().to_string();
+    if pkg.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "missing_pkg_name", "pkg_name is required");
+    }
+    let hub = state.sources.clone();
+    let sid = server_id.to_string();
+    let uninstall = body.uninstall;
+    let res = tokio::task::spawn_blocking(move || {
+        hub.install_suwayomi_extension(&sid, &pkg, uninstall)?;
+        // Refresh source list after install/uninstall when reachable.
+        let synced = hub.sync_suwayomi_sources(&sid).unwrap_or_default();
+        Ok::<_, anyhow::Error>(synced)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(sources)) => ok_json(&serde_json::json!({
+            "ok": true,
+            "server_id": server_id,
+            "sources": sources,
+        })),
+        Ok(Err(err)) => error_response(
+            StatusCode::BAD_GATEWAY,
+            "suwayomi_extension_install_failed",
+            format!("{err:#}"),
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "suwayomi_extension_install_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
+// -----------------------------------------------------------------------------
+// JS extension sources (QuickJS sandbox)
+// -----------------------------------------------------------------------------
+
+/// `GET /api/sources/js/repos`
+pub async fn handle_list_js_repos(state: Arc<AppState>) -> Response<ServerBody> {
+    let hub = state.sources.clone();
+    match tokio::task::spawn_blocking(move || hub.list_js_repos()).await {
+        Ok(repos) => ok_json(&serde_json::json!({ "repos": repos })),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "js_repos_error",
+            format!("{err}"),
+        ),
+    }
+}
+
+/// `POST /api/sources/js/repos`
+pub async fn handle_add_js_repo(
+    state: Arc<AppState>,
+    req: Request<Incoming>,
+) -> Response<ServerBody> {
+    let body: UrlRequest = match read_json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let url = body.url.trim().to_string();
+    if url.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "missing_url", "js repo url is required");
+    }
+    let hub = state.sources.clone();
+    let u = url.clone();
+    let res = tokio::task::spawn_blocking(move || hub.install_js_repo(&u)).await;
+    match res {
+        Ok(Ok(entries)) => ok_json(&serde_json::json!({
+            "ok": true,
+            "repo_url": url,
+            "entries": entries,
+        })),
+        Ok(Err(err)) => error_response(
+            StatusCode::BAD_GATEWAY,
+            "js_repo_failed",
+            format!("{err:#}"),
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "js_repo_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportJsRequest {
+    #[serde(default)]
+    script: Option<String>,
+    #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
+    filename_hint: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+/// `POST /api/sources/js/import`
+///
+/// Accepts JSON `{ script, filename? }`, `{ path, filename? }`, `{ url }`,
+/// or raw JS source upload (`?filename=foo.js`).
+pub async fn handle_import_js(
+    state: Arc<AppState>,
+    req: Request<Incoming>,
+    query: Option<&str>,
+) -> Response<ServerBody> {
+    let ct = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let hub = state.sources.clone();
+
+    if ct.starts_with("application/json") {
+        let body: ImportJsRequest = match read_json_body(req).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        if let Some(script) = body.script.filter(|s| !s.trim().is_empty()) {
+            let hint = body.filename.or(body.filename_hint);
+            let res = tokio::task::spawn_blocking(move || {
+                hub.import_js_source(&script, hint.as_deref())
+            })
+            .await;
+            return match res {
+                Ok(Ok(source)) => ok_json(&serde_json::json!({ "ok": true, "source": source })),
+                Ok(Err(err)) => error_response(
+                    StatusCode::BAD_REQUEST,
+                    "js_import_failed",
+                    format!("{err:#}"),
+                ),
+                Err(err) => error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "js_import_failed",
+                    format!("{err}"),
+                ),
+            };
+        }
+        if let Some(local_path) = body
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+        {
+            let meta = match std::fs::metadata(&local_path) {
+                Ok(m) if m.is_file() => m,
+                Ok(_) => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_js_path",
+                        format!("path is not a regular file: {}", local_path.display()),
+                    );
+                }
+                Err(_) => {
+                    return error_response(
+                        StatusCode::NOT_FOUND,
+                        "js_file_not_found",
+                        format!("local JS file not found: {}", local_path.display()),
+                    );
+                }
+            };
+            if meta.len() == 0 {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "empty_script",
+                    "local JS script is empty",
+                );
+            }
+            if meta.len() > 8 * 1024 * 1024 {
+                return error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "script_too_large",
+                    "local JS script exceeds 8 MiB limit",
+                );
+            }
+            let hint = body.filename.or(body.filename_hint).or_else(|| {
+                local_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            });
+            let res = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let raw = std::fs::read(&local_path)?;
+                let script = String::from_utf8(raw)
+                    .map_err(|_| anyhow::anyhow!("JS script must be valid UTF-8"))?;
+                if script.trim().is_empty() {
+                    anyhow::bail!("JS script is empty");
+                }
+                hub.import_js_source(&script, hint.as_deref())
+            })
+            .await;
+            return match res {
+                Ok(Ok(source)) => ok_json(&serde_json::json!({ "ok": true, "source": source })),
+                Ok(Err(err)) => error_response(
+                    StatusCode::BAD_REQUEST,
+                    "js_import_failed",
+                    format!("{err:#}"),
+                ),
+                Err(err) => error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "js_import_failed",
+                    format!("{err}"),
+                ),
+            };
+        }
+        if let Some(url) = body.url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) {
+            let res = tokio::task::spawn_blocking(move || hub.install_js_from_url(&url)).await;
+            return match res {
+                Ok(Ok(source)) => ok_json(&serde_json::json!({ "ok": true, "source": source })),
+                Ok(Err(err)) => error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "js_install_failed",
+                    format!("{err:#}"),
+                ),
+                Err(err) => error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "js_install_failed",
+                    format!("{err}"),
+                ),
+            };
+        }
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "missing_js_payload",
+            "provide either `script`, `path`, or `url`",
+        );
+    }
+
+    // Raw text/javascript upload
+    let qmap = parse_query(query);
+    let hint = qmap.get("filename").cloned();
+    let bytes = match read_body_limited(req, 8 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let Ok(script) = String::from_utf8(bytes.to_vec()) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_utf8", "JS script must be UTF-8");
+    };
+    if script.trim().is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "empty_script", "JS script is empty");
+    }
+    let res = tokio::task::spawn_blocking(move || hub.import_js_source(&script, hint.as_deref()))
+        .await;
+    match res {
+        Ok(Ok(source)) => ok_json(&serde_json::json!({ "ok": true, "source": source })),
+        Ok(Err(err)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "js_import_failed",
+            format!("{err:#}"),
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "js_import_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Unified browse, listings, filters, details, chapters, pages & image proxy
+// -----------------------------------------------------------------------------
+
+/// `GET /api/sources/:id/listings`
+pub async fn handle_get_listings(state: Arc<AppState>, source_id: &str) -> Response<ServerBody> {
+    let hub = state.sources.clone();
+    let sid = source_id.to_string();
+    let res = tokio::task::spawn_blocking(move || hub.get_listings(&sid)).await;
+    match res {
+        Ok(Ok(listings)) => ok_json(&serde_json::json!({
+            "source_id": source_id,
+            "listings": listings,
+        })),
+        Ok(Err(err)) => error_response(
+            StatusCode::BAD_GATEWAY,
+            "listings_failed",
+            format!("{err:#}"),
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "listings_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
+/// `GET /api/sources/:id/filters`
+pub async fn handle_get_filters(state: Arc<AppState>, source_id: &str) -> Response<ServerBody> {
+    let hub = state.sources.clone();
+    let sid = source_id.to_string();
+    let res = tokio::task::spawn_blocking(move || hub.get_filters(&sid)).await;
+    match res {
+        Ok(Ok(filters)) => ok_json(&serde_json::json!({
+            "source_id": source_id,
+            "filters": filters,
+        })),
+        Ok(Err(err)) => error_response(
+            StatusCode::BAD_GATEWAY,
+            "filters_failed",
+            format!("{err:#}"),
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "filters_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct BrowseRequest {
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    listing_id: Option<String>,
+    #[serde(default)]
+    filters: serde_json::Value,
+    #[serde(default = "default_page_one")]
+    page: u32,
+}
+
+fn default_page_one() -> u32 {
+    1
+}
+
+/// `POST /api/sources/:id/browse`
+pub async fn handle_browse(
+    state: Arc<AppState>,
+    source_id: &str,
+    req: Request<Incoming>,
+) -> Response<ServerBody> {
+    let body: BrowseRequest = match read_optional_json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let hub = state.sources.clone();
+    let sid = source_id.to_string();
+    let page = body.page.max(1);
+    let res = tokio::task::spawn_blocking(move || {
+        hub.browse(
+            &sid,
+            body.query.as_deref(),
+            body.listing_id.as_deref(),
+            body.filters,
+            page,
+        )
+    })
+    .await;
+
+    match res {
+        Ok(Ok(manga_page)) => ok_json(&manga_page),
+        Ok(Err(err)) => error_response(StatusCode::BAD_GATEWAY, "browse_failed", format!("{err:#}")),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "browse_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
+/// `GET /api/sources/:id/manga?key=`
+pub async fn handle_get_manga_details(
+    state: Arc<AppState>,
+    source_id: &str,
+    query: Option<&str>,
+) -> Response<ServerBody> {
+    let qmap = parse_query(query);
+    let Some(key) = qmap.get("key").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+        return error_response(StatusCode::BAD_REQUEST, "missing_key", "query param `key` is required");
+    };
+    let hub = state.sources.clone();
+    let sid = source_id.to_string();
+    let res = tokio::task::spawn_blocking(move || hub.get_manga_details(&sid, &key)).await;
+    match res {
+        Ok(Ok(manga)) => ok_json(&manga),
+        Ok(Err(err)) => error_response(
+            StatusCode::BAD_GATEWAY,
+            "manga_details_failed",
+            format!("{err:#}"),
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "manga_details_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
+/// `GET /api/sources/:id/chapters?key=`
+pub async fn handle_get_chapters(
+    state: Arc<AppState>,
+    source_id: &str,
+    query: Option<&str>,
+) -> Response<ServerBody> {
+    let qmap = parse_query(query);
+    let Some(key) = qmap.get("key").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+        return error_response(StatusCode::BAD_REQUEST, "missing_key", "query param `key` is required");
+    };
+    let hub = state.sources.clone();
+    let sid = source_id.to_string();
+    let key_clone = key.clone();
+    let res = tokio::task::spawn_blocking(move || hub.get_chapters(&sid, &key_clone)).await;
+    match res {
+        Ok(Ok(chapters)) => {
+            let work_key = format!("{source_id}::{key}");
+            let read_states = state
+                .extra_db
+                .list_chapter_read_states(&work_key)
+                .unwrap_or_default();
+            ok_json(&serde_json::json!({
+                "source_id": source_id,
+                "manga_key": key,
+                "chapters": chapters,
+                "read_states": read_states,
+            }))
+        }
+        Ok(Err(err)) => error_response(
+            StatusCode::BAD_GATEWAY,
+            "chapters_failed",
+            format!("{err:#}"),
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "chapters_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
+/// `GET /api/sources/:id/pages?manga_key=&chapter_key=`
+pub async fn handle_get_pages(
+    state: Arc<AppState>,
+    source_id: &str,
+    query: Option<&str>,
+) -> Response<ServerBody> {
+    let qmap = parse_query(query);
+    let Some(manga_key) = qmap
+        .get("manga_key")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "missing_manga_key",
+            "query param `manga_key` is required",
+        );
+    };
+    let Some(chapter_key) = qmap
+        .get("chapter_key")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "missing_chapter_key",
+            "query param `chapter_key` is required",
+        );
+    };
+    let hub = state.sources.clone();
+    let sid = source_id.to_string();
+    let mk = manga_key.clone();
+    let ck = chapter_key.clone();
+    let res = tokio::task::spawn_blocking(move || hub.get_pages(&sid, &mk, &ck)).await;
+    match res {
+        Ok(Ok(pages)) => ok_json(&serde_json::json!({
+            "source_id": source_id,
+            "manga_key": manga_key,
+            "chapter_key": chapter_key,
+            "pages": pages,
+        })),
+        Ok(Err(err)) => error_response(StatusCode::BAD_GATEWAY, "pages_failed", format!("{err:#}")),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "pages_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
+/// `GET /api/sources/proxy-image?source_id=&url=&referer=`
+///
+/// Proxies remote source images while forwarding source-specific headers and the
+/// shared Cookie JAR (never leaking raw remote credentials to the browser).
+pub async fn handle_proxy_image(
+    state: Arc<AppState>,
+    query: Option<&str>,
+    req_headers: &HeaderMap,
+) -> Response<ServerBody> {
+    let qmap = parse_query(query);
+    let source_id = qmap
+        .get("source_id")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let Some(url) = qmap
+        .get("url")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return error_response(StatusCode::BAD_REQUEST, "missing_url", "query param `url` is required");
+    };
+
+    let etag = compute_etag(&[b"proxy-img", source_id.as_bytes(), url.as_bytes()]);
+    if if_none_match_matches(req_headers, &etag) {
+        let mut resp = empty_response(StatusCode::NOT_MODIFIED);
+        if let Ok(val) = HeaderValue::from_str(&etag) {
+            resp.headers_mut().insert(header::ETAG, val);
+        }
+        return resp;
+    }
+
+    let mut headers_map = BTreeMap::new();
+    if let Some(referer) = qmap.get("referer").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        headers_map.insert("Referer".to_string(), referer.to_string());
+    }
+    if let Some(raw_headers) = qmap.get("headers") {
+        if let Ok(extra) = serde_json::from_str::<BTreeMap<String, String>>(raw_headers) {
+            for (k, v) in extra {
+                headers_map.insert(k, v);
+            }
+        }
+    }
+
+    let hub = state.sources.clone();
+    let res =
+        tokio::task::spawn_blocking(move || hub.fetch_image(&source_id, &url, &headers_map)).await;
+
+    match res {
+        Ok(Ok((bytes, mime))) => {
+            let final_mime = if mime.trim().is_empty() || mime == "application/octet-stream" {
+                detect_image_mime(&bytes).to_string()
+            } else {
+                mime
+            };
+            let mut resp = bytes_response(StatusCode::OK, &final_mime, bytes);
+            if let Ok(val) = HeaderValue::from_str(&etag) {
+                resp.headers_mut().insert(header::ETAG, val);
+            }
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=3600"),
+            );
+            resp
+        }
+        Ok(Err(err)) => error_response(
+            StatusCode::BAD_GATEWAY,
+            "proxy_image_failed",
+            format!("{err:#}"),
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "proxy_image_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Concurrent global search & Cookie write-back
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct GlobalSearchRequest {
+    #[serde(default)]
+    generation: u64,
+    query: String,
+    #[serde(default)]
+    source_ids: Option<Vec<String>>,
+    #[serde(default = "default_search_concurrency")]
+    max_concurrency: usize,
+}
+
+fn default_search_concurrency() -> usize {
+    4
+}
+
+/// `POST /api/sources/search/global`
+pub async fn handle_global_search(
+    state: Arc<AppState>,
+    req: Request<Incoming>,
+) -> Response<ServerBody> {
+    let body: GlobalSearchRequest = match read_json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let query = body.query.trim().to_string();
+    if query.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "empty_query", "search query is required");
+    }
+
+    let generation = if body.generation == 0 {
+        state.search_generation.fetch_add(1, Ordering::SeqCst) + 1
+    } else {
+        state.search_generation.fetch_max(body.generation, Ordering::SeqCst);
+        body.generation
+    };
+
+    let hub = state.sources.clone();
+    let max_conc = body.max_concurrency.clamp(1, 8);
+    let source_ids = body.source_ids;
+    let res = tokio::task::spawn_blocking(move || {
+        hub.global_search(generation, &query, source_ids, max_conc)
+    })
+    .await;
+
+    match res {
+        Ok(report) => ok_json(&report),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "global_search_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SetCookiesRequest {
+    url: String,
+    #[serde(default)]
+    cookies: serde_json::Value,
+    #[serde(default)]
+    user_agent: Option<String>,
+}
+
+/// `POST /api/sources/cookies`
+///
+/// Receives cookies captured by iOS `WKWebView` Cloudflare/auth verification
+/// and persists them into the shared HTTP Cookie JAR.
+pub async fn handle_set_cookies(
+    state: Arc<AppState>,
+    req: Request<Incoming>,
+) -> Response<ServerBody> {
+    let body: SetCookiesRequest = match read_json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let url = body.url.trim().to_string();
+    if url.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "missing_url", "url is required");
+    }
+
+    let pairs = parse_cookies_value(&body.cookies);
+    if pairs.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "empty_cookies",
+            "at least one valid cookie pair is required",
+        );
+    }
+    let count = pairs.len();
+    let hub = state.sources.clone();
+    let ua = body.user_agent;
+    let res = tokio::task::spawn_blocking(move || hub.set_cookies(&url, &pairs, ua.as_deref())).await;
+    match res {
+        Ok(Ok(())) => ok_json(&serde_json::json!({
+            "ok": true,
+            "stored_cookies": count,
+        })),
+        Ok(Err(err)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "cookies_save_failed",
+            format!("{err:#}"),
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "cookies_save_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Lossless cross-source migration (preview & apply)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct MigrationRequest {
+    from_source_id: String,
+    #[serde(default)]
+    from_manga_key: String,
+    to_source_id: String,
+    #[serde(default)]
+    to_manga_key: String,
+    #[serde(default)]
+    to_title: Option<String>,
+    #[serde(default)]
+    to_cover_url: Option<String>,
+    #[serde(default)]
+    old_chapters: Option<Vec<MigrationChapterInput>>,
+    #[serde(default)]
+    new_chapters: Option<Vec<UnifiedChapter>>,
+    #[serde(default)]
+    remove_old_follow: bool,
+}
+
+/// `POST /api/sources/migrate/preview`
+pub async fn handle_migrate_preview(
+    state: Arc<AppState>,
+    req: Request<Incoming>,
+) -> Response<ServerBody> {
+    let body: MigrationRequest = match read_json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let (old_chapters, new_chapters) = match resolve_migration_inputs(&state, &body).await {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+
+    let preview = UnifiedSourceHub::preview_migration(
+        &body.from_source_id,
+        &body.to_source_id,
+        &old_chapters,
+        &new_chapters,
+    );
+    ok_json(&preview)
+}
+
+/// `POST /api/sources/migrate/apply`
+///
+/// Applies matched chapter read states onto the destination source work without ever
+/// turning `in_progress` into `completed` or discarding `explicitly_unread` (E04),
+/// and keeps unmatched old records intact.
+pub async fn handle_migrate_apply(
+    state: Arc<AppState>,
+    req: Request<Incoming>,
+) -> Response<ServerBody> {
+    let body: MigrationRequest = match read_json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let (old_chapters, new_chapters) = match resolve_migration_inputs(&state, &body).await {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+
+    let preview = UnifiedSourceHub::preview_migration(
+        &body.from_source_id,
+        &body.to_source_id,
+        &old_chapters,
+        &new_chapters,
+    );
+
+    let old_by_id: HashMap<&str, &MigrationChapterInput> = old_chapters
+        .iter()
+        .map(|c| (c.chapter_id.as_str(), c))
+        .collect();
+    let new_work_key = format!("{}::{}", body.to_source_id, body.to_manga_key);
+    let now = now_millis();
+
+    let mut migrated_count = 0usize;
+    let mut preserved_unmatched = 0usize;
+
+    for item in &preview.items {
+        let Some(new_key) = item.new_chapter_key.as_deref() else {
+            preserved_unmatched += 1;
+            continue;
+        };
+        let old_ref = old_by_id.get(item.old_chapter_id.as_str()).copied();
+        let (completed, explicitly_unread, current_page, page_count) =
+            match item.preserve_read_state.as_str() {
+                "completed" => (
+                    true,
+                    false,
+                    old_ref.map(|c| c.current_page).unwrap_or(0),
+                    old_ref.map(|c| c.page_count).unwrap_or(0),
+                ),
+                "in_progress" => (
+                    false,
+                    false,
+                    old_ref.map(|c| c.current_page).unwrap_or(0),
+                    old_ref.map(|c| c.page_count).unwrap_or(0),
+                ),
+                "explicitly_unread" => (
+                    false,
+                    true,
+                    old_ref.map(|c| c.current_page).unwrap_or(0),
+                    old_ref.map(|c| c.page_count).unwrap_or(0),
+                ),
+                _ => continue,
+            };
+
+        let st = ChapterReadState {
+            work_key: new_work_key.clone(),
+            chapter_key: new_key.to_string(),
+            current_page,
+            page_count,
+            completed,
+            explicitly_unread,
+            updated_at: now,
+        };
+        if state.extra_db.upsert_chapter_read_state(&st).is_ok() {
+            migrated_count += 1;
+        }
+    }
+
+    // Upsert destination work in followed_works so updates tracking picks it up seamlessly.
+    if !body.to_manga_key.trim().is_empty() {
+        let title = body
+            .to_title
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| body.to_manga_key.clone());
+        let known_keys: Vec<String> = new_chapters.iter().map(|c| c.key.clone()).collect();
+        let latest = new_chapters.first().map(|c| c.title.clone());
+        let latest_key = new_chapters.first().map(|c| c.key.clone());
+        let unread_count = new_chapters
+            .iter()
+            .filter(|ch| {
+                !preview.items.iter().any(|m| {
+                    m.new_chapter_key.as_deref() == Some(ch.key.as_str())
+                        && m.preserve_read_state == "completed"
+                })
+            })
+            .count();
+
+        let _ = state.extra_db.upsert_followed_work(&FollowedWorkRecord {
+            work_key: new_work_key.clone(),
+            source_id: body.to_source_id.clone(),
+            manga_key: body.to_manga_key.clone(),
+            title,
+            cover_url: body.to_cover_url.clone(),
+            unread_count,
+            latest_chapter: latest,
+            latest_chapter_key: latest_key,
+            known_chapter_keys: known_keys,
+            updated_at: now,
+            last_checked_at: Some(now),
+            health: "healthy".to_string(),
+            last_error: None,
+        });
+    }
+
+    if body.remove_old_follow && !body.from_manga_key.trim().is_empty() {
+        let old_work_key = format!("{}::{}", body.from_source_id, body.from_manga_key);
+        let _ = state.extra_db.delete_followed_work(&old_work_key);
+    }
+
+    state.sse.emit(
+        "library_changed",
+        serde_json::json!({
+            "reason": "source_migrated",
+            "from_source_id": body.from_source_id,
+            "to_source_id": body.to_source_id,
+            "migrated_chapters": migrated_count,
+        }),
+    );
+
+    ok_json(&serde_json::json!({
+        "ok": true,
+        "preview": preview,
+        "migrated_chapters": migrated_count,
+        "preserved_unmatched": preserved_unmatched,
+    }))
+}
+
+async fn resolve_migration_inputs(
+    state: &AppState,
+    body: &MigrationRequest,
+) -> Result<(Vec<MigrationChapterInput>, Vec<UnifiedChapter>), Response<ServerBody>> {
+    let old_chapters = if let Some(explicit) = &body.old_chapters {
+        explicit.clone()
+    } else {
+        collect_local_old_chapters(state, &body.from_source_id, &body.from_manga_key)
+    };
+
+    let new_chapters = if let Some(explicit) = &body.new_chapters {
+        explicit.clone()
+    } else {
+        if body.to_source_id.trim().is_empty() || body.to_manga_key.trim().is_empty() {
+            return Err(error_response(
+                StatusCode::BAD_REQUEST,
+                "missing_migration_target",
+                "provide `new_chapters` or (`to_source_id` + `to_manga_key`)",
+            ));
+        }
+        let hub = state.sources.clone();
+        let to_sid = body.to_source_id.clone();
+        let to_mkey = body.to_manga_key.clone();
+        tokio::task::spawn_blocking(move || hub.get_chapters(&to_sid, &to_mkey))
+            .await
+            .map_err(|err| {
+                error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "migration_fetch_failed",
+                    format!("{err}"),
+                )
+            })?
+            .map_err(|err| {
+                error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "migration_fetch_failed",
+                    format!("{err:#}"),
+                )
+            })?
+    };
+
+    Ok((old_chapters, new_chapters))
+}
+
+fn collect_local_old_chapters(
+    state: &AppState,
+    from_source_id: &str,
+    from_manga_key: &str,
+) -> Vec<MigrationChapterInput> {
+    let work_key = format!("{from_source_id}::{from_manga_key}");
+    let read_states: HashMap<String, ChapterReadState> = state
+        .extra_db
+        .list_chapter_read_states(&work_key)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| (s.chapter_key.clone(), s))
+        .collect();
+    let extras = state.extra_db.list_all_book_extras().unwrap_or_default();
+    let links = state.library.list_chapter_links().unwrap_or_default();
+
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for link in links {
+        if link.metadata.source_id == from_source_id && link.metadata.manga_id == from_manga_key {
+            let book = state.library.get_book(&link.book_id).ok();
+            let extra = extras.get(&link.book_id);
+            let rs = read_states.get(&link.metadata.chapter_id);
+
+            let current_page = rs
+                .map(|r| r.current_page)
+                .or_else(|| book.as_ref().map(|b| b.current_page))
+                .unwrap_or(0);
+            let page_count = rs
+                .map(|r| r.page_count)
+                .or_else(|| book.as_ref().map(|b| b.page_count))
+                .unwrap_or(0);
+            let completed = rs
+                .map(|r| r.completed)
+                .or_else(|| extra.map(|e| e.completed))
+                .unwrap_or(false);
+            let explicitly_unread = rs
+                .map(|r| r.explicitly_unread)
+                .or_else(|| extra.map(|e| e.explicitly_unread))
+                .unwrap_or(false);
+
+            seen.insert(link.metadata.chapter_id.clone());
+            out.push(MigrationChapterInput {
+                chapter_id: link.metadata.chapter_id.clone(),
+                title: link.metadata.chapter_title.clone(),
+                chapter_number: link.metadata.chapter_number,
+                volume_number: link.metadata.volume_number,
+                current_page,
+                page_count,
+                completed,
+                explicitly_unread,
+            });
+        }
+    }
+
+    for (ch_key, rs) in read_states {
+        if seen.contains(&ch_key) {
+            continue;
+        }
+        out.push(MigrationChapterInput {
+            chapter_id: ch_key.clone(),
+            title: ch_key,
+            chapter_number: None,
+            volume_number: None,
+            current_page: rs.current_page,
+            page_count: rs.page_count,
+            completed: rs.completed,
+            explicitly_unread: rs.explicitly_unread,
+        });
+    }
+
+    out
+}
+
+fn sanitize_suwayomi_server(s: &SuwayomiServerConfig) -> serde_json::Value {
+    serde_json::json!({
+        "id": s.id,
+        "name": s.name,
+        "base_url": s.base_url,
+        "auth_mode": s.auth_mode,
+        "username": s.username,
+        "has_password": s.password.as_deref().is_some_and(|p| !p.is_empty()),
+        "password_masked": s.password.as_deref().map(mask_secret).unwrap_or_default(),
+        "has_token": s.token.as_deref().is_some_and(|t| !t.is_empty()),
+        "token_masked": s.token.as_deref().map(mask_secret).unwrap_or_default(),
+    })
+}
+
+fn parse_cookies_value(val: &serde_json::Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    match val {
+        serde_json::Value::String(s) => {
+            for part in s.split(';') {
+                if let Some((k, v)) = part.split_once('=') {
+                    let k = k.trim();
+                    let v = v.trim();
+                    if !k.is_empty() {
+                        out.push((k.to_string(), v.to_string()));
+                    }
+                }
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                if let Some(sv) = v.as_str() {
+                    if !k.trim().is_empty() {
+                        out.push((k.trim().to_string(), sv.trim().to_string()));
+                    }
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    if let Some((k, v)) = s.split_once('=') {
+                        if !k.trim().is_empty() {
+                            out.push((k.trim().to_string(), v.trim().to_string()));
+                        }
+                    }
+                } else if let Some(pair) = item.as_array() {
+                    if pair.len() >= 2 {
+                        if let (Some(k), Some(v)) = (pair[0].as_str(), pair[1].as_str()) {
+                            if !k.trim().is_empty() {
+                                out.push((k.trim().to_string(), v.trim().to_string()));
+                            }
+                        }
+                    }
+                } else if let Some(obj) = item.as_object() {
+                    let name = obj
+                        .get("name")
+                        .or_else(|| obj.get("key"))
+                        .and_then(|v| v.as_str());
+                    let value = obj.get("value").and_then(|v| v.as_str());
+                    if let (Some(k), Some(v)) = (name, value) {
+                        if !k.trim().is_empty() {
+                            out.push((k.trim().to_string(), v.trim().to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}

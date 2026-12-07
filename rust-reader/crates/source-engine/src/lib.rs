@@ -26,6 +26,7 @@ mod filters;
 mod http;
 pub mod repo;
 mod settings;
+pub mod unified;
 mod wasm;
 
 pub use catalog::{CatalogError, InstallError, InstalledSource, SourceCatalog, SourceManifest};

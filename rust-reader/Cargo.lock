@@ -5719,17 +5719,55 @@ dependencies = [
 ]
 
 [[package]]
+name = "yejian-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "image",
+ "log",
+ "once_cell",
+ "parking_lot",
+ "percent-encoding",
+ "rand 0.9.5",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "url",
+ "yejian-core",
+ "yejian-sources",
+ "yejian-translator",
+ "zip",
+]
+
+[[package]]
 name = "yejian-sources"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "chrono",
  "ego-tree",
  "futures-channel",
+ "hex",
+ "hmac",
  "html5ever",
  "image",
  "once_cell",
  "parking_lot",
+ "percent-encoding",
  "pollster 0.4.0",
  "regex",
  "reqwest",
@@ -5738,12 +5776,38 @@ dependencies = [
  "scraper",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
+ "tokio",
  "url",
  "wasmi",
  "wat",
  "webpki-roots",
  "zip",
+]
+
+[[package]]
+name = "yejian-translator"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "image",
+ "parking_lot",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
