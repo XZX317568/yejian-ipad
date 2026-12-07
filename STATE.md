@@ -1,7 +1,42 @@
 # STATE · 页间当前状态
 
-## 目标（锁死，改它要用户点头）
+## 目标（已按用户 2026-12-08 正式拍板升级至 v6）
 
+在 **iPad（Air 5 主力，820×1180）** 上打造集各家所长、避各家痛点的 **Apple Books 级极简舒适漫画阅读器**：
+- **技术架构**：复用现有 **Rust 核心引擎**（`yejian-core` + 升级后的多生态 `yejian-sources` + 全新 `yejian-translator` + 本地安全 `yejian-server`）+ **原生级 WebView 界面壳**（iPad 用原生 `WKWebView`，Windows 作开发调试与可选局域网算力端）。
+- **彻底去除物理书脊 / 3D 书架效果**，全面转向静谧克制的 Apple Books 美学与高频极致易用性。
+- **三大漫画源生态整合**：Aidoku `.aix` (WASM + QuickJS) + 本地归档、Mihon / Tachiyomi 生态（Suwayomi 协议兼容）、JS 扩展源生态（内置 QuickJS 适配 Mangayomi / Venera / Paperback·Suwatte）。
+- **内置多模态大模型漫画翻译**：Gemini 原生 API + OpenAI 兼容 API（气泡坐标直出 + 跨页语境术语表 + 无损双语叠层 + SQLite 本地缓存）。
+- **详细蓝图**：见 [ARCHITECTURE.md](file:///d:/Documents/aidoku/ARCHITECTURE.md)；**路线清单**：见 [工程清单.md](file:///d:/Documents/aidoku/工程清单.md)。
+
+## v6 阶段状态（分支 `work/v6-books-reader`）
+
+- ✅ **Phase 0 · 契约升级与架构蓝图（2026-12-08）**
+  - 已从 `work/v5-reader` (`545707b`) 切出干净工作分支 `work/v6-books-reader`。
+  - 已核对 `rust-reader/Cargo.lock` 现有锁定依赖（含 `hyper 1.12.0`、`hyper-util 0.1.21`、`http 1.5.0`、`http-body-util 0.1.5`、`tokio 1.54.1`、`reqwest 0.13.5`、`rusqlite 0.32.1`、`rquickjs 0.11.0`、`wasmi 2.0.0`、`scraper 0.27.0`、`image 0.25.10`、`aes 0.9.2`、`sha2 0.10.9`、`hmac 0.13.0`、`base64 0.22.1`），实现零新增重型外部 SDK。
+  - 已完成 `ARCHITECTURE.md` 并同步更新 `AGENTS.md`、`工程清单.md`、`STATE.md`。
+  - 环境基线实测（2026-12-08 00:58）：D 盘可用 **8.66 GB**，C 盘可用 **3.37 GB**。
+- 🚧 **Phase 1 · Rust 本地核心服务引擎（`crates/yejian-server`）**：即将启动。
+- ⏳ **Phase 2 · 三大漫画源生态大统一（`crates/source-engine`）**：待 Phase 1 完成或并行推进。
+- ⏳ **Phase 3 · 多模态大模型漫画翻译引擎（`crates/translator`）**：待启动。
+- ⏳ **Phase 4 · Apple Books 级 iPad 生产前端（`rust-reader/web-ui/`）**：待后端契约就绪后全栈联调。
+- ⏳ **Phase 5 · iPad 原生 `WKWebView` 壳 + Windows 调试启动器 + 全量证伪**：待收口。
+
+## v6 用户正式裁决记录（永不重复问）
+
+| 决策项 | 用户正式选定 | 记录时间 |
+|---|---|---|
+| 物理书脊与 3D 效果 | **彻底取消**，打造集各家优点、避各家缺点的最佳漫画软件 | 2026-12-08 00:56 +08:00 |
+| 核心技术架构（A1） | **Rust 现有内核 + 原生级 WebView 界面壳**（iPad `WKWebView` / Windows 调试窗，兼支持局域网互通） | 2026-12-08 01:06:11 +08:00 |
+| 目标运行平台（A2） | **仅 iPad 为主**（Windows 仅作开发调试与可选本地翻译算力端） | 2026-12-08 01:06:11 +08:00 |
+| 整合漫画源生态（A3） | **Aidoku `.aix` + Mihon/Tachiyomi（Suwayomi）+ JS 扩展源（QuickJS 沙盒）** + 本地全格式 | 2026-12-08 01:06:11 +08:00 |
+| 内置翻译方案（A4） | **多模态大模型直译（Gemini / OpenAI 兼容 API）** | 2026-12-08 01:06:11 +08:00 |
+
+---
+
+## 历史归档：v4 / v5（已停用，仅留作证据溯源）
+
+### 旧目标（已由上方 v6 替代）
 在 iPad 上做出「像一本真书」的阅读器：书架书脊 → 抽出 → 摊开 → 翻页 → 合上。Rust 自绘（wgpu/egui）。安卓暂缓，源只做 Aidoku，`app/` 冻结。
 
 ## 阶段计划（外部评审后修订：先基建，再动形变）
