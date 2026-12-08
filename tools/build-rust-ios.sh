@@ -134,7 +134,7 @@ LINK_FLAGS="$RUST_PRODUCT_DIR/$LIB_NAME.native-static-libs.rsp"
 # Xcode supplies the Swift half of the bridge at the final link. Asking
 # Cargo for the Android cdylib as well would link it before Swift is present.
 BUILD_ARGS=(rustc --manifest-path "$MANIFEST" --lib --crate-type staticlib
-    -j "${CARGO_BUILD_JOBS:-1}" -p "$PACKAGE" --target "$TRIPLE" --target-dir "$TARGET_DIR")
+    -j 1 -p "$PACKAGE" --target "$TRIPLE" --target-dir "$TARGET_DIR")
 if [[ "$PROFILE" == "release" ]]; then
     BUILD_ARGS+=(--release)
 fi

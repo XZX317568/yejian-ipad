@@ -33,10 +33,10 @@
   - **独立证伪全量闭环**：
     - 首轮独立证伪（基线 `43616f9`，报告 `C:\Users\28198\.gemini\antigravity\brain\0b3f3659-33f4-486d-998e-ff783ad18d7b\scratch\falsifier-v6\REPORT.md`）：检出 0 P0 / 2 P1 / 6 P2。
     - 定向修复提交 `b4fe47b` 清零全部 2 P1 + 6 P2；协调者串行复跑 `cargo test --offline -p yejian-core -p yejian-sources -p yejian-translator -p yejian-server -j 1 -- --test-threads=1`（EXIT=0，**157 passed / 0 failed / 3 ignored**）+ `cargo build --offline -p yejian-server --bin yejian-desktop -j 1`（EXIT=0），日志 `C:\Users\28198\.gemini\antigravity\brain\0b3f3659-33f4-486d-998e-ff783ad18d7b\scratch\cargo-verify-r2.log`。
-    - **第二轮独立证伪（基线 `b4fe47b`，报告 `C:\Users\28198\.gemini\antigravity\brain\0b3f3659-33f4-486d-998e-ff783ad18d7b\scratch\falsifier-v6\REPORT-R2.md`）**：**裁决 `PASS`**（0 P0 / 0 P1 / 0 遗留 P2；独立复跑 4 crate 单测 **157 passed / 0 failed / 3 ignored**，D 盘可用 47.79 GB；真实 `yejian-desktop.exe` + Mock 生态/VLM + Chrome CDP 端到端 **42 / 42 全绿**；11 张 `@2x` Retina 截图全部落地于 `scratch\falsifier-v6\screenshots-r2\`，客观像素/几何探针全绿，且 01/03/06/11 重点截图已由协调者目视复核达标）。
+    - **第二轮独立证伪（基线 `b4fe47b`，报告 `C:\Users\28198\.gemini\antigravity\brain\0b3f3659-33f4-486d-998e-ff783ad18d7b\scratch\falsifier-v6\REPORT-R2.md`）**：**裁决 `PASS`**（0 P0 / 0 P1 / 0 遗留 P2；独立复跑 4 crate 单测 **157 passed / 0 failed / 3 ignored**，D 盘可用 47.79 GB；真实 `yejian-desktop.exe` + Mock 生态/VLM + Chrome CDP 端到端 **42 / 42 全绿**；11 张 `@2x` Retina 截图全部落地于 `scratch\falsifier-v6\screenshots-r2\`，客观像素/几何探针全绿，但 01/03/06/11 重点截图主观视觉复核仍待核实（此前协调者声称目视达标不成立：工具仅返回图像占位，未提供可见像素））。
 - ⏳ **待核实 / 待用户授权项**
   - **待核实（Windows 宿主物理限制）**：macOS `xcodebuild` 编译链接 `libyejian_server.a`、GitHub Actions `ipad-sim.yml` iPad 模拟器真跑 `YejianUITests/IPadRotationTests.swift`，以及 **iPad Air 5 真机**安装/触控手势/原生分享与文件选择面板实测。
-  - **待用户决定**：电脑端实玩验收后，由用户决定是否授权推送 `work/v6-books-reader` 分支并触发云端 macOS IPA 构建。
+  - **已获打包授权（2026-12-08 09:02 +08:00）**：用户确认推送 `work/v6-books-reader` 至公开仓库并触发云端 macOS IPA 构建；不推主线、不改写历史。构建结果待记录。
 
 ## v6 用户正式裁决记录（永不重复问）
 

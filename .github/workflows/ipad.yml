@@ -12,7 +12,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     env:
-      CARGO_BUILD_JOBS: "3"
+      CARGO_BUILD_JOBS: "1"
       CARGO_INCREMENTAL: "0"
       RUSTUP_TOOLCHAIN: "1.97.0"
       IPHONEOS_DEPLOYMENT_TARGET: "15.0"
