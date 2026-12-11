@@ -73,6 +73,12 @@
   - **Panels/TachiyomiSY 私密书房（`private-vault`）**：新建 `library-vault.js`，4 位 PIN 码 `SHA-256` 加盐哈希存储、会话内存解锁、主书库/系列/继续阅读 Hero 卡彻底隐身隐藏与一键上锁。
   - **Spotlight 式 `⌘K / Ctrl+K` 全局命令面板（`command-palette`）**：新建 `command-palette.js` 集成至 `app.js` / `shell.css`，支持快捷键与触屏入口一键模糊搜书（自动过滤私密书房作品）、切换 4 套护眼主题与全局跳转。
   - **独立证伪证据（`falsifier`，复验裁决 `PASS`，0 P0 / 0 P1 / 0 P2）**：21/21 JS `node --check` 0 失败；全量离线 Rust 单测 **189 passed / 0 failed / 3 ignored**（EXIT=0）；`yejian-desktop` 重建 EXIT=0；Chrome CDP 三套 iPad 视口 18s 流畅跑通，全视图 0 水平溢出、0 `console.error`、0 `pageerror`、0 失败请求。报告：`C:\Users\28198\.gemini\antigravity\brain\6e0e8b64-7dd0-4f43-b91a-09f7bde804ba\scratch\falsifier-v66\REPORT.md`。
+- ✅ **v6.7 · 竞品精华全吸收（高清放大镜、智能动态书单、个人档案馆与下载队列 Pro，2026-12-11，Swarm 四路并行 + 独立证伪一次 `PASS`）**
+  - **Panels/Kindle 高清放大镜 Loupe + Apple Books 章节过渡卡与 ETA（`panel-loupe`）**：新建 `reader-loupe.js`，实现 168×168px 圆形毛玻璃 2.2x 实时放大镜（60fps `rAF` + `translate3d`，支持 HUD 开关与长按 420ms 唤起）、EMA 平滑翻页速度 ETA 预估与末页静谧过渡胶囊卡片。
+  - **Panels/Apple Books 智能动态书单（`smart-collections`）**：书库顶部新增 5 组免手动整理动态胶囊（全部 / 在读中 / 未开始 / 已完结 / 本地归档），带实时计数并自动排除私密书房隐藏作品。
+  - **Apple Books/YACReader 个人漫画档案馆（`personal-archive`）**：新建 `detail-archive.js`，详情页新增「我的书评与状态」卡片（4 档阅读状态 + 1~5 星评分 + 读后短评防抖持久化，全 DOM API 防 XSS）。
+  - **Komikku/Mihon 下载队列 Pro 控制（`batch-download-ux`）**：新建 `detail-batch.js`，设置页下载队列新增 4 档状态筛选胶囊 + 一键「全部重试失败项」「清理已完成」。
+  - **独立证伪证据（`falsifier`，一次 `PASS`，0 P0 / 0 P1 / 0 P2）**：24/24 JS `node --check` 0 失败；全量离线 Rust 单测 **189 passed / 0 failed / 3 ignored**（EXIT=0）；`yejian-desktop` 重建 EXIT=0；Chrome CDP 三套 iPad 视口 21s 流畅跑通，全视图 0 水平溢出、0 `console.error`、0 `pageerror`、0 失败请求。报告：`C:\Users\28198\.gemini\antigravity\brain\6e0e8b64-7dd0-4f43-b91a-09f7bde804ba\scratch\falsifier-v67\REPORT.md`。
 - ⏳ **待核实 / 待用户授权项**
   - **待核实**：GitHub Actions `ipad-sim.yml` iPad 模拟器真跑 `YejianUITests/IPadRotationTests.swift`，以及 **iPad Air 5 真机**安装/触控手势/原生分享与文件选择面板实测。macOS 真机目标编译链接已由下述 IPA 构建验证。
   - **已获打包授权（2026-12-08 09:02 +08:00）**：用户确认推送 `work/v6-books-reader` 至公开仓库并触发云端 macOS IPA 构建；不推主线、不改写历史。

@@ -49,6 +49,102 @@ let searchDebounce = null;
 let isComposing = false;
 let currentSeriesMap = new Map();
 
+const SMART_COLLECTION_STORAGE_KEY = 'yejian_v6_smart_collection';
+const SMART_COLLECTIONS = [
+  { id: 'all', label: '全部' },
+  { id: 'reading', label: '在读中' },
+  { id: 'unread', label: '未开始' },
+  { id: 'completed', label: '已完结' },
+  { id: 'local', label: '本地归档' },
+];
+const VALID_SMART_COLLECTION_IDS = new Set(SMART_COLLECTIONS.map((c) => c.id));
+
+function loadSmartCollectionSession() {
+  try {
+    const saved = sessionStorage.getItem(SMART_COLLECTION_STORAGE_KEY);
+    if (saved && VALID_SMART_COLLECTION_IDS.has(saved)) return saved;
+  } catch {
+    // ignore
+  }
+  return 'all';
+}
+
+let activeSmartCollection = loadSmartCollectionSession();
+
+function setActiveSmartCollection(id) {
+  const next = VALID_SMART_COLLECTION_IDS.has(id) ? id : 'all';
+  activeSmartCollection = next;
+  try {
+    sessionStorage.setItem(SMART_COLLECTION_STORAGE_KEY, next);
+  } catch {
+    // ignore
+  }
+}
+
+function isBookCompleted(book) {
+  return Boolean(book?.completed) || bookProgressPercent(book) >= 99;
+}
+
+function isBookReading(book) {
+  if (isBookCompleted(book)) return false;
+  return bookProgressPercent(book) > 0 || Number(book?.current_page) > 0 || Boolean(book?.last_read_at);
+}
+
+function isBookUnread(book) {
+  return !isBookCompleted(book) && !isBookReading(book);
+}
+
+function isBookLocal(book) {
+  const src = String(book?.source_id || book?.source || '').trim().toLowerCase();
+  const eco = String(book?.ecosystem || '').trim().toLowerCase();
+  if (src && src !== 'local' && src !== 'archive' && src !== 'file') return false;
+  if (eco && eco !== 'local' && eco !== 'archive') return false;
+  return true;
+}
+
+function matchSmartCollection(book, collectionId) {
+  switch (collectionId) {
+    case 'reading': return isBookReading(book);
+    case 'unread': return isBookUnread(book);
+    case 'completed': return isBookCompleted(book);
+    case 'local': return isBookLocal(book);
+    default: return true;
+  }
+}
+
+function computeSmartCollectionCounts(books) {
+  const counts = { all: books.length, reading: 0, unread: 0, completed: 0, local: 0 };
+  for (const book of books) {
+    if (isBookCompleted(book)) counts.completed += 1;
+    else if (isBookReading(book)) counts.reading += 1;
+    else counts.unread += 1;
+    if (isBookLocal(book)) counts.local += 1;
+  }
+  return counts;
+}
+
+function renderSmartCollectionsBar(counts, activeId) {
+  return `
+    <div class="smart-collections-bar" role="tablist" aria-label="智能动态书单">
+      ${SMART_COLLECTIONS.map((item) => {
+        const isActive = item.id === activeId;
+        const count = counts[item.id] ?? 0;
+        return `
+          <button type="button"
+                  class="smart-collection-pill ${isActive ? 'is-active' : ''}"
+                  role="tab"
+                  aria-selected="${isActive}"
+                  aria-pressed="${isActive}"
+                  data-smart-collection="${esc(item.id)}">
+            <span class="smart-collection-label">${esc(item.label)}</span>
+            <span class="smart-collection-count">${count}</span>
+          </button>
+        `;
+      }).join('')}
+    </div>
+  `;
+}
+
 export async function refreshLibraryData() {
   const data = await api.getLibrary({
     q: store.libraryQuery,
@@ -504,11 +600,17 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
   const vaultIds = getVaultBookIds();
   const vaultUnlocked = isVaultUnlocked();
   const vaultMode = isVaultViewActive();
-  const books = vaultMode
+  const baseBooks = vaultMode
     ? store.books.filter((b) => vaultIds.has(String(b.id)))
     : store.books.filter((b) => !vaultIds.has(String(b.id)));
-  const hero = !vaultMode && !store.libraryQuery && !store.libraryCategory ? pickHeroBook(books) : null;
-  const hasFilter = Boolean(store.libraryQuery || store.libraryCategory);
+  const smartCounts = computeSmartCollectionCounts(baseBooks);
+  const books = activeSmartCollection === 'all'
+    ? baseBooks
+    : baseBooks.filter((b) => matchSmartCollection(b, activeSmartCollection));
+  const hero = !vaultMode && !store.libraryQuery && !store.libraryCategory && activeSmartCollection === 'all'
+    ? pickHeroBook(baseBooks)
+    : null;
+  const hasFilter = Boolean(store.libraryQuery || store.libraryCategory || activeSmartCollection !== 'all');
   const categories = ['', ...store.categories.filter((c) => c && c !== '全部')];
   const selecting = store.librarySelectionMode;
   const selectedCount = store.selectedBookIds.size;
@@ -611,6 +713,8 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
         </div>
       </div>
 
+      ${renderSmartCollectionsBar(smartCounts, activeSmartCollection)}
+
       ${categories.length > 1 ? `
         <div class="chip-row library-categories" role="tablist" aria-label="分类筛选">
           ${categories.map((cat) => `
@@ -684,6 +788,17 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
       return;
     }
 
+    const smartBtn = e.target.closest('[data-smart-collection]');
+    if (smartBtn) {
+      const nextId = smartBtn.getAttribute('data-smart-collection') || 'all';
+      if (nextId !== activeSmartCollection) {
+        setActiveSmartCollection(nextId);
+        bridge.haptic('light');
+        renderLibraryView(container, actions, { skipFetch: true });
+      }
+      return;
+    }
+
     const catBtn = e.target.closest('[data-category]');
     if (catBtn) {
       store.libraryCategory = catBtn.getAttribute('data-category') || '';
@@ -727,7 +842,10 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
       }
       if (act === 'reset-filter' || act === 'clear-search') {
         store.libraryQuery = '';
-        if (act === 'reset-filter') store.libraryCategory = '';
+        if (act === 'reset-filter') {
+          store.libraryCategory = '';
+          setActiveSmartCollection('all');
+        }
         renderLibraryView(container, actions);
         return;
       }

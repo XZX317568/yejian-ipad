@@ -18,6 +18,7 @@ import {
   bookProgressPercent,
   formatRelativeTime,
 } from '../state.js';
+import { mountPersonalArchiveCard } from './detail-archive.js';
 
 // 当前会话按 work_id 缓存 AI 防剧透前情提要，避免重复请求
 const recapSessionCache = new Map();
@@ -385,6 +386,8 @@ export async function renderDetailView(container, actions, bookId) {
             </button>
           </div>
 
+          <div class="detail-archive-slot" id="detail-archive-slot"></div>
+
           <div class="detail-section-title">
             <span>章节与卷册（${chapters.length}）</span>
             <div class="page-actions">
@@ -447,6 +450,18 @@ export async function renderDetailView(container, actions, bookId) {
       </div>
     </section>
   `;
+
+  if (typeof container.__yejianArchiveCleanup === 'function') {
+    container.__yejianArchiveCleanup();
+    container.__yejianArchiveCleanup = null;
+  }
+  const archiveSlot = container.querySelector('#detail-archive-slot');
+  if (archiveSlot) {
+    container.__yejianArchiveCleanup = mountPersonalArchiveCard(archiveSlot, {
+      bookId: String(book.id),
+      onToast: showToast,
+    });
+  }
 
   container.onclick = async (e) => {
     const bmOpen = e.target.closest('[data-bm-open]');

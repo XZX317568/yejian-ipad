@@ -46,6 +46,10 @@ import {
   AUTO_READ_MAX_LEVEL,
   createAutoReadController,
 } from './reader-autoread.js';
+import {
+  createLoupeController,
+  createReadingEtaTracker,
+} from './reader-loupe.js';
 
 const DEFAULT_PREFS = {
   direction: 'rtl',     // rtl | ltr | webtoon
@@ -296,6 +300,8 @@ export async function openReader(opts = {}, actions = {}) {
     translator: null,
     flowTracker: null,
     autoRead: null,
+    loupe: null,
+    etaTracker: createReadingEtaTracker(),
   };
 
   activeSession = session;
@@ -427,7 +433,23 @@ export async function openReader(opts = {}, actions = {}) {
     },
   });
 
+  // 初始化 Panels/Kindle 级高清放大镜控制器
+  session.loupe = createLoupeController({
+    getRoot: () => root,
+    getStage: () => root.querySelector('#reader-stage'),
+    onHaptic: (kind) => bridge.haptic(kind),
+    onStateChange: ({ armed }) => {
+      const btn = root.querySelector('#reader-loupe-btn');
+      if (btn) {
+        btn.classList.toggle('is-active', armed);
+        btn.setAttribute('aria-pressed', armed ? 'true' : 'false');
+      }
+    },
+  });
+
   mountReaderShell(session, root);
+  session.loupe.attachToStage(root.querySelector('#reader-stage'));
+  session.etaTracker.reset(session.currentPage);
   applyVisualPrefs(session, root);
   renderStage(session, root, { restoreAnchor: true });
   updateHud(session);
@@ -474,6 +496,8 @@ export async function closeReader({ silent = false } = {}) {
     persistProgressNow(session);
   }
 
+  session.loupe?.destroy();
+  session.loupe = null;
   session.autoRead?.destroy();
   session.autoRead = null;
   session.flowTracker?.stop();
@@ -558,7 +582,10 @@ function mountReaderShell(session, root) {
         <input id="reader-scrubber" class="reader-scrubber" type="range"
                min="0" max="${Math.max(0, session.pages.length - 1)}"
                value="${session.currentPage}" aria-label="阅读进度条" />
-        <span class="reader-page-label" id="reader-page-label"></span>
+        <div class="reader-page-meta">
+          <span class="reader-page-label" id="reader-page-label"></span>
+          <span class="reader-eta-label" id="reader-eta-label"></span>
+        </div>
       </div>
       <div class="reader-bottom-actions">
         <div class="reader-quick-group">
@@ -578,6 +605,9 @@ function mountReaderShell(session, root) {
           </button>
           <button type="button" class="btn btn-ghost btn-sm reader-pro-btn reader-autoread-btn" id="reader-autoread-btn" data-rd="autoread" title="免手自动阅读" aria-label="免手自动阅读" aria-pressed="false">
             ${iconHtml('play', 'icon-sm')}<span>自动</span>
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm reader-pro-btn reader-loupe-btn" id="reader-loupe-btn" data-rd="loupe" title="高清放大镜（或长按画面 0.4s 唤起）" aria-label="高清放大镜" aria-pressed="false">
+            ${iconHtml('zoom-in', 'icon-sm')}<span>放大镜</span>
           </button>
           <button type="button" class="btn btn-ghost btn-sm" data-rd="night-toggle" title="临时夜读（不覆盖日间主题）">
             ${iconHtml(store.appSettings.night_override ? 'sun' : 'moon', 'icon-sm')}
@@ -624,6 +654,13 @@ function mountReaderShell(session, root) {
   root.querySelector('[data-rd="autoread"]')?.addEventListener('click', () => {
     bridge.haptic('light');
     session.autoRead?.toggle();
+  });
+  root.querySelector('[data-rd="loupe"]')?.addEventListener('click', () => {
+    bridge.haptic('light');
+    const armed = session.loupe?.toggle();
+    if (armed) {
+      showToast('放大镜已开启：在画面上滑动查看 2.2× 细节', 'info', 1800);
+    }
   });
   root.querySelector('[data-rd="night-toggle"]')?.addEventListener('click', async () => {
     await updateAppSettings({ night_override: !store.appSettings.night_override });
@@ -675,6 +712,12 @@ function updateHud(session) {
 
   const label = root.querySelector('#reader-page-label');
   if (label) label.textContent = rangeText;
+  const etaLabel = root.querySelector('#reader-eta-label');
+  if (etaLabel && session.etaTracker) {
+    const maxVisible = visible.length ? Math.max(...visible) : session.currentPage;
+    const remaining = Math.max(0, session.pages.length - 1 - maxVisible);
+    etaLabel.textContent = session.etaTracker.formatEta(remaining);
+  }
   const corner = root.querySelector('#reader-corner-pill');
   if (corner) {
     const modeTag = session.prefs.direction === 'webtoon' ? '条漫' : (session.prefs.direction === 'ltr' ? 'LTR' : 'RTL');
@@ -865,11 +908,12 @@ function updateNextChapterPrompt(session, root) {
   if (!slot) return;
   const nextCh = getNextChapter(session);
   const shouldShow = !session.destroyed
-    && Boolean(nextCh)
     && isOnLastPage(session)
     && session.jumpBackPage === null;
 
-  const key = shouldShow ? `${session.chapterIndex + 1}:${nextCh.key || nextCh.id || nextCh.book_id || ''}` : '';
+  const key = shouldShow
+    ? `${session.chapterIndex}:${nextCh ? (nextCh.key || nextCh.id || nextCh.book_id || 'next') : 'end'}`
+    : '';
   if (key === session.nextChapterPromptKey) return;
   session.nextChapterPromptKey = key;
 
@@ -878,25 +922,46 @@ function updateNextChapterPrompt(session, root) {
     return;
   }
 
-  const nextLabel = nextCh.title || `第 ${nextCh.chapter_number ?? (session.chapterIndex + 2)} 话`;
+  const nextLabel = nextCh
+    ? (nextCh.title || `第 ${nextCh.chapter_number ?? (session.chapterIndex + 2)} 话`)
+    : (session.chapterTitle || session.title || '本册已全部读完');
+
   slot.innerHTML = `
-    <button type="button" class="reader-next-chapter-pill" id="reader-next-chapter-btn" aria-label="继续阅读下一话：${esc(nextLabel)}">
-      <div class="reader-next-chapter-meta">
-        <span class="reader-next-chapter-eyebrow">本话已读完 · 下一话</span>
-        <span class="reader-next-chapter-title">${esc(nextLabel)}</span>
+    <div class="reader-chapter-end-card" id="reader-chapter-end-card" role="region" aria-label="章节末尾过渡卡">
+      <div class="reader-chapter-end-meta">
+        <span class="reader-chapter-end-eyebrow">本章已读完</span>
+        <span class="reader-chapter-end-title">${esc(nextLabel)}</span>
       </div>
-      <span class="reader-next-chapter-cta">
-        <span>续读</span>
-        ${iconHtml('chevron-right', 'icon-sm')}
-      </span>
-    </button>
+      <div class="reader-chapter-end-actions">
+        ${nextCh ? `
+          <button type="button" class="reader-chapter-end-btn is-primary" id="reader-next-chapter-btn" aria-label="进入下一话：${esc(nextLabel)}">
+            <span>进入下一话</span>
+            ${iconHtml('chevron-right', 'icon-sm')}
+          </button>
+        ` : ''}
+        <button type="button" class="reader-chapter-end-btn ${nextCh ? 'is-ghost' : 'is-primary'}" id="reader-end-library-btn" aria-label="返回书库">
+          <span>返回书库</span>
+        </button>
+      </div>
+    </div>
   `;
-  const btn = slot.querySelector('#reader-next-chapter-btn');
-  btn?.addEventListener('pointerdown', (e) => e.stopPropagation());
-  btn?.addEventListener('click', (e) => {
+
+  const card = slot.querySelector('#reader-chapter-end-card');
+  card?.addEventListener('pointerdown', (e) => e.stopPropagation());
+  card?.addEventListener('click', (e) => e.stopPropagation());
+
+  const nextBtn = slot.querySelector('#reader-next-chapter-btn');
+  nextBtn?.addEventListener('click', (e) => {
     e.stopPropagation();
     bridge.haptic('light');
     switchChapter(session, 1);
+  });
+
+  const libBtn = slot.querySelector('#reader-end-library-btn');
+  libBtn?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    bridge.haptic('light');
+    closeReader();
   });
 }
 
@@ -1180,6 +1245,7 @@ function bindPagedGestures(session, root, stage) {
   };
 
   stage.onpointerdown = (e) => {
+    if (session.loupe?.isActive()) return;
     if (e.target.closest('.translate-bubble')) return;
     if (session.autoRead?.isRunning()) {
       session.autoRead.notifyUserInteraction('user');
@@ -1305,7 +1371,7 @@ function bindPagedGestures(session, root, stage) {
       return;
     }
 
-    if (moved) return;
+    if (moved || session.loupe?.isActive() || session.loupe?.wasJustUsed()) return;
 
     // 检测单指双击缩放
     const now = Date.now();
@@ -1405,6 +1471,7 @@ function renderWebtoonStage(session, root, stage, { restoreAnchor = false } = {}
   `;
 
   stage.onpointerdown = (e) => {
+    if (session.loupe?.isActive()) return;
     if (e.target.closest('.translate-bubble')) return;
     if (session.autoRead?.isRunning()) {
       session.autoRead.notifyUserInteraction('user');
@@ -1416,6 +1483,7 @@ function renderWebtoonStage(session, root, stage, { restoreAnchor = false } = {}
 
   // 条漫轻点画布开关 HUD
   stage.onclick = (e) => {
+    if (session.loupe?.isActive() || session.loupe?.wasJustUsed()) return;
     if (e.target.closest('.translate-bubble')) return;
     if (session.aaOpen) {
       session.aaOpen = false;
@@ -1458,6 +1526,7 @@ function renderWebtoonStage(session, root, stage, { restoreAnchor = false } = {}
     session.pageFraction = foundFrac;
 
     if (pageChanged) {
+      session.etaTracker?.recordPageChange(foundIdx);
       updateWebtoonWindow(session, stage);
       updateHud(session);
       session.translator?.ensurePagesTranslated([foundIdx]);
@@ -1612,6 +1681,7 @@ function stepPage(session, root, delta, { fromAutoRead = false } = {}) {
 
   session.currentPage = spreads[nextSpreadIdx][0];
   session.pageFraction = 0;
+  session.etaTracker?.recordPageChange(session.currentPage);
   bridge.haptic('light');
   resetZoom(session, root);
   renderPagedStage(session, root, stage, { transitionDir: delta > 0 ? 'next' : 'prev' });
@@ -1625,6 +1695,7 @@ function jumpToPage(session, root, targetPage, { recordJumpBackFrom = null } = {
   const clamped = clamp(Number(targetPage) || 0, 0, Math.max(0, session.pages.length - 1));
   session.currentPage = clamped;
   session.pageFraction = 0;
+  session.etaTracker?.recordPageChange(clamped);
   if (recordJumpBackFrom !== null && recordJumpBackFrom !== undefined) {
     showJumpBack(session, root, recordJumpBackFrom, clamped);
   }
@@ -2160,7 +2231,9 @@ function bindGlobalListeners(session, root) {
       isRtl: session.prefs.direction === 'rtl',
       online: session.online,
       onEscape: () => {
-        if (session.aaOpen) {
+        if (session.loupe?.isArmed()) {
+          session.loupe.close();
+        } else if (session.aaOpen) {
           session.aaOpen = false;
           renderAaPopover(session, root);
         } else {

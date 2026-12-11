@@ -898,6 +898,218 @@ img {
   to { opacity: 1; transform: translateY(0) scale(1); }
 }
 
+/* ── 个人漫画档案馆卡片（我的书评与状态） ── */
+.detail-archive-slot {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  margin-top: var(--sp-5);
+}
+
+.archive-card {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  padding: var(--sp-4) var(--sp-5);
+  border-radius: var(--r-lg);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-card);
+}
+
+.archive-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+
+.archive-card-title {
+  margin: 0;
+  font-size: var(--text-subhead);
+  font-weight: 700;
+  color: var(--ink);
+  letter-spacing: var(--track-body);
+}
+
+.archive-save-hint {
+  font-size: var(--text-caption);
+  color: var(--ink-3);
+  transition: color var(--t-fast) var(--ease-apple);
+}
+
+.archive-save-hint.is-saving {
+  color: var(--accent-text);
+}
+
+.archive-save-hint.is-saved {
+  color: var(--green);
+}
+
+.archive-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.archive-row-label {
+  font-size: var(--text-caption);
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.archive-status-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.archive-status-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--touch-min);
+  padding: 0 15px;
+  border-radius: var(--r-pill);
+  background: var(--fill);
+  color: var(--ink-2);
+  border: 1px solid transparent;
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color var(--t-fast) var(--ease-apple),
+              color var(--t-fast) var(--ease-apple),
+              border-color var(--t-fast) var(--ease-apple),
+              transform var(--t-fast) var(--ease-spring);
+}
+
+.archive-status-btn:hover {
+  background: var(--fill-2);
+  color: var(--ink);
+}
+
+.archive-status-btn:active {
+  transform: scale(var(--press-scale));
+}
+
+.archive-status-btn.is-active {
+  background: var(--cta-bg);
+  color: var(--cta-ink);
+}
+
+.archive-status-btn.is-reading.is-active {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: var(--accent);
+}
+
+.archive-status-btn.is-completed.is-active {
+  background: var(--green-soft);
+  color: var(--green);
+  border-color: var(--green);
+}
+
+.archive-status-btn.is-paused.is-active {
+  background: var(--amber-soft);
+  color: var(--amber);
+  border-color: var(--amber);
+}
+
+.archive-rating-control {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.archive-stars {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: 100%;
+}
+
+.archive-star-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--touch-min);
+  height: var(--touch-min);
+  min-width: var(--touch-min);
+  min-height: var(--touch-min);
+  border-radius: var(--r-pill);
+  color: var(--ink-3);
+  flex-shrink: 0;
+  transition: color var(--t-fast) var(--ease-apple),
+              background-color var(--t-fast) var(--ease-apple),
+              transform var(--t-fast) var(--ease-spring);
+}
+
+.archive-star-btn:hover {
+  background: var(--fill);
+  color: var(--amber);
+}
+
+.archive-star-btn:active {
+  transform: scale(var(--press-scale));
+}
+
+.archive-star-btn.is-filled {
+  color: var(--amber);
+}
+
+.archive-star-svg {
+  width: 22px;
+  height: 22px;
+  display: block;
+}
+
+.archive-rating-text {
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+
+.archive-note-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+
+.archive-note-count {
+  font-size: var(--text-micro);
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.archive-note-input {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  background: var(--bg-secondary);
+}
+
+.archive-note-input:focus {
+  background: var(--bg-elevated);
+}
+
+@media (max-width: 480px) {
+  .archive-card {
+    padding: var(--sp-4);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .modal-backdrop,
   .modal-panel,

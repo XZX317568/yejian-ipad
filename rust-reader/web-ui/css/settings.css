@@ -217,6 +217,113 @@
   flex-shrink: 0;
 }
 
+/* ── 下载队列 Pro 控制条（状态筛选胶囊 + 批量快捷操作） ── */
+.dl-pro-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  flex-wrap: wrap;
+  margin-bottom: var(--sp-4);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.dl-filter-pills {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.dl-filter-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 44px;
+  padding: 0 14px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-secondary);
+  color: var(--ink-2);
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--t-fast) var(--ease-apple),
+              border-color var(--t-fast) var(--ease-apple),
+              color var(--t-fast) var(--ease-apple),
+              transform var(--t-fast) var(--ease-spring);
+}
+
+.dl-filter-pill:hover {
+  border-color: var(--accent);
+  color: var(--ink-1);
+}
+
+.dl-filter-pill:active {
+  transform: scale(var(--press-scale));
+}
+
+.dl-filter-pill.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #FFFFFF;
+}
+
+.dl-filter-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--r-pill);
+  background: var(--fill-2);
+  color: inherit;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.dl-filter-pill.active .dl-filter-count {
+  background: rgba(255, 255, 255, 0.22);
+  color: #FFFFFF;
+}
+
+.dl-batch-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.dl-batch-btn {
+  min-height: 44px;
+  max-width: 100%;
+}
+
+@media (max-width: 640px) {
+  .dl-pro-bar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .dl-batch-actions {
+    width: 100%;
+  }
+
+  .dl-batch-btn {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+}
+
 /* ── 下载队列行 ── */
 .download-task-row {
   display: flex;

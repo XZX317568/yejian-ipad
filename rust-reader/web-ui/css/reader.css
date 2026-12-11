@@ -291,79 +291,174 @@
   bottom: calc(118px + var(--safe-bottom));
 }
 
-/* ── 章节末页「下一话无缝续读」轻提示胶囊 ── */
-.reader-next-chapter-pill {
+/* ── 章节末页 Apple Books 级静谧过渡胶囊卡片 ── */
+.reader-chapter-end-card {
   position: absolute;
   left: 50%;
   bottom: calc(24px + var(--safe-bottom));
   transform: translateX(-50%);
   z-index: var(--z-reader-hud);
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 10px;
-  max-width: min(420px, calc(100vw - 32px));
-  min-height: var(--touch-min);
-  padding: 6px 14px 6px 16px;
-  border-radius: var(--r-pill);
+  justify-content: space-between;
+  gap: 12px;
+  max-width: min(490px, calc(100vw - 24px));
+  padding: 8px 10px 8px 18px;
+  border-radius: 28px;
   background: var(--glass-thick);
-  backdrop-filter: blur(24px) saturate(185%);
-  -webkit-backdrop-filter: blur(24px) saturate(185%);
+  backdrop-filter: blur(26px) saturate(190%);
+  -webkit-backdrop-filter: blur(26px) saturate(190%);
   border: 1px solid var(--glass-border);
   box-shadow: var(--shadow-float), inset 0 1px 0 var(--glass-highlight);
   color: var(--ink);
-  cursor: pointer;
   animation: readerNextPillIn 220ms var(--ease-apple) both;
-  transition: bottom var(--t-base) var(--ease-apple),
-              transform var(--t-fast) var(--ease-apple),
-              background-color var(--t-fast) var(--ease-apple);
+  transition: bottom var(--t-base) var(--ease-apple);
 }
 
-.reader-next-chapter-pill:active {
-  transform: translateX(-50%) scale(0.97);
+.reader-root.hud-visible .reader-chapter-end-card {
+  bottom: calc(122px + var(--safe-bottom));
 }
 
-.reader-root.hud-visible .reader-next-chapter-pill {
-  bottom: calc(118px + var(--safe-bottom));
-}
-
-.reader-next-chapter-meta {
+.reader-chapter-end-meta {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   min-width: 0;
   text-align: left;
-  line-height: 1.25;
+  line-height: 1.28;
 }
 
-.reader-next-chapter-eyebrow {
-  font-size: 10px;
+.reader-chapter-end-eyebrow {
+  font-size: 11px;
   font-weight: 600;
   color: var(--ink-3);
   letter-spacing: 0.02em;
+  white-space: nowrap;
 }
 
-.reader-next-chapter-title {
+.reader-chapter-end-title {
   font-size: var(--text-footnote);
   font-weight: 600;
   color: var(--ink);
-  max-width: 240px;
+  max-width: 210px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.reader-next-chapter-cta {
+.reader-chapter-end-actions {
   display: inline-flex;
   align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.reader-chapter-end-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   gap: 3px;
-  padding: 4px 10px;
+  min-height: var(--touch-min, 44px);
+  padding: 0 14px;
   border-radius: var(--r-pill);
-  background: var(--accent);
-  color: #fff;
-  font-size: 12px;
+  border: 1px solid transparent;
+  font-size: 13px;
   font-weight: 600;
   white-space: nowrap;
-  flex-shrink: 0;
+  cursor: pointer;
+  transition: transform var(--t-fast) var(--ease-apple),
+              background-color var(--t-fast) var(--ease-apple);
+}
+
+.reader-chapter-end-btn:active {
+  transform: scale(0.96);
+}
+
+.reader-chapter-end-btn.is-primary {
+  background: var(--accent);
+  color: #fff;
+}
+
+.reader-chapter-end-btn.is-ghost {
+  background: var(--fill);
+  color: var(--ink);
+  border-color: var(--glass-border);
+}
+
+/* ── Panels / Kindle 级高清放大镜（168×168px 圆形毛玻璃边框，2.2x 实时放大） ── */
+.reader-root.is-loupe-armed .reader-stage {
+  cursor: crosshair;
+}
+
+.reader-loupe-lens {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 168px;
+  height: 168px;
+  border-radius: 50%;
+  z-index: calc(var(--z-reader-hud) + 5);
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  will-change: transform, opacity;
+  transition: opacity 120ms var(--ease-apple);
+  box-shadow:
+    0 18px 42px rgba(0, 0, 0, 0.34),
+    0 4px 12px rgba(0, 0, 0, 0.22);
+}
+
+.reader-loupe-lens.is-visible {
+  opacity: 1;
+  visibility: visible;
+}
+
+.reader-loupe-viewport {
+  position: absolute;
+  inset: 4px;
+  border-radius: 50%;
+  background-color: var(--bg-reader);
+  background-repeat: no-repeat;
+  overflow: hidden;
+}
+
+.reader-loupe-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  border: 4px solid rgba(255, 255, 255, 0.78);
+  box-shadow:
+    inset 0 0 0 1px rgba(0, 0, 0, 0.16),
+    inset 0 2px 6px rgba(255, 255, 255, 0.45);
+  backdrop-filter: blur(8px) saturate(160%);
+  -webkit-backdrop-filter: blur(8px) saturate(160%);
+}
+
+.reader-loupe-crosshair {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 12px;
+  height: 12px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.65);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.28);
+  opacity: 0.72;
+}
+
+.reader-loupe-btn {
+  border-radius: var(--r-pill);
+  border: 1px solid transparent;
+  transition: background-color var(--t-fast) var(--ease-apple),
+              border-color var(--t-fast) var(--ease-apple),
+              color var(--t-fast) var(--ease-apple);
+}
+
+.reader-loupe-btn.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 @keyframes readerNextPillIn {
@@ -479,14 +574,31 @@
   cursor: pointer;
 }
 
+.reader-page-meta {
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .reader-page-label {
   font-size: var(--text-footnote);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   color: var(--ink);
-  min-width: 78px;
+  min-width: 52px;
   text-align: right;
+}
+
+.reader-eta-label {
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--ink-2);
 }
 
 .reader-bottom-actions {
@@ -971,8 +1083,26 @@
     width: calc(100vw - 16px);
     padding: 8px 12px;
   }
-  .reader-next-chapter-title {
-    max-width: 160px;
+  .reader-chapter-end-card {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: 20px;
+    width: calc(100vw - 24px);
+  }
+  .reader-chapter-end-title {
+    max-width: 100%;
+  }
+  .reader-chapter-end-actions {
+    width: 100%;
+  }
+  .reader-chapter-end-btn {
+    flex: 1 1 0;
+    padding: 0 10px;
+  }
+  .reader-page-meta {
+    gap: 5px;
   }
   .reader-autoread-bar {
     max-width: calc(100vw - 16px);
@@ -985,7 +1115,8 @@
   .reader-bottombar,
   .reader-corner-pill,
   .reader-jumpback-pill,
-  .reader-next-chapter-pill,
+  .reader-chapter-end-card,
+  .reader-loupe-lens,
   .reader-tap-preview,
   .reader-autoread-bar,
   .reader-autoread-progress {
@@ -995,7 +1126,7 @@
   .reader-spread.is-enter-from-left,
   .reader-paged-canvas.is-edge-bump-left,
   .reader-paged-canvas.is-edge-bump-right,
-  .reader-next-chapter-pill,
+  .reader-chapter-end-card,
   .reader-tap-preview {
     animation: none !important;
   }

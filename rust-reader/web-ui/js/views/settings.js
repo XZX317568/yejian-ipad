@@ -18,6 +18,15 @@ import {
   esc,
   formatBytes,
 } from '../state.js';
+import {
+  DOWNLOAD_FILTERS,
+  normalizeDownloadFilter,
+  summarizeDownloadQueue,
+  filterDownloadTasks,
+  fetchFreshDownloadTasks,
+  batchRetryFailedDownloads,
+  batchClearCompletedDownloads,
+} from './detail-batch.js';
 
 const THEME_ITEMS = [
   { id: 'pure_white', name: '纯净白', sample: '日间清爽通透', cls: 'theme-swatch-pure' },
@@ -71,6 +80,7 @@ function normalizeStylePreset(preset) {
 
 let currentSettingsContainer = null;
 let lastExportedBackupPath = '';
+let activeDownloadFilter = 'all';
 
 function normalizeProvider(p) {
   const s = String(p || '').toLowerCase();
@@ -102,11 +112,62 @@ function downloadStatusInfo(status) {
   }
 }
 
-function renderDownloadsListHtml(tasks) {
-  if (!tasks || tasks.length === 0) {
+function renderDownloadsProBarHtml(tasks, filter = activeDownloadFilter) {
+  const currentFilter = normalizeDownloadFilter(filter);
+  const { counts } = summarizeDownloadQueue(tasks);
+  const hasFailed = counts.failed > 0;
+  const hasCompleted = counts.completed > 0;
+
+  return `
+    <div class="dl-pro-bar">
+      <div class="dl-filter-pills" role="tablist" aria-label="下载队列状态筛选">
+        ${DOWNLOAD_FILTERS.map((item) => {
+          const active = item.id === currentFilter;
+          const count = counts[item.id] ?? 0;
+          return `
+            <button type="button"
+                    class="dl-filter-pill ${active ? 'active' : ''}"
+                    data-dl-filter="${esc(item.id)}"
+                    role="tab"
+                    aria-selected="${active ? 'true' : 'false'}">
+              <span>${esc(item.label)}</span>
+              <span class="dl-filter-count">${formatNumber(count)}</span>
+            </button>
+          `;
+        }).join('')}
+      </div>
+      <div class="dl-batch-actions">
+        <button type="button"
+                class="btn btn-secondary btn-sm dl-batch-btn"
+                id="dl-batch-retry-btn"
+                ${hasFailed ? '' : 'disabled'}>
+          ${iconHtml('refresh', 'icon-sm')}
+          <span>全部重试失败项${hasFailed ? ` (${formatNumber(counts.failed)})` : ''}</span>
+        </button>
+        <button type="button"
+                class="btn btn-ghost btn-sm dl-batch-btn"
+                id="dl-batch-clear-btn"
+                ${hasCompleted ? '' : 'disabled'}>
+          ${iconHtml('trash', 'icon-sm')}
+          <span>清理已完成${hasCompleted ? ` (${formatNumber(counts.completed)})` : ''}</span>
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function renderDownloadsListHtml(tasks, filter = activeDownloadFilter) {
+  const allTasks = Array.isArray(tasks) ? tasks : [];
+  if (allTasks.length === 0) {
     return `<p class="text-muted" style="margin:4px 0 0;font-size:13px;">下载队列空闲。在「探索」中点开任意在线漫画章节即可加入离线下载。</p>`;
   }
-  return tasks.map((t) => {
+  const currentFilter = normalizeDownloadFilter(filter);
+  const visibleTasks = filterDownloadTasks(allTasks, currentFilter);
+  if (visibleTasks.length === 0) {
+    const label = DOWNLOAD_FILTERS.find((item) => item.id === currentFilter)?.label || '当前筛选';
+    return `<p class="text-muted" style="margin:4px 0 0;font-size:13px;">「${esc(label)}」分类下暂无下载任务。</p>`;
+  }
+  return visibleTasks.map((t) => {
     const st = downloadStatusInfo(t.status);
     const total = Number(t.total_pages) || 0;
     const done = Number(t.completed_pages ?? t.downloaded_pages) || 0;
@@ -145,10 +206,71 @@ function renderDownloadsListHtml(tasks) {
 export function updateDownloadsInSettings(tasks) {
   store.downloads = Array.isArray(tasks) ? tasks : store.downloads;
   if (!currentSettingsContainer || !document.body.contains(currentSettingsContainer)) return;
+  const barHost = currentSettingsContainer.querySelector('#settings-downloads-bar');
+  if (barHost) {
+    barHost.innerHTML = renderDownloadsProBarHtml(store.downloads, activeDownloadFilter);
+    bindDownloadProBar(barHost);
+  }
   const host = currentSettingsContainer.querySelector('#settings-downloads-host');
   if (!host) return;
-  host.innerHTML = renderDownloadsListHtml(store.downloads);
+  host.innerHTML = renderDownloadsListHtml(store.downloads, activeDownloadFilter);
   bindDownloadButtons(host);
+}
+
+function bindDownloadProBar(barHost) {
+  barHost.querySelectorAll('[data-dl-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const next = normalizeDownloadFilter(btn.dataset.dlFilter);
+      if (next === activeDownloadFilter) return;
+      activeDownloadFilter = next;
+      bridge.haptic('light');
+      updateDownloadsInSettings(store.downloads);
+    });
+  });
+
+  barHost.querySelector('#dl-batch-retry-btn')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const result = await batchRetryFailedDownloads(store.downloads, api);
+      const fresh = await fetchFreshDownloadTasks(api);
+      updateDownloadsInSettings(fresh);
+      if (result.total === 0) {
+        showToast('当前没有失败的下载任务', 'info', 1600);
+      } else if (result.failed === 0) {
+        bridge.haptic('success');
+        showToast(`已重新排队 ${result.succeeded} 项失败任务`, 'success', 1800);
+      } else {
+        showToast(`已重试 ${result.succeeded}/${result.total} 项失败任务`, 'info', 2000);
+      }
+    } catch {
+      showToast('批量重试失败任务时出错', 'error', 2000);
+    } finally {
+      if (document.body.contains(btn)) btn.disabled = false;
+    }
+  });
+
+  barHost.querySelector('#dl-batch-clear-btn')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const result = await batchClearCompletedDownloads(store.downloads, api);
+      const fresh = await fetchFreshDownloadTasks(api);
+      updateDownloadsInSettings(fresh);
+      if (result.total === 0) {
+        showToast('当前没有可清理的已完成记录', 'info', 1600);
+      } else if (result.failed === 0) {
+        bridge.haptic('success');
+        showToast(`已清理 ${result.succeeded} 条已完成记录`, 'success', 1800);
+      } else {
+        showToast(`已清理 ${result.succeeded}/${result.total} 条已完成记录`, 'info', 2000);
+      }
+    } catch {
+      showToast('清理已完成记录时出错', 'error', 2000);
+    } finally {
+      if (document.body.contains(btn)) btn.disabled = false;
+    }
+  });
 }
 
 function bindDownloadButtons(host) {
@@ -159,8 +281,8 @@ function bindDownloadButtons(host) {
       btn.disabled = true;
       try {
         await api.downloadAction(id, action);
-        const fresh = await api.getDownloads();
-        updateDownloadsInSettings(Array.isArray(fresh?.tasks) ? fresh.tasks : (Array.isArray(fresh) ? fresh : []));
+        const fresh = await fetchFreshDownloadTasks(api);
+        updateDownloadsInSettings(fresh);
       } finally {
         btn.disabled = false;
       }
@@ -494,7 +616,8 @@ export async function renderSettingsView(container, actions) {
               ${iconHtml('refresh', 'icon-sm')}<span>刷新</span>
             </button>
           </div>
-          <div id="settings-downloads-host">${renderDownloadsListHtml(tasks)}</div>
+          <div id="settings-downloads-bar">${renderDownloadsProBarHtml(tasks, activeDownloadFilter)}</div>
+          <div id="settings-downloads-host">${renderDownloadsListHtml(tasks, activeDownloadFilter)}</div>
         </section>
 
         <!-- 4. 存储空间明细（E14 透明分项） -->
@@ -751,12 +874,14 @@ export async function renderSettingsView(container, actions) {
   });
 
   // ── 3. 下载队列 ──
+  const dlBarHost = container.querySelector('#settings-downloads-bar');
+  if (dlBarHost) bindDownloadProBar(dlBarHost);
   const dlHost = container.querySelector('#settings-downloads-host');
   if (dlHost) bindDownloadButtons(dlHost);
 
   container.querySelector('#dl-refresh-btn')?.addEventListener('click', async () => {
-    const fresh = await api.getDownloads();
-    updateDownloadsInSettings(Array.isArray(fresh?.tasks) ? fresh.tasks : (Array.isArray(fresh) ? fresh : []));
+    const fresh = await fetchFreshDownloadTasks(api);
+    updateDownloadsInSettings(fresh);
     showToast('下载队列已刷新', 'info', 1400);
   });
 
