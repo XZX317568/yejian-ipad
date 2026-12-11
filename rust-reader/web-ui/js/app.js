@@ -32,6 +32,11 @@ import {
 import { openReader, isReaderOpen } from './views/reader.js';
 import { openGlossaryDrawer, openCharactersDrawer } from './views/translate-overlay.js';
 import { renderSettingsView, updateDownloadsInSettings } from './views/settings.js';
+import {
+  initCommandPalette,
+  openCommandPalette,
+  getShortcutLabel,
+} from './views/command-palette.js';
 
 const NAV_ITEMS = [
   { id: 'library', label: '书库', icon: 'library', activeIcon: 'library-fill' },
@@ -71,7 +76,7 @@ function renderNavigation() {
 
   const bottomNav = document.getElementById('bottom-nav');
   if (bottomNav) {
-    bottomNav.innerHTML = NAV_ITEMS.map((item) => {
+    const navHtml = NAV_ITEMS.map((item) => {
       const isActive = activeTab === item.id;
       return `
         <button type="button"
@@ -85,6 +90,46 @@ function renderNavigation() {
         </button>
       `;
     }).join('');
+    const cmdBtnHtml = `
+      <button type="button"
+              class="bottom-nav-item bottom-nav-cmd"
+              data-cmd-open
+              aria-label="全局命令与极速检索"
+              title="快速检索 (${esc(getShortcutLabel())})">
+        ${iconHtml('search')}
+        <span>搜索</span>
+      </button>
+    `;
+    bottomNav.innerHTML = navHtml + cmdBtnHtml;
+  }
+
+  // 横屏侧栏底部极克制命令面板入口（仅首次注入）
+  const sidebarFooter = document.querySelector('.sidebar-footer');
+  if (sidebarFooter && !document.getElementById('sidebar-cmd-trigger')) {
+    const cmdBtn = document.createElement('button');
+    cmdBtn.type = 'button';
+    cmdBtn.id = 'sidebar-cmd-trigger';
+    cmdBtn.className = 'sidebar-cmd-btn';
+    cmdBtn.setAttribute('aria-label', '打开全局命令与极速检索');
+    cmdBtn.title = `快速检索 (${getShortcutLabel()})`;
+
+    const iconWrap = document.createElement('span');
+    iconWrap.className = 'cmd-icon';
+    iconWrap.innerHTML = iconHtml('search', 'icon-sm');
+
+    const labelSpan = document.createElement('span');
+    labelSpan.className = 'cmd-label';
+    labelSpan.textContent = '快速检索';
+
+    const kbdSpan = document.createElement('kbd');
+    kbdSpan.className = 'cmd-kbd';
+    kbdSpan.textContent = getShortcutLabel();
+
+    cmdBtn.appendChild(iconWrap);
+    cmdBtn.appendChild(labelSpan);
+    cmdBtn.appendChild(kbdSpan);
+    cmdBtn.addEventListener('click', () => openCommandPalette());
+    sidebarFooter.insertBefore(cmdBtn, sidebarFooter.firstChild);
   }
 
   // 同步侧栏独立临时夜读开关外观
@@ -225,6 +270,9 @@ const actions = {
   openWebVerifyDialog(diag, sourceId, onDone) {
     return openWebVerifyDialog(diag, sourceId, onDone);
   },
+  openCommandPalette() {
+    return openCommandPalette();
+  },
   importFiles,
   importPaths,
   refreshCurrentView() {
@@ -233,7 +281,14 @@ const actions = {
 };
 
 function bindShellEvents() {
+  initCommandPalette();
+
   const onNavClick = (e) => {
+    const cmdBtn = e.target.closest('[data-cmd-open]');
+    if (cmdBtn) {
+      openCommandPalette();
+      return;
+    }
     const btn = e.target.closest('[data-nav]');
     if (!btn) return;
     const target = btn.dataset.nav;

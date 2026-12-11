@@ -41,6 +41,11 @@ import {
   handleReaderKeyDown,
   openShortcutsModal,
 } from './reader-controls.js';
+import {
+  AUTO_READ_MIN_LEVEL,
+  AUTO_READ_MAX_LEVEL,
+  createAutoReadController,
+} from './reader-autoread.js';
 
 const DEFAULT_PREFS = {
   direction: 'rtl',     // rtl | ltr | webtoon
@@ -290,6 +295,7 @@ export async function openReader(opts = {}, actions = {}) {
     cleanups: [],
     translator: null,
     flowTracker: null,
+    autoRead: null,
   };
 
   activeSession = session;
@@ -397,6 +403,30 @@ export async function openReader(opts = {}, actions = {}) {
   session.cleanups.push(sse.on('translate_done', (p) => session.translator?.handleSseDone(p)));
   session.cleanups.push(sse.on('translate_failed', (p) => session.translator?.handleSseFailed(p)));
 
+  // 初始化免手自动阅读控制器（条漫匀速纵滚 / 分页倒计时自动翻页）
+  session.autoRead = createAutoReadController({
+    onNextPage: () => stepPage(session, root, 1, { fromAutoRead: true }),
+    getScrollContainer: () => root.querySelector('#reader-stage'),
+    isWebtoonMode: () => session.prefs.direction === 'webtoon',
+    onProgress: (ratio, visible) => {
+      const bar = root.querySelector('#reader-autoread-progress');
+      const fill = root.querySelector('#reader-autoread-progress-fill');
+      if (bar) bar.classList.toggle('is-visible', visible);
+      if (fill) fill.style.transform = `scaleX(${ratio.toFixed(4)})`;
+    },
+    onStateChange: (state) => {
+      syncAutoReadUi(session, root);
+      if (state.reason === 'reached_bottom') {
+        bridge.haptic('light');
+        showToast('已滚到本话底部，自动阅读已暂停', 'info', 1800);
+      } else if (state.reason === 'reached_end') {
+        showToast('已读到末页，自动阅读已暂停', 'info', 1800);
+      } else if (state.reason === 'user') {
+        showToast('已暂停自动阅读', 'info', 1200);
+      }
+    },
+  });
+
   mountReaderShell(session, root);
   applyVisualPrefs(session, root);
   renderStage(session, root, { restoreAnchor: true });
@@ -444,6 +474,8 @@ export async function closeReader({ silent = false } = {}) {
     persistProgressNow(session);
   }
 
+  session.autoRead?.destroy();
+  session.autoRead = null;
   session.flowTracker?.stop();
   session.flowTracker = null;
   session.translator?.destroy();
@@ -488,11 +520,15 @@ function mountReaderShell(session, root) {
   root.innerHTML = `
     <div class="reader-warmth-tint" aria-hidden="true"></div>
     <div class="reader-dim-tint" aria-hidden="true"></div>
+    <div class="reader-autoread-progress" id="reader-autoread-progress" aria-hidden="true">
+      <div class="reader-autoread-progress-fill" id="reader-autoread-progress-fill"></div>
+    </div>
     <div class="reader-stage" id="reader-stage"></div>
     <div class="reader-corner-pill" id="reader-corner-pill"></div>
     <div id="reader-status-slot"></div>
     <div id="reader-jumpback-slot"></div>
     <div id="reader-next-chapter-slot"></div>
+    <div id="reader-autoread-bar-slot"></div>
 
     <header class="reader-topbar" id="reader-topbar">
       <div class="reader-top-left">
@@ -540,6 +576,9 @@ function mountReaderShell(session, root) {
           <button type="button" class="btn btn-ghost btn-sm reader-pro-btn reader-spread-pill" id="reader-spread-offset-btn" data-rd="spread-offset" title="切换双页跨页对齐偏移" aria-label="切换双页跨页对齐" aria-pressed="${session.prefs.spread_offset ? 'true' : 'false'}" hidden>
             ${iconHtml('page-spread', 'icon-sm')}<span>跨页对齐</span>
           </button>
+          <button type="button" class="btn btn-ghost btn-sm reader-pro-btn reader-autoread-btn" id="reader-autoread-btn" data-rd="autoread" title="免手自动阅读" aria-label="免手自动阅读" aria-pressed="false">
+            ${iconHtml('play', 'icon-sm')}<span>自动</span>
+          </button>
           <button type="button" class="btn btn-ghost btn-sm" data-rd="night-toggle" title="临时夜读（不覆盖日间主题）">
             ${iconHtml(store.appSettings.night_override ? 'sun' : 'moon', 'icon-sm')}
             <span id="reader-night-label">${store.appSettings.night_override ? '退夜读' : '夜读'}</span>
@@ -581,6 +620,10 @@ function mountReaderShell(session, root) {
     bridge.haptic('light');
     await savePrefPatch(session, root, { spread_offset: nextOffset }, { rerenderStage: true });
     showToast(nextOffset ? '跨页对齐：首页单页偏移' : '跨页对齐：标准双页配对', 'info', 1600);
+  });
+  root.querySelector('[data-rd="autoread"]')?.addEventListener('click', () => {
+    bridge.haptic('light');
+    session.autoRead?.toggle();
   });
   root.querySelector('[data-rd="night-toggle"]')?.addEventListener('click', async () => {
     await updateAppSettings({ night_override: !store.appSettings.night_override });
@@ -682,6 +725,56 @@ function updateHud(session) {
 
   // 章节末页「下一话无缝续读」轻提示
   updateNextChapterPrompt(session, root);
+  // 同步免手自动阅读按钮与调速浮条
+  syncAutoReadUi(session, root);
+}
+
+function syncAutoReadUi(session, root) {
+  if (!session || session.destroyed || !root || !session.autoRead) return;
+  const state = session.autoRead.getState();
+
+  const btn = root.querySelector('#reader-autoread-btn');
+  if (btn) {
+    btn.classList.toggle('is-active', state.running);
+    btn.setAttribute('aria-pressed', state.running ? 'true' : 'false');
+    btn.innerHTML = `${iconHtml(state.running ? 'pause' : 'play', 'icon-sm')}<span>${state.running ? '暂停' : '自动'}</span>`;
+  }
+
+  const slot = root.querySelector('#reader-autoread-bar-slot');
+  if (!slot) return;
+  if (!state.running) {
+    slot.innerHTML = '';
+    return;
+  }
+
+  const canSlow = state.level > AUTO_READ_MIN_LEVEL;
+  const canFast = state.level < AUTO_READ_MAX_LEVEL;
+  slot.innerHTML = `
+    <div class="reader-autoread-bar" id="reader-autoread-bar" role="region" aria-label="自动阅读调速控制">
+      <button type="button" class="reader-autoread-ctrl" data-ar="slower" aria-label="减慢自动阅读速度" ${canSlow ? '' : 'disabled'}>−</button>
+      <span class="reader-autoread-speed" id="reader-autoread-speed" aria-live="polite">${esc(state.label)}</span>
+      <button type="button" class="reader-autoread-ctrl" data-ar="faster" aria-label="加快自动阅读速度" ${canFast ? '' : 'disabled'}>+</button>
+      <button type="button" class="reader-autoread-ctrl is-pause" data-ar="pause" aria-label="暂停自动阅读">
+        ${iconHtml('pause', 'icon-sm')}
+      </button>
+    </div>
+  `;
+
+  const bar = slot.querySelector('#reader-autoread-bar');
+  bar?.addEventListener('pointerdown', (e) => e.stopPropagation());
+  bar?.addEventListener('click', (e) => e.stopPropagation());
+  bar?.querySelector('[data-ar="slower"]')?.addEventListener('click', () => {
+    bridge.haptic('light');
+    session.autoRead?.stepSpeed(-1);
+  });
+  bar?.querySelector('[data-ar="faster"]')?.addEventListener('click', () => {
+    bridge.haptic('light');
+    session.autoRead?.stepSpeed(1);
+  });
+  bar?.querySelector('[data-ar="pause"]')?.addEventListener('click', () => {
+    bridge.haptic('light');
+    session.autoRead?.pause('manual');
+  });
 }
 
 function sanitizeFilenamePart(raw) {
@@ -942,6 +1035,7 @@ function renderStage(session, root, { restoreAnchor = false } = {}) {
     stage.classList.remove('is-webtoon');
     renderPagedStage(session, root, stage);
   }
+  session.autoRead?.notifyModeChanged();
 }
 
 /**
@@ -1087,6 +1181,9 @@ function bindPagedGestures(session, root, stage) {
 
   stage.onpointerdown = (e) => {
     if (e.target.closest('.translate-bubble')) return;
+    if (session.autoRead?.isRunning()) {
+      session.autoRead.notifyUserInteraction('user');
+    }
     pointers.set(e.pointerId, e);
     if (pointers.size === 1) {
       moved = false;
@@ -1307,7 +1404,12 @@ function renderWebtoonStage(session, root, stage, { restoreAnchor = false } = {}
     </div>
   `;
 
-  stage.onpointerdown = null;
+  stage.onpointerdown = (e) => {
+    if (e.target.closest('.translate-bubble')) return;
+    if (session.autoRead?.isRunning()) {
+      session.autoRead.notifyUserInteraction('user');
+    }
+  };
   stage.onpointermove = null;
   stage.onpointerup = null;
   stage.onpointercancel = null;
@@ -1467,13 +1569,16 @@ function refreshVisibleOverlays(session) {
   });
 }
 
-function stepPage(session, root, delta) {
-  if (!session.pages.length) return;
+function stepPage(session, root, delta, { fromAutoRead = false } = {}) {
+  if (!session.pages.length) return false;
+  if (!fromAutoRead && session.autoRead?.isRunning()) {
+    session.autoRead.notifyUserInteraction('manual');
+  }
   const stage = root.querySelector('#reader-stage');
   if (session.prefs.direction === 'webtoon') {
-    if (!stage) return;
+    if (!stage) return false;
     stage.scrollBy({ top: delta * Math.round(stage.clientHeight * 0.82), behavior: 'smooth' });
-    return;
+    return true;
   }
 
   const spreads = buildSpreads(session.pages, session.prefs);
@@ -1483,24 +1588,26 @@ function stepPage(session, root, delta) {
   if (nextSpreadIdx < 0) {
     if (session.chapters.length > 1 && session.chapterIndex > 0) {
       switchChapter(session, -1);
+      return true;
     } else {
       bridge.haptic('light');
       triggerEdgeBump(root, delta, session.prefs.direction === 'rtl');
       showToast('已是第一页', 'info', 1300);
+      return false;
     }
-    return;
   }
   if (nextSpreadIdx >= spreads.length) {
     session.flowTracker?.recordChapterFinished();
     if (session.chapters.length > 1 && session.chapterIndex >= 0 && session.chapterIndex < session.chapters.length - 1) {
       switchChapter(session, 1);
+      return true;
     } else {
       persistProgressNow(session, { completed: true });
       bridge.haptic('light');
       triggerEdgeBump(root, delta, session.prefs.direction === 'rtl');
       showToast('已读完本册最后一页', 'success', 1800);
+      return false;
     }
-    return;
   }
 
   session.currentPage = spreads[nextSpreadIdx][0];
@@ -1508,9 +1615,13 @@ function stepPage(session, root, delta) {
   bridge.haptic('light');
   resetZoom(session, root);
   renderPagedStage(session, root, stage, { transitionDir: delta > 0 ? 'next' : 'prev' });
+  return true;
 }
 
 function jumpToPage(session, root, targetPage, { recordJumpBackFrom = null } = {}) {
+  if (session.autoRead?.isRunning()) {
+    session.autoRead.notifyUserInteraction('manual');
+  }
   const clamped = clamp(Number(targetPage) || 0, 0, Math.max(0, session.pages.length - 1));
   session.currentPage = clamped;
   session.pageFraction = 0;
@@ -1532,6 +1643,7 @@ function jumpToPage(session, root, targetPage, { recordJumpBackFrom = null } = {
 }
 
 async function switchChapter(session, delta) {
+  session.autoRead?.pause('chapter_switch');
   const nextIdx = session.chapterIndex + delta;
   if (nextIdx < 0 || nextIdx >= session.chapters.length) return;
   const ch = session.chapters[nextIdx];
@@ -2103,18 +2215,36 @@ function bindGlobalListeners(session, root) {
   };
 
   const onPageHide = () => {
+    session.autoRead?.pause('hidden');
     persistProgressNow(session);
   };
 
+  const onVisibilityChange = () => {
+    if (document.visibilityState === 'hidden') {
+      session.autoRead?.pause('hidden');
+    }
+  };
+
+  const onWheel = () => {
+    if (session.autoRead?.isRunning()) {
+      session.autoRead.notifyUserInteraction('user');
+    }
+  };
+
+  const stageEl = root.querySelector('#reader-stage');
   document.addEventListener('keydown', onKeyDown);
+  document.addEventListener('visibilitychange', onVisibilityChange);
   window.addEventListener('resize', onResize);
   window.addEventListener('orientationchange', onResize);
   window.addEventListener('pagehide', onPageHide);
+  stageEl?.addEventListener('wheel', onWheel, { passive: true });
 
   session.cleanups.push(() => {
     document.removeEventListener('keydown', onKeyDown);
+    document.removeEventListener('visibilitychange', onVisibilityChange);
     window.removeEventListener('resize', onResize);
     window.removeEventListener('orientationchange', onResize);
     window.removeEventListener('pagehide', onPageHide);
+    stageEl?.removeEventListener('wheel', onWheel);
   });
 }

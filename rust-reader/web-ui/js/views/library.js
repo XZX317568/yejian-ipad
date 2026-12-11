@@ -31,6 +31,19 @@ import {
   renderFlowBadgeHtml,
   openReadingFlowModal,
 } from './library-flow.js';
+import {
+  getVaultBookIds,
+  isBookInVault,
+  hasVaultPin,
+  isVaultUnlocked,
+  isVaultViewActive,
+  setVaultViewActive,
+  lockVault,
+  addBooksToVault,
+  removeBooksFromVault,
+  openVaultPinModal,
+  openBookQuickMenuModal,
+} from './library-vault.js';
 
 let searchDebounce = null;
 let isComposing = false;
@@ -99,7 +112,20 @@ function renderHeroCard(book) {
   `;
 }
 
-function renderEmptyState(hasFilter) {
+function renderEmptyState(hasFilter, vaultMode = false) {
+  if (vaultMode) {
+    return `
+      <div class="empty-state">
+        <div class="empty-icon">${iconHtml('lock', 'icon-lg')}</div>
+        <h2 class="empty-title">私密书房为空</h2>
+        <p class="empty-desc">在主书库点击作品封面左上角菜单，或使用「多选」批量将作品移入私密书房，即可在未解锁时彻底隐身。</p>
+        <div class="empty-actions">
+          <button type="button" class="btn btn-primary" data-action="vault-exit-view">返回主书库</button>
+          <button type="button" class="btn btn-secondary" data-action="vault-lock">立即上锁</button>
+        </div>
+      </div>
+    `;
+  }
   if (hasFilter) {
     return `
       <div class="empty-state">
@@ -166,7 +192,7 @@ function renderBookGrid(items) {
           : (pct > 0 ? `<span class="book-cover-badge">${pct}%</span>` : '');
         const selectDot = selecting
           ? `<span class="book-select-dot" aria-hidden="true">${selected ? iconHtml('check', 'icon-sm') : ''}</span>`
-          : '';
+          : `<button type="button" class="book-card-menu-btn" data-action="book-menu" data-book-id="${esc(book.id)}" aria-label="更多操作 ${esc(book.title)}" title="更多操作">${iconHtml('more', 'icon-sm')}</button>`;
         const progressBar = pct > 0 && !book.completed
           ? `<div class="book-cover-progress"><div class="book-cover-progress-fill" style="width:${pct}%"></div></div>`
           : '';
@@ -228,6 +254,7 @@ function renderBookList(items) {
             <div class="book-list-right">
               ${book.favorite ? `<span class="badge badge-amber">收藏</span>` : ''}
               <button type="button" class="btn btn-secondary btn-sm" data-action="quick-read" data-book-id="${esc(book.id)}">阅读</button>
+              <button type="button" class="icon-btn book-list-menu-btn" data-action="book-menu" data-book-id="${esc(book.id)}" aria-label="更多操作 ${esc(book.title)}" title="更多操作">${iconHtml('more', 'icon-sm')}</button>
             </div>
           </div>
         `;
@@ -474,8 +501,13 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
     }
   }
 
-  const books = store.books;
-  const hero = !store.libraryQuery && !store.libraryCategory ? pickHeroBook(books) : null;
+  const vaultIds = getVaultBookIds();
+  const vaultUnlocked = isVaultUnlocked();
+  const vaultMode = isVaultViewActive();
+  const books = vaultMode
+    ? store.books.filter((b) => vaultIds.has(String(b.id)))
+    : store.books.filter((b) => !vaultIds.has(String(b.id)));
+  const hero = !vaultMode && !store.libraryQuery && !store.libraryCategory ? pickHeroBook(books) : null;
   const hasFilter = Boolean(store.libraryQuery || store.libraryCategory);
   const categories = ['', ...store.categories.filter((c) => c && c !== '全部')];
   const selecting = store.librarySelectionMode;
@@ -489,40 +521,69 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
   );
 
   container.innerHTML = `
-    <section class="library-view">
+    <section class="library-view ${vaultMode ? 'is-vault-mode' : ''}">
       <header class="page-header">
         <div class="page-title-group">
-          <h1 class="page-title">书库</h1>
-          <p class="page-subtitle">${books.length} 本藏书${store.trashCount > 0 ? ` · 回收站 ${store.trashCount} 本` : ''}</p>
+          <h1 class="page-title">${vaultMode ? '私密书房' : '书库'}</h1>
+          <p class="page-subtitle">${vaultMode
+            ? `${books.length} 本私密藏书 · 刷新后自动上锁`
+            : `${books.length} 本藏书${store.trashCount > 0 ? ` · 回收站 ${store.trashCount} 本` : ''}`}</p>
         </div>
         <div class="page-actions">
-          <button type="button" class="btn btn-primary" data-action="import-local">
-            ${iconHtml('upload', 'icon-sm')}<span>导入</span>
-          </button>
-          <button type="button" class="btn btn-secondary wifi-transfer-btn" data-action="wifi-transfer">
-            ${iconHtml('share', 'icon-sm')}<span>Wi-Fi 传书</span>
-          </button>
+          ${!vaultMode ? `
+            <button type="button" class="btn btn-primary" data-action="import-local">
+              ${iconHtml('upload', 'icon-sm')}<span>导入</span>
+            </button>
+            <button type="button" class="btn btn-secondary wifi-transfer-btn" data-action="wifi-transfer">
+              ${iconHtml('share', 'icon-sm')}<span>Wi-Fi 传书</span>
+            </button>
+          ` : ''}
           <button type="button" class="btn btn-secondary" data-action="toggle-select" aria-pressed="${selecting}">
             <span>${selecting ? '完成' : '多选'}</span>
           </button>
-          <button type="button" class="icon-btn filled" data-action="open-trash" aria-label="回收站" title="回收站">
-            ${iconHtml('trash')}
-            ${store.trashCount > 0 ? `<span class="badge badge-neutral" style="margin-left:4px;">${store.trashCount}</span>` : ''}
+          <button type="button"
+                  class="icon-btn filled vault-entry-btn ${vaultMode ? 'is-active' : ''}"
+                  data-action="vault-entry"
+                  aria-label="${vaultMode ? '锁定私密书房' : '私密书房'}"
+                  title="${vaultMode ? '锁定私密书房' : '私密书房'}">
+            ${iconHtml(vaultUnlocked ? 'unlock' : 'lock')}
           </button>
+          ${!vaultMode ? `
+            <button type="button" class="icon-btn filled" data-action="open-trash" aria-label="回收站" title="回收站">
+              ${iconHtml('trash')}
+              ${store.trashCount > 0 ? `<span class="badge badge-neutral" style="margin-left:4px;">${store.trashCount}</span>` : ''}
+            </button>
+          ` : ''}
         </div>
       </header>
 
-      <div class="library-flow-bar">
-        <button type="button"
-                class="series-toggle-pill ${seriesMode ? 'is-active' : ''}"
-                data-action="toggle-series-mode"
-                aria-pressed="${seriesMode}"
-                title="自动将同系列多卷漫画合集展示">
-          ${iconHtml('folder', 'icon-sm')}
-          <span>系列合集</span>
-        </button>
-        ${renderFlowBadgeHtml()}
-      </div>
+      ${vaultMode ? `
+        <div class="vault-status-bar" role="region" aria-label="私密书房状态">
+          <div class="vault-status-pill">
+            ${iconHtml('unlock', 'icon-sm')}
+            <span>已解锁 · 私密书房</span>
+          </div>
+          <div class="vault-status-actions">
+            <button type="button" class="btn btn-secondary btn-sm" data-action="vault-exit-view">返回主书库</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-action="vault-change-pin">修改 PIN</button>
+            <button type="button" class="btn btn-primary btn-sm vault-lock-pill" data-action="vault-lock">
+              ${iconHtml('lock', 'icon-sm')}<span>立即上锁</span>
+            </button>
+          </div>
+        </div>
+      ` : `
+        <div class="library-flow-bar">
+          <button type="button"
+                  class="series-toggle-pill ${seriesMode ? 'is-active' : ''}"
+                  data-action="toggle-series-mode"
+                  aria-pressed="${seriesMode}"
+                  title="自动将同系列多卷漫画合集展示">
+            ${iconHtml('folder', 'icon-sm')}
+            <span>系列合集</span>
+          </button>
+          ${renderFlowBadgeHtml()}
+        </div>
+      `}
 
       ${renderHeroCard(hero)}
 
@@ -568,13 +629,16 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
             <button type="button" class="btn btn-secondary btn-sm" data-batch="select-all">全选</button>
             <button type="button" class="btn btn-secondary btn-sm" data-batch="move" ${selectedCount ? '' : 'disabled'}>移动分类</button>
             <button type="button" class="btn btn-secondary btn-sm" data-batch="mark-read" ${selectedCount ? '' : 'disabled'}>标为已读</button>
+            ${vaultMode
+              ? `<button type="button" class="btn btn-secondary btn-sm" data-batch="vault-remove" ${selectedCount ? '' : 'disabled'}>移出私密书房</button>`
+              : `<button type="button" class="btn btn-secondary btn-sm" data-batch="vault-add" ${selectedCount ? '' : 'disabled'}>移入私密书房</button>`}
             <button type="button" class="btn btn-danger btn-sm" data-batch="delete" ${selectedCount ? '' : 'disabled'}>移入回收站</button>
           </div>
         </div>
       ` : ''}
 
       ${books.length === 0
-        ? renderEmptyState(hasFilter)
+        ? renderEmptyState(hasFilter, vaultMode)
         : (store.libraryViewMode === 'list' ? renderBookList(displayItems) : renderBookGrid(displayItems))}
     </section>
   `;
@@ -677,6 +741,94 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
         openTrashDrawer(() => renderLibraryView(container, actions));
         return;
       }
+      if (act === 'vault-entry') {
+        bridge.haptic('light');
+        if (isVaultViewActive()) {
+          lockVault();
+          store.selectedBookIds.clear();
+          store.librarySelectionMode = false;
+          showToast('私密书房已上锁', 'info');
+          renderLibraryView(container, actions, { skipFetch: true });
+          return;
+        }
+        if (isVaultUnlocked()) {
+          setVaultViewActive(true);
+          store.selectedBookIds.clear();
+          store.librarySelectionMode = false;
+          renderLibraryView(container, actions, { skipFetch: true });
+          return;
+        }
+        openVaultPinModal({
+          mode: hasVaultPin() ? 'unlock' : 'setup',
+          onSuccess: () => {
+            store.selectedBookIds.clear();
+            store.librarySelectionMode = false;
+            renderLibraryView(container, actions, { skipFetch: true });
+          },
+        });
+        return;
+      }
+      if (act === 'vault-lock') {
+        bridge.haptic('light');
+        lockVault();
+        store.selectedBookIds.clear();
+        store.librarySelectionMode = false;
+        showToast('私密书房已上锁', 'info');
+        renderLibraryView(container, actions, { skipFetch: true });
+        return;
+      }
+      if (act === 'vault-exit-view') {
+        bridge.haptic('light');
+        setVaultViewActive(false);
+        store.selectedBookIds.clear();
+        store.librarySelectionMode = false;
+        renderLibraryView(container, actions, { skipFetch: true });
+        return;
+      }
+      if (act === 'vault-change-pin') {
+        openVaultPinModal({
+          mode: hasVaultPin() ? 'change' : 'setup',
+          onSuccess: () => renderLibraryView(container, actions, { skipFetch: true }),
+        });
+        return;
+      }
+      if (act === 'book-menu') {
+        const b = store.books.find((x) => x.id === bookId);
+        if (!b) return;
+        const inVault = isBookInVault(b.id);
+        openBookQuickMenuModal(b, {
+          inVault,
+          onRead: (book) => actions.openReader({ bookId: book.id, title: book.title || '' }),
+          onDetail: (book) => navigate('detail', { bookId: book.id }),
+          onToggleVault: (book) => {
+            if (inVault) {
+              removeBooksFromVault([book.id]);
+              bridge.haptic('light');
+              showToast(`已将「${book.title}」移出私密书房`, 'info');
+              renderLibraryView(container, actions, { skipFetch: true });
+              return;
+            }
+            const commitAdd = () => {
+              addBooksToVault([book.id]);
+              bridge.haptic('light');
+              showToast(`已将「${book.title}」移入私密书房`, 'success');
+              renderLibraryView(container, actions, { skipFetch: true });
+            };
+            if (!hasVaultPin()) {
+              openVaultPinModal({
+                mode: 'setup',
+                onSuccess: () => {
+                  setVaultViewActive(false);
+                  commitAdd();
+                },
+              });
+            } else {
+              commitAdd();
+            }
+          },
+        });
+        return;
+      }
       if (act === 'hero-read' || act === 'quick-read') {
         const b = store.books.find((x) => x.id === bookId);
         actions.openReader({ bookId, title: b?.title || '' });
@@ -713,6 +865,33 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
         store.selectedBookIds.clear();
         store.librarySelectionMode = false;
         renderLibraryView(container, actions);
+      } else if (cmd === 'vault-add') {
+        const commitBatchAdd = () => {
+          const added = addBooksToVault(ids);
+          bridge.haptic('light');
+          showToast(`已将 ${added || ids.length} 本移入私密书房`, 'success');
+          store.selectedBookIds.clear();
+          store.librarySelectionMode = false;
+          renderLibraryView(container, actions, { skipFetch: true });
+        };
+        if (!hasVaultPin()) {
+          openVaultPinModal({
+            mode: 'setup',
+            onSuccess: () => {
+              setVaultViewActive(false);
+              commitBatchAdd();
+            },
+          });
+        } else {
+          commitBatchAdd();
+        }
+      } else if (cmd === 'vault-remove') {
+        const removed = removeBooksFromVault(ids);
+        bridge.haptic('light');
+        showToast(`已将 ${removed || ids.length} 本移出私密书房`, 'info');
+        store.selectedBookIds.clear();
+        store.librarySelectionMode = false;
+        renderLibraryView(container, actions, { skipFetch: true });
       } else if (cmd === 'delete') {
         for (const id of ids) {
           await api.softDeleteBook(id, { silent: true });

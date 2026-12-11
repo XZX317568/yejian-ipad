@@ -67,6 +67,12 @@
   - **追更源一键健康体检与智能换源推荐（`updates-health`）**：追更页新增「源健康体检」按钮与健康摘要卡（正常/需过盾/故障源统计），故障源直达「一键找替代源」并预填书名触发全局并发搜索。
   - **阅读器 Pro 快捷栏（`reader-pro`）**：底部 HUD 新增「保存当前页」原图导出按钮（>=44px）与双页模式「跨页对齐」（`spread_offset` 0/1）一键快捷胶囊。
   - **独立证伪证据（`falsifier`，复验裁决 `PASS`，0 P0 / 0 P1 / 0 P2）**：18/18 JS `node --check` 0 失败；全量离线 Rust 单测 **189 passed / 0 failed / 3 ignored**（EXIT=0）；`yejian-desktop` 重建 EXIT=0；Chrome CDP 三套 iPad 视口（`820×1180` / `1180×820` / `375×1180`）全视图 0 水平溢出、0 `console.error`、0 `pageerror`、0 失败请求，追更体检、Pro 快捷栏与修复后的框选补译入口全部复验通过。报告：`C:\Users\28198\.gemini\antigravity\brain\6e0e8b64-7dd0-4f43-b91a-09f7bde804ba\scratch\falsifier-v65\REPORT.md`。
+- ✅ **v6.6 · 竞品招牌王牌卖点大满贯（2026-12-11，Swarm 四路并行 + 独立证伪两轮闭环 `PASS`）**
+  - **Panels/Chunky 免手自动阅读（`auto-read`）**：新建 `reader-autoread.js`，条漫模式 RAF 帧率无关亚像素匀速滚动（1~5 档 28~160px/s）、单/双页模式定时自动翻页（18s~3s）+ 顶部 2px 倒计时微条 + 紧凑调速浮条，触控/滚轮/切章自动优雅暂停。
+  - **Chunky/CDisplayEx 专业色彩校正（`ink-enhance`）**：在 `reader-enhance.js` 新增「黑白墨水 `eink`」「老漫去泛黄 `deyellow`」预设与「画面饱和度」滑块（首轮证伪捕获 `MutationObserver` `subtree:true` 导致主线程死循环的 P0-1 缺陷，已立即收缩为 `#reader-aa-host` `childList:true` + 写入前 `disconnect()` 幂等守卫并复验全通）。
+  - **Panels/TachiyomiSY 私密书房（`private-vault`）**：新建 `library-vault.js`，4 位 PIN 码 `SHA-256` 加盐哈希存储、会话内存解锁、主书库/系列/继续阅读 Hero 卡彻底隐身隐藏与一键上锁。
+  - **Spotlight 式 `⌘K / Ctrl+K` 全局命令面板（`command-palette`）**：新建 `command-palette.js` 集成至 `app.js` / `shell.css`，支持快捷键与触屏入口一键模糊搜书（自动过滤私密书房作品）、切换 4 套护眼主题与全局跳转。
+  - **独立证伪证据（`falsifier`，复验裁决 `PASS`，0 P0 / 0 P1 / 0 P2）**：21/21 JS `node --check` 0 失败；全量离线 Rust 单测 **189 passed / 0 failed / 3 ignored**（EXIT=0）；`yejian-desktop` 重建 EXIT=0；Chrome CDP 三套 iPad 视口 18s 流畅跑通，全视图 0 水平溢出、0 `console.error`、0 `pageerror`、0 失败请求。报告：`C:\Users\28198\.gemini\antigravity\brain\6e0e8b64-7dd0-4f43-b91a-09f7bde804ba\scratch\falsifier-v66\REPORT.md`。
 - ⏳ **待核实 / 待用户授权项**
   - **待核实**：GitHub Actions `ipad-sim.yml` iPad 模拟器真跑 `YejianUITests/IPadRotationTests.swift`，以及 **iPad Air 5 真机**安装/触控手势/原生分享与文件选择面板实测。macOS 真机目标编译链接已由下述 IPA 构建验证。
   - **已获打包授权（2026-12-08 09:02 +08:00）**：用户确认推送 `work/v6-books-reader` 至公开仓库并触发云端 macOS IPA 构建；不推主线、不改写历史。

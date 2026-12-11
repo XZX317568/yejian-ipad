@@ -1446,3 +1446,311 @@
     justify-content: flex-start;
   }
 }
+
+/* ── v6.6 私密书房（Private Vault · PIN 锁 + 隐身隐藏） ── */
+.vault-entry-btn {
+  min-width: var(--touch-min);
+  min-height: var(--touch-min);
+}
+
+.vault-entry-btn.is-active {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: transparent;
+}
+
+.vault-status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  margin: calc(var(--sp-2) * -1) 0 var(--sp-5);
+  border-radius: var(--r-xl);
+  background: var(--glass-thick);
+  backdrop-filter: blur(22px) saturate(180%);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--shadow-card);
+  max-width: 100%;
+  min-width: 0;
+}
+
+.vault-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-subhead);
+  font-weight: 700;
+  color: var(--accent-text);
+  min-width: 0;
+}
+
+.vault-status-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.vault-status-actions .btn {
+  min-height: var(--touch-min);
+}
+
+.vault-lock-pill {
+  border-radius: var(--r-pill);
+}
+
+/* 卡片封面左上角快捷菜单按钮（非多选模式） */
+.book-card-menu-btn {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: rgba(20, 20, 24, 0.68);
+  color: #FFFFFF;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  transition: background-color var(--t-fast) var(--ease-apple),
+              transform var(--t-fast) var(--ease-spring);
+}
+
+.book-card-menu-btn::after {
+  content: '';
+  position: absolute;
+  inset: -6px;
+}
+
+.book-card-menu-btn:hover {
+  background: rgba(20, 20, 24, 0.88);
+}
+
+.book-card-menu-btn:active {
+  transform: scale(0.92);
+}
+
+.book-list-menu-btn {
+  min-width: var(--touch-min);
+  min-height: var(--touch-min);
+}
+
+/* Apple 风格毛玻璃 4 位 PIN 码弹窗 */
+.vault-pin-modal {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-4);
+  padding: 6px 4px 10px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.vault-pin-header {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 6px;
+}
+
+.vault-pin-icon {
+  width: 48px;
+  height: 48px;
+  border-radius: 16px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 2px;
+}
+
+.vault-pin-heading {
+  font-size: var(--text-headline);
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.vault-pin-sub {
+  margin: 0;
+  font-size: var(--text-footnote);
+  color: var(--ink-2);
+  line-height: 1.5;
+  max-width: 280px;
+}
+
+.vault-pin-dots {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  padding: 6px 0;
+}
+
+.vault-pin-dot {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid var(--sep);
+  background: transparent;
+  transition: background-color 140ms var(--ease-apple),
+              border-color 140ms var(--ease-apple),
+              transform 140ms var(--ease-spring);
+}
+
+.vault-pin-dot.is-filled {
+  background: var(--accent);
+  border-color: var(--accent);
+  transform: scale(1.12);
+}
+
+.vault-pin-dots.is-shake {
+  animation: vaultPinShake 320ms ease-in-out;
+}
+
+@keyframes vaultPinShake {
+  0%, 100% { transform: translateX(0); }
+  20% { transform: translateX(-8px); }
+  40% { transform: translateX(8px); }
+  60% { transform: translateX(-5px); }
+  80% { transform: translateX(5px); }
+}
+
+.vault-pin-error {
+  min-height: 18px;
+  font-size: var(--text-caption);
+  font-weight: 600;
+  color: #dc2626;
+  text-align: center;
+}
+
+.vault-pin-pad {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  width: 100%;
+  max-width: 264px;
+}
+
+.vault-pin-key {
+  min-height: 56px;
+  border-radius: var(--r-xl);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  color: var(--ink);
+  font-size: 22px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+  transition: background-color var(--t-fast) var(--ease-apple),
+              transform var(--t-fast) var(--ease-spring);
+}
+
+.vault-pin-key:hover {
+  background: var(--fill);
+}
+
+.vault-pin-key:active {
+  transform: scale(0.94);
+  background: var(--fill-2);
+}
+
+.vault-pin-key.is-util {
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  color: var(--ink-2);
+  background: var(--fill);
+}
+
+/* 作品卡片底部快捷菜单 */
+.vault-book-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.vault-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 56px;
+  padding: 10px 14px;
+  border-radius: var(--r-lg);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--t-fast) var(--ease-apple),
+              transform var(--t-fast) var(--ease-spring);
+}
+
+.vault-menu-item:hover {
+  background: var(--fill);
+}
+
+.vault-menu-item:active {
+  transform: scale(var(--press-scale));
+}
+
+.vault-menu-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 12px;
+  background: var(--fill);
+  color: var(--ink-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.vault-menu-item.is-lock .vault-menu-icon,
+.vault-menu-item.is-unlock .vault-menu-icon {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.vault-menu-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.vault-menu-title {
+  font-size: var(--text-subhead);
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.vault-menu-desc {
+  font-size: var(--text-caption);
+  color: var(--ink-3);
+  line-height: 1.4;
+}
+
+@media (max-width: 480px) {
+  .vault-status-bar {
+    padding: 10px 12px;
+  }
+  .vault-status-actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
+}
