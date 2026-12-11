@@ -458,4 +458,31 @@ export const api = {
   putTrackers(payload, opts) {
     return request('PUT', '/api/trackers', { body: payload, ...opts });
   },
+
+  // ── 8. v7.0 无痕模式、ComicInfo 元数据与 OPDS/Komga/Kavita 自建库 ──
+  getIncognito(opts) {
+    return request('GET', '/api/system/incognito', { silent: true, ...opts });
+  },
+  setIncognito(enabled, opts) {
+    return request('POST', '/api/system/incognito', {
+      body: { incognito: Boolean(enabled) },
+      silent: true,
+      ...opts,
+    });
+  },
+  getComicInfo(bookId, opts) {
+    return request('GET', `/api/reader/${enc(bookId)}/comicinfo`, { silent: true, ...opts });
+  },
+  getOpdsServers(opts) {
+    return request('GET', '/api/sources/opds/servers', { silent: true, ...opts });
+  },
+  saveOpdsServer(payload, opts) {
+    return request('POST', '/api/sources/opds/servers', { body: payload, ...opts });
+  },
+  deleteOpdsServer(id, opts) {
+    return request('DELETE', `/api/sources/opds/servers/${enc(id)}`, opts);
+  },
+  testOpdsServer(id, opts) {
+    return request('POST', `/api/sources/opds/servers/${enc(id)}/test`, { silent: true, ...opts });
+  },
 };

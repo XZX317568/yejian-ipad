@@ -17,6 +17,7 @@ pub enum SourceEcosystem {
     AidokuWasm,
     SuwayomiMihon,
     JsExtension,
+    OpdsServer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -337,6 +338,25 @@ pub struct SuwayomiServerConfig {
     pub username: Option<String>,
     pub password: Option<String>,
     pub token: Option<String>,
+}
+
+fn default_opds_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpdsServerConfig {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default = "default_opds_enabled")]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

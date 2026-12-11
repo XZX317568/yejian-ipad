@@ -16,6 +16,8 @@ import {
   updateAppSettings,
   setLibraryViewMode,
   setLibrarySort,
+  syncIncognitoBanner,
+  setGlobalIncognito,
   navigate,
   showToast,
   esc,
@@ -402,6 +404,13 @@ function bindSseEvents() {
     } catch { /* ignore */ }
   });
 
+  sse.on('incognito_changed', (payload) => {
+    if (payload && typeof payload.incognito === 'boolean') {
+      store.incognito = payload.incognito;
+      syncIncognitoBanner();
+    }
+  });
+
   sse.connect();
 }
 
@@ -417,6 +426,10 @@ async function hydrateAppSettings() {
     }
     if (health) {
       store.health = health;
+      if (typeof health.incognito === 'boolean') {
+        store.incognito = health.incognito;
+        syncIncognitoBanner();
+      }
       const sub = document.getElementById('sidebar-sub');
       if (sub && health.version) sub.textContent = `极简静读 · ${health.version}`;
     }

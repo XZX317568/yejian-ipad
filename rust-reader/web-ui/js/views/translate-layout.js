@@ -176,9 +176,14 @@ export function estimateFallbackFontPx(boxWidthPx, boxHeightPx, textLen, kind = 
  * - 在保证不溢出的前提下找到最大舒适字号
  * - 若压到最小字号仍溢出或字号过小严重挤压，返回 `needsCompact: true` 与建议字数上限
  */
-export function fitBubbleLayout(bubbleEl, bubble, { isVertical = false, renderStyle = 'soft_patch' } = {}) {
+export function fitBubbleLayout(
+  bubbleEl,
+  bubble,
+  { isVertical = false, renderStyle = 'soft_patch', fontScale = 1.0 } = {},
+) {
   const text = String(bubble?.translated || '').trim();
   const charCount = Array.from(text).length;
+  const safeScale = Math.max(0.8, Math.min(1.4, Number(fontScale) || 1.0));
 
   if (!bubbleEl || !text || renderStyle === 'keep_original') {
     return {
@@ -193,7 +198,7 @@ export function fitBubbleLayout(bubbleEl, bubble, { isVertical = false, renderSt
 
   // 浮签招牌自带弹性尺寸，设定清晰紧凑字号即可，无需按原框二分挤压或触发精简
   if (renderStyle === 'floating_note') {
-    const px = charCount > 18 ? 10.5 : 11.5;
+    const px = Math.round(((charCount > 18 ? 10.5 : 11.5) * safeScale) * 2) / 2;
     bubbleEl.style.fontSize = `${px}px`;
     bubbleEl.style.lineHeight = '1.25';
     return {
@@ -227,10 +232,14 @@ export function fitBubbleLayout(bubbleEl, bubble, { isVertical = false, renderSt
   const textEl = bubbleEl.querySelector('.translate-bubble-text');
 
   const kind = String(bubble?.kind || 'dialogue').toLowerCase();
-  const minPx = kind === 'sfx' ? 10 : 8.5;
+  const emotionFactor = (kind === 'shout' || kind === 'scream' || kind === 'exclamation')
+    ? 1.06
+    : ((kind === 'whisper' || kind === 'thought' || kind === 'aside') ? 0.94 : 1.0);
+  const scaleMult = safeScale * emotionFactor;
+  const minPx = Math.max(8, Math.round(((kind === 'sfx' ? 10 : 8.5) * Math.min(1.15, safeScale)) * 2) / 2);
   const maxPx = kind === 'sfx'
-    ? Math.min(30, Math.max(14, Math.min(availW, availH) * 0.72))
-    : Math.min(22, Math.max(12, Math.min(availW, availH) * 0.56));
+    ? Math.min(34, Math.max(14, Math.min(availW, availH) * 0.72 * scaleMult))
+    : Math.min(26, Math.max(12, Math.min(availW, availH) * 0.56 * scaleMult));
 
   const fitsAt = (px) => {
     bubbleEl.style.fontSize = `${px}px`;

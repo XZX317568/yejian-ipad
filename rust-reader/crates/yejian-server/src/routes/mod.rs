@@ -113,6 +113,7 @@ async fn dispatch_api(
         ["api", "system", "transfer-info"] if method == Method::GET => {
             transfer::handle_transfer_info(state, req).await
         }
+        ["api", "system", "incognito"] => system::handle_incognito(state, &method, req).await,
         ["api", "settings", "app"] => system::handle_app_settings(state, &method, req).await,
         ["api", "backup", "export"] if method == Method::POST => {
             system::handle_backup_export(state, req).await
@@ -179,6 +180,9 @@ async fn dispatch_api(
         ["api", "reader", book_id, "pages"] if method == Method::GET => {
             reader::handle_reader_pages(state, book_id).await
         }
+        ["api", "reader", book_id, "comicinfo"] if method == Method::GET => {
+            reader::handle_reader_comicinfo(state, book_id).await
+        }
         ["api", "reader", book_id, "progress"]
             if method == Method::PUT || method == Method::POST =>
         {
@@ -230,6 +234,18 @@ async fn dispatch_api(
             if method == Method::POST =>
         {
             sources::handle_install_suwayomi_extension(state, id, req).await
+        }
+        ["api", "sources", "opds", "servers"] if method == Method::GET => {
+            sources::handle_list_opds_servers(state).await
+        }
+        ["api", "sources", "opds", "servers"] if method == Method::POST => {
+            sources::handle_upsert_opds_server(state, req).await
+        }
+        ["api", "sources", "opds", "servers", id] if method == Method::DELETE => {
+            sources::handle_delete_opds_server(state, id).await
+        }
+        ["api", "sources", "opds", "servers", id, "test"] if method == Method::POST => {
+            sources::handle_test_opds_server(state, id).await
         }
         ["api", "sources", "js", "repos"] if method == Method::GET => {
             sources::handle_list_js_repos(state).await

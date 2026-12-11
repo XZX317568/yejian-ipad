@@ -38,6 +38,79 @@
   transition: background-color var(--t-fast) linear;
 }
 
+/* ── 左侧边缘无级调光独立暗度遮罩与毛玻璃微胶囊 ── */
+.reader-edge-dimmer {
+  position: absolute;
+  inset: 0;
+  z-index: 7;
+  pointer-events: none;
+  background: rgba(0, 0, 0, 0);
+  transition: background-color 60ms linear;
+}
+
+.reader-edge-brightness-pill {
+  position: absolute;
+  top: calc(16px + var(--safe-top));
+  left: 50%;
+  transform: translate3d(-50%, -8px, 0) scale(0.96);
+  z-index: 36;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100vw - 32px);
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: var(--glass-bg, rgba(28, 28, 30, 0.78));
+  color: var(--ink, #f5f5f7);
+  border: 1px solid var(--glass-border, rgba(255, 255, 255, 0.14));
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 220ms var(--ease-apple), transform 220ms var(--ease-apple);
+}
+
+.reader-edge-brightness-pill.is-visible {
+  opacity: 1;
+  transform: translate3d(-50%, 0, 0) scale(1);
+  pointer-events: auto;
+}
+
+.reader-edge-brightness-icon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  opacity: 0.9;
+}
+
+.reader-edge-brightness-text {
+  font-variant-numeric: tabular-nums;
+}
+
+.reader-edge-brightness-bar {
+  width: 56px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(128, 128, 136, 0.28);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.reader-edge-brightness-fill {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  background: currentColor;
+  transform-origin: left center;
+  transform: scaleX(1);
+}
+
 .reader-root[data-night-dim="soft"] {
   background: #141312;
 }
@@ -1109,6 +1182,191 @@
   }
 }
 
+/* ==========================================================================
+   v7.0 竞品王牌光学与沉浸样式（环境色 / 中缝书脊 / 竖屏拆页 / 缩略图浮卡 / 条漫间距）
+   ========================================================================== */
+
+.reader-stage {
+  transition: background 220ms ease;
+}
+
+/* 双页书脊折痕阴影（YACReader v10.4）与间距模式（Tachimanga v5.5） */
+.reader-spread.is-double.is-gutter-paper {
+  position: relative;
+}
+.reader-spread.is-double.is-gutter-paper::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 28px;
+  transform: translateX(-50%);
+  pointer-events: none;
+  z-index: 4;
+  background: linear-gradient(
+    90deg,
+    rgba(0, 0, 0, 0) 0%,
+    rgba(0, 0, 0, 0.14) 44%,
+    rgba(0, 0, 0, 0.28) 50%,
+    rgba(0, 0, 0, 0.14) 56%,
+    rgba(0, 0, 0, 0) 100%
+  );
+}
+.reader-spread.is-double.is-gutter-gap {
+  gap: 14px;
+}
+
+/* 竖屏/分屏宽跨页虚拟拆页（零额外内存 CSS 半幅视口） */
+.reader-page-slot.is-split-half {
+  overflow: hidden;
+  width: 100%;
+  height: 100%;
+}
+.page-media-frame.is-split-half {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.reader-page-img.is-split-half {
+  width: 200% !important;
+  max-width: none !important;
+  max-height: 100% !important;
+  height: auto;
+  object-fit: contain;
+}
+.reader-page-img.is-split-right {
+  transform: translateX(-25%);
+}
+.reader-page-img.is-split-left {
+  transform: translateX(25%);
+}
+
+.reader-split-pill {
+  position: absolute;
+  left: 50%;
+  bottom: calc(96px + var(--safe-bottom));
+  transform: translateX(-50%);
+  z-index: calc(var(--z-reader-hud) - 1);
+  min-height: 36px;
+  padding: 6px 14px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--glass-border);
+  background: var(--glass-thick);
+  backdrop-filter: blur(18px) saturate(180%);
+  -webkit-backdrop-filter: blur(18px) saturate(180%);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: var(--shadow-sm);
+  cursor: pointer;
+}
+
+/* 条漫内容宽度与无缝间距（严守 E21，仅条漫挂载） */
+.reader-strip-track {
+  width: var(--webtoon-width, 100%);
+  margin-left: auto;
+  margin-right: auto;
+  gap: var(--webtoon-gap, 0px);
+}
+#reader-root.is-webtoon-seamless .strip-page-img {
+  display: block;
+  margin-top: -1px;
+  transform: translateZ(0);
+}
+#reader-root.is-webtoon-seamless .strip-page-slot:first-child .strip-page-img {
+  margin-top: 0;
+}
+
+/* 自动隐藏底栏缩略图浮卡（NeeView）+ 书签/目录刻度标注（高能进度条） */
+.scrubber-track-wrap {
+  position: relative;
+  flex: 1;
+  display: flex;
+  align-items: center;
+}
+.scrubber-track-wrap .reader-scrubber {
+  width: 100%;
+  position: relative;
+  z-index: 2;
+}
+.scrubber-ticks {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  top: 50%;
+  height: 8px;
+  transform: translateY(-50%);
+  pointer-events: none;
+  z-index: 1;
+}
+.scrubber-tick-dot {
+  position: absolute;
+  top: 50%;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  background: var(--accent);
+  opacity: 0.85;
+}
+.scrubber-thumb-preview {
+  position: absolute;
+  bottom: calc(100% + 14px);
+  transform: translateX(-50%) translateY(6px) scale(0.95);
+  width: 112px;
+  padding: 5px;
+  border-radius: 12px;
+  background: var(--glass-thick);
+  backdrop-filter: blur(22px) saturate(180%);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--shadow-sheet);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 140ms ease, transform 140ms var(--ease-apple);
+  z-index: 20;
+}
+.scrubber-thumb-preview.is-visible {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0) scale(1);
+}
+.scrubber-thumb-frame {
+  width: 100%;
+  aspect-ratio: 3 / 4;
+  border-radius: 7px;
+  overflow: hidden;
+  background: var(--bg-2);
+}
+.scrubber-thumb-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.scrubber-thumb-caption {
+  margin-top: 4px;
+  text-align: center;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
+.reader-autoread-timer {
+  width: auto !important;
+  padding: 0 9px !important;
+  font-size: 11px !important;
+  font-weight: 600;
+}
+.reader-autoread-timer.is-active {
+  color: var(--accent) !important;
+  background: var(--accent-soft) !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .reader-paged-canvas.is-zoom-animating,
   .reader-topbar,
@@ -1119,7 +1377,9 @@
   .reader-loupe-lens,
   .reader-tap-preview,
   .reader-autoread-bar,
-  .reader-autoread-progress {
+  .reader-autoread-progress,
+  .reader-edge-dimmer,
+  .reader-edge-brightness-pill {
     transition: none !important;
   }
   .reader-spread.is-enter-from-right,

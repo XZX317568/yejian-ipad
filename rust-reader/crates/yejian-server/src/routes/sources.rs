@@ -18,7 +18,8 @@ use http::{HeaderMap, HeaderValue, Request, Response, StatusCode, header};
 use hyper::body::Incoming;
 use serde::Deserialize;
 use yejian_sources::unified::{
-    MigrationChapterInput, SuwayomiServerConfig, UnifiedChapter, UnifiedSourceHub,
+    MigrationChapterInput, OpdsServerConfig, SuwayomiServerConfig, UnifiedChapter,
+    UnifiedSourceHub,
 };
 
 use crate::extra_db::{ChapterReadState, FollowedWorkRecord, mask_secret};
@@ -482,6 +483,183 @@ pub async fn handle_test_suwayomi_server(
         Err(err) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "suwayomi_test_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
+fn sanitize_opds_server(cfg: &OpdsServerConfig) -> serde_json::Value {
+    serde_json::json!({
+        "id": cfg.id,
+        "name": cfg.name,
+        "base_url": cfg.base_url,
+        "username": cfg.username,
+        "password_masked": cfg.password.as_deref().map(mask_secret).unwrap_or_default(),
+        "api_key_masked": cfg.api_key.as_deref().map(mask_secret).unwrap_or_default(),
+        "has_auth": cfg.password.as_deref().is_some_and(|s| !s.is_empty())
+            || cfg.api_key.as_deref().is_some_and(|s| !s.is_empty()),
+        "enabled": cfg.enabled,
+    })
+}
+
+/// `GET /api/sources/opds/servers`
+pub async fn handle_list_opds_servers(state: Arc<AppState>) -> Response<ServerBody> {
+    let hub = state.sources.clone();
+    match tokio::task::spawn_blocking(move || hub.list_opds_servers()).await {
+        Ok(servers) => {
+            let safe: Vec<serde_json::Value> = servers.iter().map(sanitize_opds_server).collect();
+            ok_json(&serde_json::json!({ "servers": safe }))
+        }
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "opds_list_error",
+            format!("{err}"),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct UpsertOpdsRequest {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    base_url: String,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default = "default_opds_req_enabled")]
+    enabled: bool,
+}
+
+fn default_opds_req_enabled() -> bool {
+    true
+}
+
+/// `POST /api/sources/opds/servers`
+pub async fn handle_upsert_opds_server(
+    state: Arc<AppState>,
+    req: Request<Incoming>,
+) -> Response<ServerBody> {
+    let body: UpsertOpdsRequest = match read_json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let base_url = body.base_url.trim().trim_end_matches('/').to_string();
+    if base_url.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "missing_base_url",
+            "base_url is required",
+        );
+    }
+
+    let hub = state.sources.clone();
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<OpdsServerConfig> {
+        let existing = if !body.id.trim().is_empty() {
+            hub.list_opds_servers()
+                .into_iter()
+                .find(|s| s.id == body.id.trim())
+        } else {
+            None
+        };
+        let id = if body.id.trim().is_empty() {
+            format!("opds_{:08x}", rand::random::<u32>())
+        } else {
+            body.id.trim().to_string()
+        };
+        let name = if body.name.trim().is_empty() {
+            base_url.clone()
+        } else {
+            body.name.trim().to_string()
+        };
+        // Preserve existing secrets if omitted or masked (E06).
+        let password = match body.password.as_deref().map(str::trim) {
+            Some(p) if !p.is_empty() && !p.contains('•') => Some(p.to_string()),
+            _ => existing.as_ref().and_then(|e| e.password.clone()),
+        };
+        let api_key = match body.api_key.as_deref().map(str::trim) {
+            Some(k) if !k.is_empty() && !k.contains('•') => Some(k.to_string()),
+            _ => existing.as_ref().and_then(|e| e.api_key.clone()),
+        };
+        let cfg = OpdsServerConfig {
+            id,
+            name,
+            base_url,
+            username: body
+                .username
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty()),
+            password,
+            api_key,
+            enabled: body.enabled,
+        };
+        hub.upsert_opds_server(cfg)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(saved)) => ok_json(&serde_json::json!({
+            "ok": true,
+            "server": sanitize_opds_server(&saved),
+        })),
+        Ok(Err(err)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "opds_save_failed",
+            format!("{err:#}"),
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "opds_save_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
+/// `DELETE /api/sources/opds/servers/:id`
+pub async fn handle_delete_opds_server(
+    state: Arc<AppState>,
+    server_id: &str,
+) -> Response<ServerBody> {
+    let hub = state.sources.clone();
+    let sid = server_id.to_string();
+    let res = tokio::task::spawn_blocking(move || hub.remove_opds_server(&sid)).await;
+    match res {
+        Ok(Ok(())) => ok_json(&serde_json::json!({ "ok": true, "id": server_id })),
+        Ok(Err(err)) => error_response(
+            StatusCode::NOT_FOUND,
+            "opds_delete_failed",
+            format!("{err:#}"),
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "opds_delete_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
+/// `POST /api/sources/opds/servers/:id/test`
+pub async fn handle_test_opds_server(
+    state: Arc<AppState>,
+    server_id: &str,
+) -> Response<ServerBody> {
+    let hub = state.sources.clone();
+    let sid = server_id.to_string();
+    let res = tokio::task::spawn_blocking(move || hub.test_opds_server(&sid)).await;
+    match res {
+        Ok(Ok(report)) => ok_json(&report),
+        Ok(Err(err)) => error_response(
+            StatusCode::BAD_GATEWAY,
+            "opds_test_failed",
+            format!("{err:#}"),
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "opds_test_failed",
             format!("{err}"),
         ),
     }

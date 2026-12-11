@@ -312,6 +312,20 @@ pub async fn handle_save_progress(
     };
 
     let fraction = body.page_fraction.unwrap_or(0.0);
+
+    // Global Incognito Mode: never mutate library progress, last_read_at, or chapter states.
+    if state.incognito.load(std::sync::atomic::Ordering::Relaxed) {
+        return ok_json(&serde_json::json!({
+            "ok": true,
+            "recorded": false,
+            "incognito": true,
+            "book_id": book_id,
+            "current_page": body.page,
+            "page_fraction": fraction.clamp(0.0, 1.0),
+            "private": true,
+        }));
+    }
+
     if let Err(err) = state
         .library
         .save_position(book_id, body.page, fraction, body.private)
@@ -376,6 +390,8 @@ pub async fn handle_save_progress(
 
     ok_json(&serde_json::json!({
         "ok": true,
+        "recorded": true,
+        "incognito": false,
         "book_id": book_id,
         "current_page": body.page,
         "page_fraction": fraction.clamp(0.0, 1.0),
@@ -383,6 +399,63 @@ pub async fn handle_save_progress(
         "completed": extra.completed,
         "explicitly_unread": extra.explicitly_unread,
     }))
+}
+
+/// `GET /api/reader/:book_id/comicinfo`
+///
+/// Extracts embedded `ComicInfo.xml` metadata (if present) from a local CBZ/ZIP/CBT/folder
+/// without mutating the original archive.
+pub async fn handle_reader_comicinfo(state: Arc<AppState>, book_id: &str) -> Response<ServerBody> {
+    let book = match state.library.get_book(book_id) {
+        Ok(b) => b,
+        Err(_) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "book_not_found",
+                format!("book '{book_id}' not found"),
+            );
+        }
+    };
+
+    let archive_path = book.archive_path.clone();
+    let parsed = tokio::task::spawn_blocking(move || yejian_core::read_comic_info(&archive_path))
+        .await
+        .ok()
+        .flatten();
+
+    match parsed {
+        Some(info) => {
+            let inferred_direction = info.inferred_direction();
+            let is_oneshot = info.is_oneshot();
+            let front_cover_index = info.front_cover_index();
+            let double_page_indices = info.double_page_indices();
+            let toc_bookmarks: Vec<serde_json::Value> = info
+                .toc_bookmarks()
+                .into_iter()
+                .map(|(page, title)| serde_json::json!({ "page": page, "title": title }))
+                .collect();
+            ok_json(&serde_json::json!({
+                "available": true,
+                "book_id": book_id,
+                "comic_info": info,
+                "inferred_direction": inferred_direction,
+                "is_oneshot": is_oneshot,
+                "front_cover_index": front_cover_index,
+                "double_page_indices": double_page_indices,
+                "toc_bookmarks": toc_bookmarks,
+            }))
+        }
+        None => ok_json(&serde_json::json!({
+            "available": false,
+            "book_id": book_id,
+            "comic_info": null,
+            "inferred_direction": null,
+            "is_oneshot": false,
+            "front_cover_index": null,
+            "double_page_indices": [],
+            "toc_bookmarks": [],
+        })),
+    }
 }
 
 #[derive(Debug, Deserialize)]

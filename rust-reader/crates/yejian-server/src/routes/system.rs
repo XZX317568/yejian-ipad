@@ -47,7 +47,66 @@ pub async fn handle_health(state: Arc<AppState>, authorized: bool) -> Response<S
         "source_count": source_count,
         "translator_ready": translator_ready,
         "sse_clients": state.sse.subscriber_count(),
+        "incognito": state.incognito.load(std::sync::atomic::Ordering::Relaxed),
         "safe_recovery_ok": true,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct IncognitoPayload {
+    #[serde(default)]
+    incognito: Option<bool>,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+/// `GET / POST / PUT /api/system/incognito`
+///
+/// Global incognito mode: when active, reading progress, history timestamps,
+/// and chapter read-state mutations are skipped server-side without affecting
+/// existing progress or bookmarks.
+pub async fn handle_incognito(
+    state: Arc<AppState>,
+    method: &Method,
+    req: Request<Incoming>,
+) -> Response<ServerBody> {
+    use std::sync::atomic::Ordering;
+
+    if *method == Method::GET {
+        return ok_json(&serde_json::json!({
+            "incognito": state.incognito.load(Ordering::Relaxed),
+        }));
+    }
+    if *method != Method::POST && *method != Method::PUT {
+        return error_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "expected GET, POST, or PUT",
+        );
+    }
+
+    let payload: IncognitoPayload = match read_optional_json_body(req).await {
+        Ok(Some(v)) => v,
+        Ok(None) => IncognitoPayload {
+            incognito: Some(!state.incognito.load(Ordering::Relaxed)),
+            enabled: None,
+        },
+        Err(resp) => return resp,
+    };
+
+    let next = payload
+        .incognito
+        .or(payload.enabled)
+        .unwrap_or_else(|| !state.incognito.load(Ordering::Relaxed));
+    state.incognito.store(next, Ordering::Relaxed);
+    state.sse.emit(
+        "incognito_changed",
+        serde_json::json!({ "incognito": next }),
+    );
+
+    ok_json(&serde_json::json!({
+        "ok": true,
+        "incognito": next,
     }))
 }
 

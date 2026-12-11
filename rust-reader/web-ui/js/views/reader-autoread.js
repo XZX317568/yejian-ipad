@@ -83,6 +83,8 @@ export function createAutoReadController({
   let lastFrameTs = 0;
   let subPixelCarry = 0;
   let pageElapsedMs = 0;
+  let sleepMinutes = 0;
+  let sleepEndsAt = 0;
   let destroyed = false;
 
   const isWebtoon = () => Boolean(typeof isWebtoonMode === 'function' && isWebtoonMode());
@@ -92,6 +94,11 @@ export function createAutoReadController({
       const clamped = Math.max(0, Math.min(1, Number(ratio) || 0));
       onProgress(clamped, Boolean(visible));
     }
+  };
+
+  const getSleepRemainingSec = () => {
+    if (!sleepEndsAt || sleepMinutes <= 0) return 0;
+    return Math.max(0, Math.ceil((sleepEndsAt - Date.now()) / 1000));
   };
 
   const getState = (reason = '') => {
@@ -106,6 +113,8 @@ export function createAutoReadController({
       intervalSec: meta.intervalSec,
       label: meta.label,
       shortLabel: meta.shortLabel,
+      sleepMinutes,
+      sleepRemainingSec: getSleepRemainingSec(),
       reason,
     };
   };
@@ -140,6 +149,12 @@ export function createAutoReadController({
   const tick = (now) => {
     if (destroyed || !running) {
       stopLoop();
+      return;
+    }
+
+    if (sleepEndsAt > 0 && Date.now() >= sleepEndsAt) {
+      sleepEndsAt = 0;
+      pause('sleep_timer');
       return;
     }
 
@@ -214,9 +229,27 @@ export function createAutoReadController({
     lastFrameTs = 0;
     subPixelCarry = 0;
     pageElapsedMs = 0;
+    if (sleepMinutes > 0) {
+      sleepEndsAt = Date.now() + sleepMinutes * 60_000;
+    }
     emitProgress(0, !isWebtoon());
     emitState('started');
     rafId = requestAnimationFrame(tick);
+  };
+
+  const setSleepTimerMinutes = (mins) => {
+    const allowed = [0, 10, 20, 30];
+    const next = allowed.includes(Number(mins)) ? Number(mins) : 0;
+    sleepMinutes = next;
+    sleepEndsAt = running && next > 0 ? Date.now() + next * 60_000 : 0;
+    emitState('sleep_timer_changed');
+    return sleepMinutes;
+  };
+
+  const cycleSleepTimer = () => {
+    const order = [0, 10, 20, 30];
+    const idx = order.indexOf(sleepMinutes);
+    return setSleepTimerMinutes(order[(idx + 1) % order.length]);
   };
 
   const toggle = () => {
@@ -273,6 +306,8 @@ export function createAutoReadController({
     toggle,
     setSpeed,
     stepSpeed,
+    setSleepTimerMinutes,
+    cycleSleepTimer,
     notifyUserInteraction,
     notifyModeChanged,
     getState,

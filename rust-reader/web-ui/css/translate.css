@@ -1050,6 +1050,126 @@
   flex-wrap: wrap;
 }
 
+/* ==========================================================================
+   v7.0 AI 翻译体验升级（X 光透视原图 / 情绪排版 / Mokuro 划词层 / 费用预估卡）
+   ========================================================================== */
+
+.translate-overlay-layer.is-xray-peeking .translate-bubble {
+  opacity: 0.04 !important;
+  transition: opacity 110ms ease !important;
+}
+
+.translate-xray-pill {
+  position: fixed;
+  top: calc(64px + var(--safe-top));
+  left: 50%;
+  transform: translateX(-50%) translateY(-6px);
+  z-index: calc(var(--z-reader-pop) + 2);
+  padding: 6px 14px;
+  border-radius: var(--r-pill);
+  background: var(--glass-thick);
+  backdrop-filter: blur(18px) saturate(180%);
+  -webkit-backdrop-filter: blur(18px) saturate(180%);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--shadow-sm);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 120ms ease, transform 120ms var(--ease-apple);
+}
+.translate-xray-pill.is-visible {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}
+
+/* 情绪差异化排版（喊叫 / 耳语 / 旁白） */
+.translate-bubble--shout .translate-bubble-text {
+  font-weight: 800;
+  letter-spacing: 0.02em;
+}
+.translate-bubble--whisper .translate-bubble-text {
+  font-weight: 400;
+  font-style: italic;
+  opacity: 0.88;
+}
+.translate-bubble--narration {
+  border-radius: 4px !important;
+}
+
+/* 零配置 Mokuro 划词学习模式：原画 100% 不遮挡，透明可选中原文层 */
+.translate-bubble.mode-study-bubble {
+  background: transparent !important;
+  box-shadow: none !important;
+  border: 1px dashed transparent;
+  cursor: text;
+  user-select: text;
+  -webkit-user-select: text;
+  padding: 2px;
+  overflow: hidden;
+}
+.translate-bubble.mode-study-bubble:hover,
+.translate-bubble.mode-study-bubble.is-selected {
+  border-color: rgba(170, 94, 24, 0.55);
+  background: rgba(170, 94, 24, 0.08) !important;
+}
+.translate-study-text {
+  display: block;
+  width: 100%;
+  height: 100%;
+  color: transparent;
+  user-select: text;
+  -webkit-user-select: text;
+  font-size: 13px;
+  line-height: 1.25;
+}
+.translate-study-text::selection {
+  color: var(--ink);
+  background: rgba(170, 94, 24, 0.35);
+}
+
+/* 批量预译 Token & 费用预估确认卡 */
+.tr-cost-card {
+  margin-top: 8px;
+  padding: 12px;
+  border-radius: var(--r-md);
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-subtle, var(--sep));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.tr-cost-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.tr-cost-meta {
+  font-size: 12px;
+  color: var(--ink-2);
+  line-height: 1.5;
+}
+.tr-cost-hint {
+  font-size: 11px;
+  color: var(--accent);
+}
+.tr-cost-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+@media (max-width: 440px) {
+  .translate-mode-pill .translate-mode-btn {
+    padding: 0 7px;
+    font-size: 11px;
+    min-width: 34px;
+  }
+}
+
 /* ── 遵循系统减少动态效果偏好 ── */
 @media (prefers-reduced-motion: reduce) {
   .translate-overlay-layer.is-entering,

@@ -35,10 +35,11 @@ use super::js_source::{
 use super::migration;
 use super::models::{
     GlobalSearchReport, GlobalSearchSourceResult, JsRepoEntry, MigrationChapterInput,
-    MigrationPreview, SourceDiagnosis, SourceEcosystem, SourceHealthState, SuwayomiExtensionInfo,
-    SuwayomiServerConfig, UnifiedChapter, UnifiedFilterSpec, UnifiedListing, UnifiedManga,
-    UnifiedMangaPage, UnifiedPage, UnifiedSourceInfo,
+    MigrationPreview, OpdsServerConfig, SourceDiagnosis, SourceEcosystem, SourceHealthState,
+    SuwayomiExtensionInfo, SuwayomiServerConfig, UnifiedChapter, UnifiedFilterSpec,
+    UnifiedListing, UnifiedManga, UnifiedMangaPage, UnifiedPage, UnifiedSourceInfo,
 };
+use super::opds::OpdsClient;
 use super::shared_http;
 use super::suwayomi::{SuwayomiClient, check_http_response, sniff_image_mime};
 
@@ -69,6 +70,8 @@ struct HubStateFile {
     #[serde(default)]
     suwayomi_sources: Vec<UnifiedSourceInfo>,
     #[serde(default)]
+    opds_servers: Vec<OpdsServerConfig>,
+    #[serde(default)]
     js_sources: Vec<JsSourceMeta>,
     #[serde(default)]
     enabled_overrides: BTreeMap<String, bool>,
@@ -82,6 +85,7 @@ enum SourceRef {
     Aidoku(String),
     Suwayomi { server_id: String, raw_source_id: String },
     Js(String),
+    Opds(String),
 }
 
 struct HubInner {
@@ -92,6 +96,7 @@ struct HubInner {
     state: Mutex<HubStateFile>,
     aidoku_engines: Mutex<HashMap<String, Arc<SourceEngine>>>,
     suwayomi_clients: Mutex<HashMap<String, SuwayomiClient>>,
+    opds_clients: Mutex<HashMap<String, OpdsClient>>,
     js_runtimes: Mutex<HashMap<String, Arc<JsSourceRuntime>>>,
     latest_generation: AtomicU64,
 }
@@ -146,6 +151,12 @@ impl UnifiedSourceHub {
                 clients.insert(cfg.id.clone(), client);
             }
         }
+        let mut opds_clients = HashMap::new();
+        for cfg in &state.opds_servers {
+            if let Ok(client) = OpdsClient::new(cfg.clone()) {
+                opds_clients.insert(cfg.id.clone(), client);
+            }
+        }
 
         let hub = Self {
             inner: Arc::new(HubInner {
@@ -156,6 +167,7 @@ impl UnifiedSourceHub {
                 state: Mutex::new(state),
                 aidoku_engines: Mutex::new(HashMap::new()),
                 suwayomi_clients: Mutex::new(clients),
+                opds_clients: Mutex::new(opds_clients),
                 js_runtimes: Mutex::new(HashMap::new()),
                 latest_generation: AtomicU64::new(0),
             }),
@@ -209,6 +221,37 @@ impl UnifiedSourceHub {
                 .map(|r| (r.health, r.last_error.clone()))
                 .unwrap_or((SourceHealthState::Healthy, None));
             sources.push(meta.to_source_info(enabled, health, last_error));
+        }
+
+        // 4. Configured OPDS / Komga / Kavita self-hosted servers.
+        for cfg in &state.opds_servers {
+            let full_id = format!("opds:{}", cfg.id);
+            let enabled = state
+                .enabled_overrides
+                .get(&full_id)
+                .copied()
+                .unwrap_or(cfg.enabled);
+            let (health, last_error) = state
+                .health_records
+                .get(&full_id)
+                .map(|r| (r.health, r.last_error.clone()))
+                .unwrap_or((SourceHealthState::Healthy, None));
+            sources.push(UnifiedSourceInfo {
+                id: full_id,
+                ecosystem: SourceEcosystem::OpdsServer,
+                name: cfg.name.clone(),
+                lang: "multi".into(),
+                version: "OPDS".into(),
+                icon_url: None,
+                base_url: Some(cfg.base_url.clone()),
+                enabled,
+                supports_filters: false,
+                supports_listings: true,
+                health,
+                last_error,
+                js_dialect: None,
+                server_id: Some(cfg.id.clone()),
+            });
         }
 
         sources
@@ -268,6 +311,10 @@ impl UnifiedSourceHub {
                 let prefs_path = self.inner.js_dir.join(format!("{}.prefs.json", meta.raw_id));
                 let _ = std::fs::remove_file(script_path);
                 let _ = std::fs::remove_file(prefs_path);
+            }
+            SourceRef::Opds(server_id) => {
+                self.remove_opds_server(&server_id)?;
+                return Ok(());
             }
         }
         {
@@ -659,6 +706,10 @@ impl UnifiedSourceHub {
                 let runtime = self.get_js_runtime(source_id)?;
                 runtime.get_listings()
             }
+            SourceRef::Opds(server_id) => {
+                let client = self.get_opds_client(&server_id)?;
+                client.get_listings()
+            }
         };
         self.record_outcome(source_id, res)
     }
@@ -682,6 +733,7 @@ impl UnifiedSourceHub {
                 let runtime = self.get_js_runtime(source_id)?;
                 runtime.get_filters()
             }
+            SourceRef::Opds(_) => Ok(Vec::new()),
         };
         self.record_outcome(source_id, res)
     }
@@ -738,6 +790,10 @@ impl UnifiedSourceHub {
                 let runtime = self.get_js_runtime(source_id)?;
                 runtime.browse(query, listing_id, &filters, page)
             }
+            SourceRef::Opds(server_id) => {
+                let client = self.get_opds_client(&server_id)?;
+                client.browse(source_id, query, listing_id, page)
+            }
         };
         self.record_outcome(source_id, res)
     }
@@ -758,6 +814,10 @@ impl UnifiedSourceHub {
                 let runtime = self.get_js_runtime(source_id)?;
                 runtime.get_manga_details(manga_key)
             }
+            SourceRef::Opds(server_id) => {
+                let client = self.get_opds_client(&server_id)?;
+                client.get_manga_details(source_id, manga_key)
+            }
         };
         self.record_outcome(source_id, res)
     }
@@ -777,6 +837,10 @@ impl UnifiedSourceHub {
             SourceRef::Js(_) => {
                 let runtime = self.get_js_runtime(source_id)?;
                 runtime.get_chapters(manga_key)
+            }
+            SourceRef::Opds(server_id) => {
+                let client = self.get_opds_client(&server_id)?;
+                client.get_chapters(manga_key)
             }
         };
         self.record_outcome(source_id, res)
@@ -806,6 +870,10 @@ impl UnifiedSourceHub {
             SourceRef::Js(_) => {
                 let runtime = self.get_js_runtime(source_id)?;
                 runtime.get_pages(manga_key, chapter_key)
+            }
+            SourceRef::Opds(server_id) => {
+                let client = self.get_opds_client(&server_id)?;
+                client.get_pages(manga_key, chapter_key)
             }
         };
         self.record_outcome(source_id, res)
@@ -904,6 +972,10 @@ impl UnifiedSourceHub {
             SourceRef::Js(_) => {
                 let runtime = self.get_js_runtime(source_id)?;
                 runtime.fetch_image(url, headers)
+            }
+            SourceRef::Opds(server_id) => {
+                let client = self.get_opds_client(&server_id)?;
+                client.fetch_image(url, headers)
             }
         };
         self.record_outcome(source_id, res)
@@ -1259,6 +1331,87 @@ impl UnifiedSourceHub {
         std::fs::write(&self.inner.state_path, &bytes)
             .map_err(|e| anyhow!("writing {}: {e}", self.inner.state_path.display()))
     }
+
+    // -----------------------------------------------------------------------
+    // Ecosystem 4: OPDS / Komga / Kavita Self-Hosted Servers
+    // -----------------------------------------------------------------------
+
+    pub fn list_opds_servers(&self) -> Vec<OpdsServerConfig> {
+        self.inner.state.lock().opds_servers.clone()
+    }
+
+    pub fn upsert_opds_server(&self, cfg: OpdsServerConfig) -> Result<OpdsServerConfig> {
+        let client = OpdsClient::new(cfg.clone())?;
+        let normalized = client.config().clone();
+        {
+            let mut state = self.inner.state.lock();
+            if let Some(slot) = state
+                .opds_servers
+                .iter_mut()
+                .find(|s| s.id == normalized.id)
+            {
+                *slot = normalized.clone();
+            } else {
+                state.opds_servers.push(normalized.clone());
+            }
+        }
+        self.inner
+            .opds_clients
+            .lock()
+            .insert(normalized.id.clone(), client);
+        self.persist_state()?;
+        Ok(normalized)
+    }
+
+    pub fn remove_opds_server(&self, server_id: &str) -> Result<()> {
+        let full_id = format!("opds:{server_id}");
+        {
+            let mut state = self.inner.state.lock();
+            let before = state.opds_servers.len();
+            state.opds_servers.retain(|s| s.id != server_id);
+            if state.opds_servers.len() == before {
+                return Err(anyhow::Error::new(SourceDiagnosis::not_found(format!(
+                    "OPDS server \"{server_id}\" not found"
+                ))));
+            }
+            state.enabled_overrides.remove(&full_id);
+            state.health_records.remove(&full_id);
+        }
+        self.inner.opds_clients.lock().remove(server_id);
+        self.persist_state()
+    }
+
+    pub fn test_opds_server(&self, server_id: &str) -> Result<Value> {
+        let client = self.get_opds_client(server_id)?;
+        let full_id = format!("opds:{server_id}");
+        let res = client.test_connection();
+        self.record_outcome(&full_id, res)
+    }
+
+    fn get_opds_client(&self, server_id: &str) -> Result<OpdsClient> {
+        if let Some(client) = self.inner.opds_clients.lock().get(server_id) {
+            return Ok(client.clone());
+        }
+        let cfg = self
+            .inner
+            .state
+            .lock()
+            .opds_servers
+            .iter()
+            .find(|s| s.id == server_id)
+            .cloned()
+            .ok_or_else(|| {
+                anyhow::Error::new(SourceDiagnosis::not_found(format!(
+                    "OPDS server \"{server_id}\" is not configured"
+                )))
+            })?;
+        let client = OpdsClient::new(cfg)?;
+        self.inner
+            .opds_clients
+            .lock()
+            .insert(server_id.to_string(), client.clone());
+        Ok(client)
+    }
 }
 
 fn parse_source_ref(id: &str) -> Result<SourceRef> {
@@ -1284,6 +1437,11 @@ fn parse_source_ref(id: &str) -> Result<SourceRef> {
     {
         return Ok(SourceRef::Js(rest.to_string()));
     }
+    if let Some(rest) = id.strip_prefix("opds:")
+        && !rest.is_empty()
+    {
+        return Ok(SourceRef::Opds(rest.to_string()));
+    }
     Err(anyhow::Error::new(SourceDiagnosis::not_found(format!(
         "invalid or unknown unified source_id \"{id}\""
     ))))
@@ -1294,6 +1452,8 @@ fn infer_ecosystem(source_hint: &str) -> SourceEcosystem {
         SourceEcosystem::SuwayomiMihon
     } else if source_hint.contains("js:") {
         SourceEcosystem::JsExtension
+    } else if source_hint.contains("opds:") {
+        SourceEcosystem::OpdsServer
     } else {
         SourceEcosystem::AidokuWasm
     }

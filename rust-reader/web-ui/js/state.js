@@ -51,8 +51,10 @@ export const store = {
 
   // 缓存的真实后端数据
   health: null,
+  incognito: false,
   books: [],
   categories: [],
+  opdsServers: [],
   trashCount: 0,
   updates: [],
   sources: [],
@@ -287,8 +289,50 @@ export function ecosystemLabel(eco) {
     case 'aidoku_wasm': return 'Aidoku (.aix)';
     case 'suwayomi_mihon': return 'Mihon (Suwayomi)';
     case 'js_extension': return 'JS 扩展源';
+    case 'opds_server': return 'OPDS 自建库';
     default: return eco || '本地';
   }
+}
+
+export function syncIncognitoBanner() {
+  if (typeof document === 'undefined') return;
+  const active = Boolean(store.incognito);
+  document.documentElement.classList.toggle('is-incognito', active);
+  let bar = document.getElementById('incognito-banner');
+  if (!active) {
+    bar?.remove();
+    return;
+  }
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = 'incognito-banner';
+    bar.className = 'incognito-banner';
+    bar.setAttribute('role', 'status');
+    bar.setAttribute('aria-live', 'polite');
+    bar.innerHTML = `
+      <span class="incognito-banner-dot" aria-hidden="true"></span>
+      <span class="incognito-banner-text">无痕阅读已开启 · 暂不记录阅读历史与进度</span>
+      <button type="button" class="incognito-banner-exit" id="incognito-banner-exit">退出无痕</button>
+    `;
+    bar.querySelector('#incognito-banner-exit')?.addEventListener('click', () => {
+      setGlobalIncognito(false);
+    });
+    document.body.appendChild(bar);
+  }
+}
+
+export async function setGlobalIncognito(next, { syncServer = true } = {}) {
+  const target = Boolean(next);
+  store.incognito = target;
+  syncIncognitoBanner();
+  if (syncServer) {
+    try {
+      await api.setIncognito(target);
+    } catch {
+      // ignore transient network errors
+    }
+  }
+  return target;
 }
 
 export function healthBadge(health) {

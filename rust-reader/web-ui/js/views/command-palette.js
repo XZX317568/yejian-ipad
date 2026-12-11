@@ -6,7 +6,7 @@
    - 全部动态文本严格使用 textContent 防 XSS
    ========================================================================== */
 
-import { store, navigate, updateAppSettings, showToast } from '../state.js';
+import { store, navigate, updateAppSettings, setGlobalIncognito, showToast } from '../state.js';
 import { bridge } from '../bridge.js';
 import { iconHtml } from '../icons.js';
 
@@ -202,7 +202,24 @@ function buildSystemCommands() {
     },
   }));
 
-  return [nightCmd, ...navList, ...themeList];
+  const incognitoOn = Boolean(store.incognito);
+  const incognitoCmd = {
+    id: 'sys:incognito',
+    group: '系统指令',
+    title: incognitoOn ? '关闭全局无痕阅读' : '开启全局无痕阅读',
+    subtitle: incognitoOn ? '恢复正常记录阅读进度与历史' : '开启后不记录翻页进度、历史时间线与统计',
+    keywords: 'incognito wuhen private 隐私 无痕 隐身',
+    icon: 'lock',
+    badge: incognitoOn ? '无痕中' : '',
+    run: async () => {
+      const next = !Boolean(store.incognito);
+      await setGlobalIncognito(next);
+      bridge.haptic('light');
+      showToast(next ? '已开启全局无痕阅读' : '已退出全局无痕阅读', 'info', 1800);
+    },
+  };
+
+  return [nightCmd, incognitoCmd, ...navList, ...themeList];
 }
 
 function buildBookItems(query) {

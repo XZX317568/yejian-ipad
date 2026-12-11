@@ -13,10 +13,15 @@ import {
   formatRelativeTime,
   healthBadge,
 } from '../state.js';
+import {
+  ensureHistoryBooksLoaded,
+  renderReadingHistoryHtml,
+} from './library-history.js';
 
 let isChecking = false;
 let isAuditingHealth = false;
 let healthAuditReport = null;
+let activeSubTab = 'updates'; // 'updates' | 'history'
 
 export async function refreshUpdatesData() {
   const res = await api.getUpdates({ silent: true });
@@ -317,10 +322,14 @@ export async function renderUpdatesView(container, actions, { skipFetch = false 
       // 容错
     }
   }
+  if (activeSubTab === 'history') {
+    await ensureHistoryBooksLoaded();
+  }
 
   const groups = store.updates;
   const totalUnread = groups.reduce((acc, g) => acc + (Number(g.unread_count) || 0), 0);
   const problemGroups = groups.filter((g) => (g.health && g.health !== 'healthy') || g.last_error);
+  const isHistoryTab = activeSubTab === 'history';
 
   container.innerHTML = `
     <section class="updates-view">
@@ -328,8 +337,10 @@ export async function renderUpdatesView(container, actions, { skipFetch = false 
         <div class="page-title-group">
           <h1 class="page-title">追更</h1>
           <p class="page-subtitle">
-            按作品分组展示未读更新${totalUnread > 0 ? ` · 共 ${totalUnread} 话未读` : ''}
-            ${problemGroups.length ? ` · ${problemGroups.length} 项源待处理` : ''}
+            ${isHistoryTab
+              ? '按时间段回顾最近读过的作品，一键接续上次页码'
+              : `按作品分组展示未读更新${totalUnread > 0 ? ` · 共 ${totalUnread} 话未读` : ''}${problemGroups.length ? ` · ${problemGroups.length} 项源待处理` : ''}`
+            }
           </p>
         </div>
         <div class="page-actions">
@@ -344,6 +355,28 @@ export async function renderUpdatesView(container, actions, { skipFetch = false 
         </div>
       </header>
 
+      <div class="updates-segment-wrap" role="tablist" aria-label="追更动态与阅读历史切换">
+        <div class="updates-segment">
+          <button type="button"
+                  class="updates-segment-btn ${!isHistoryTab ? 'is-active' : ''}"
+                  role="tab"
+                  aria-selected="${!isHistoryTab}"
+                  data-action="switch-updates-tab"
+                  data-tab="updates">
+            <span>追更动态</span>
+          </button>
+          <button type="button"
+                  class="updates-segment-btn ${isHistoryTab ? 'is-active' : ''}"
+                  role="tab"
+                  aria-selected="${isHistoryTab}"
+                  data-action="switch-updates-tab"
+                  data-tab="history">
+            <span>阅读历史</span>
+          </button>
+        </div>
+      </div>
+
+      ${isHistoryTab ? renderReadingHistoryHtml(store.books) : `
       ${renderHealthAuditCard()}
 
       ${groups.length === 0 ? `
@@ -404,6 +437,7 @@ export async function renderUpdatesView(container, actions, { skipFetch = false 
           }).join('')}
         </div>
       `}
+      `}
     </section>
   `;
 
@@ -430,7 +464,28 @@ export async function renderUpdatesView(container, actions, { skipFetch = false 
     const actBtn = e.target.closest('[data-action]');
     if (!actBtn) return;
     const act = actBtn.getAttribute('data-action');
-    if (act === 'goto-discover') {
+    if (act === 'switch-updates-tab') {
+      const nextTab = actBtn.getAttribute('data-tab') === 'history' ? 'history' : 'updates';
+      if (nextTab !== activeSubTab) {
+        activeSubTab = nextTab;
+        bridge.haptic('light');
+        await renderUpdatesView(container, actions, { skipFetch: true });
+      }
+      return;
+    } else if (act === 'history-resume') {
+      const bookId = actBtn.getAttribute('data-book-id');
+      if (!bookId) return;
+      bridge.haptic('light');
+      if (actions && typeof actions.openReader === 'function') {
+        actions.openReader({ bookId });
+      } else {
+        navigate('detail', { bookId });
+      }
+      return;
+    } else if (act === 'goto-library') {
+      navigate('library');
+      return;
+    } else if (act === 'goto-discover') {
       navigate('discover');
     } else if (act === 'find-alternative') {
       const title = actBtn.getAttribute('data-title') || '';

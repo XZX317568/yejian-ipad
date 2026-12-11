@@ -9,6 +9,7 @@ pub mod hub;
 pub mod js_source;
 pub mod migration;
 pub mod models;
+pub mod opds;
 pub mod suwayomi;
 
 use once_cell::sync::Lazy;
@@ -24,10 +25,12 @@ pub use js_source::{
 pub use migration::preview_migration;
 pub use models::{
     GlobalSearchReport, GlobalSearchSourceResult, JsDialect, JsRepoEntry, MigrationChapterInput,
-    MigrationMatchItem, MigrationPreview, SourceDiagnosis, SourceEcosystem, SourceHealthState,
-    SuwayomiExtensionInfo, SuwayomiServerConfig, UnifiedChapter, UnifiedFilterSpec, UnifiedListing,
-    UnifiedManga, UnifiedMangaPage, UnifiedPage, UnifiedSourceInfo,
+    MigrationMatchItem, MigrationPreview, OpdsServerConfig, SourceDiagnosis, SourceEcosystem,
+    SourceHealthState, SuwayomiExtensionInfo, SuwayomiServerConfig, UnifiedChapter,
+    UnifiedFilterSpec, UnifiedListing, UnifiedManga, UnifiedMangaPage, UnifiedPage,
+    UnifiedSourceInfo,
 };
+pub use opds::OpdsClient;
 pub use suwayomi::SuwayomiClient;
 
 /// Process-wide shared blocking HTTP client.

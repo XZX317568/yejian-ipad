@@ -50,6 +50,20 @@ import {
   createLoupeController,
   createReadingEtaTracker,
 } from './reader-loupe.js';
+import {
+  attachEdgeBrightness,
+  EDGE_BRIGHTNESS_DEFAULT,
+} from './reader-focus.js';
+import {
+  DEFAULT_PRO_PREFS,
+  loadProPrefs,
+  saveProPrefs,
+  sampleAmbientBackground,
+  ensureSharpenSvgFilter,
+  shouldSplitPageVirtually,
+  resolveSplitHalfSide,
+  attachScrubberPreview,
+} from './reader-ambient.js';
 
 const DEFAULT_PREFS = {
   direction: 'rtl',     // rtl | ltr | webtoon
@@ -301,19 +315,55 @@ export async function openReader(opts = {}, actions = {}) {
     flowTracker: null,
     autoRead: null,
     loupe: null,
+    edgeBrightness: null,
+    scrubberPreview: null,
     etaTracker: createReadingEtaTracker(),
+    proPrefs: loadProPrefs(),
+    splitHalf: null,            // null | 'first' | 'second'
+    fullSpreadBypassPage: null, // 单页临时查看完整跨页
+    lastBoundaryHitAt: 0,
+    lastBoundaryDir: 0,
+    comicInfo: null,
+    comicInfoDoubleSet: new Set(),
+    comicInfoToc: [],
+    bookmarkPages: [],
   };
 
   activeSession = session;
 
   try {
-    // 并行拉取页面列表与四级预设
-    const [pagesRes, prefsRes] = await Promise.all([
+    // 并行拉取页面列表、四级预设与本地 ComicInfo.xml 元数据（非阻塞）
+    const [pagesRes, prefsRes, comicInfoRes, bmRes] = await Promise.all([
       session.online
         ? api.getSourcePages(session.sourceId, session.mangaKey, session.chapterKey)
         : api.getReaderPages(session.bookId),
       api.getReaderPrefs({ bookId: session.bookId, sourceId: session.sourceId }, { silent: true }).catch(() => null),
+      !session.online && session.bookId
+        ? api.getComicInfo(session.bookId, { silent: true }).catch(() => null)
+        : Promise.resolve(null),
+      !session.online && session.bookId
+        ? api.getBookmarks(session.bookId, { silent: true }).catch(() => null)
+        : Promise.resolve(null),
     ]);
+
+    if (comicInfoRes?.available && comicInfoRes.comic_info) {
+      session.comicInfo = comicInfoRes.comic_info;
+      if (Array.isArray(comicInfoRes.double_page_indices)) {
+        session.comicInfoDoubleSet = new Set(comicInfoRes.double_page_indices.map(Number));
+      }
+      if (Array.isArray(comicInfoRes.toc_bookmarks)) {
+        session.comicInfoToc = comicInfoRes.toc_bookmarks;
+      }
+      if (!session.viewerHint && comicInfoRes.inferred_direction) {
+        session.viewerHint = comicInfoRes.inferred_direction;
+      }
+    }
+    if (bmRes) {
+      const bmList = Array.isArray(bmRes) ? bmRes : (bmRes.bookmarks || []);
+      session.bookmarkPages = bmList
+        .map((b) => Number(b.page ?? b.page_index))
+        .filter((n) => Number.isFinite(n) && n >= 0);
+    }
 
     if (session.destroyed) return;
 
@@ -448,7 +498,17 @@ export async function openReader(opts = {}, actions = {}) {
   });
 
   mountReaderShell(session, root);
-  session.loupe.attachToStage(root.querySelector('#reader-stage'));
+  const stageEl = root.querySelector('#reader-stage');
+  session.loupe.attachToStage(stageEl);
+  session.edgeBrightness = attachEdgeBrightness({
+    root,
+    stage: stageEl,
+    isZoomed: () => session.zoom > ZOOM_ACTIVE_THRESHOLD,
+    isLoupeActive: () => Boolean(session.loupe?.isActive() || session.loupe?.isArmed()),
+    isSelecting: () => Boolean(window.getSelection?.()?.toString?.().trim()),
+    onChange: (val) => syncEdgeBrightnessBtn(root, val),
+    onHaptic: (kind) => bridge.haptic(kind),
+  });
   session.etaTracker.reset(session.currentPage);
   applyVisualPrefs(session, root);
   renderStage(session, root, { restoreAnchor: true });
@@ -496,6 +556,10 @@ export async function closeReader({ silent = false } = {}) {
     persistProgressNow(session);
   }
 
+  session.edgeBrightness?.destroy();
+  session.edgeBrightness = null;
+  session.scrubberPreview?.destroy();
+  session.scrubberPreview = null;
   session.loupe?.destroy();
   session.loupe = null;
   session.autoRead?.destroy();
@@ -533,11 +597,59 @@ function getVisiblePages(session) {
 }
 
 function getImageFilterCss(session) {
-  return buildEnhanceFilterCss(session?.enhance || DEFAULT_ENHANCE_STATE);
+  const base = buildEnhanceFilterCss(session?.enhance || DEFAULT_ENHANCE_STATE);
+  const sharpenPart = ensureSharpenSvgFilter(session?.proPrefs?.sharpen || 0);
+  if (!sharpenPart) return base;
+  return base === 'none' ? sharpenPart : `${base} ${sharpenPart}`;
 }
 
 function applyVisualPrefs(session, root) {
   applyEnhanceToRoot(root, session.enhance);
+  const pro = session.proPrefs || DEFAULT_PRO_PREFS;
+  const sharpenCss = getImageFilterCss(session);
+  root.querySelectorAll('.reader-page-img, .strip-page-img').forEach((img) => {
+    img.style.filter = sharpenCss;
+  });
+  const isWebtoon = session.prefs.direction === 'webtoon';
+  if (isWebtoon) {
+    root.style.setProperty('--webtoon-width', `${pro.webtoonWidth}%`);
+    root.style.setProperty('--webtoon-gap', `${pro.webtoonGap}px`);
+    root.classList.toggle('is-webtoon-seamless', pro.webtoonGap === 0);
+  } else {
+    root.style.removeProperty('--webtoon-width');
+    root.style.removeProperty('--webtoon-gap');
+    root.classList.remove('is-webtoon-seamless');
+  }
+  if (!pro.ambientBg) {
+    const stage = root.querySelector('#reader-stage');
+    if (stage) stage.style.background = '';
+  }
+}
+
+function applyAmbientForImage(session, root, img) {
+  if (!session || session.destroyed || !root || !img) return;
+  const stage = root.querySelector('#reader-stage');
+  if (!stage) return;
+  if (!session.proPrefs?.ambientBg) {
+    stage.style.background = '';
+    return;
+  }
+  const theme = store.appSettings?.theme || 'white';
+  const oledClamp = Boolean(store.appSettings?.night_override) || theme === 'oled' || (session.enhance?.nightDim && session.enhance.nightDim !== 'off');
+  const bg = sampleAmbientBackground(img, { oledClamp });
+  if (bg) {
+    stage.style.background = bg;
+  }
+}
+
+function syncEdgeBrightnessBtn(root, brightness) {
+  const btn = root?.querySelector('#reader-edge-brightness-btn');
+  if (!btn) return;
+  const isDimmed = brightness < EDGE_BRIGHTNESS_DEFAULT;
+  btn.hidden = !isDimmed;
+  btn.classList.toggle('is-active', isDimmed);
+  const label = btn.querySelector('#reader-edge-brightness-label');
+  if (label) label.textContent = `亮度 ${brightness}%`;
 }
 
 function mountReaderShell(session, root) {
@@ -609,6 +721,9 @@ function mountReaderShell(session, root) {
           <button type="button" class="btn btn-ghost btn-sm reader-pro-btn reader-loupe-btn" id="reader-loupe-btn" data-rd="loupe" title="高清放大镜（或长按画面 0.4s 唤起）" aria-label="高清放大镜" aria-pressed="false">
             ${iconHtml('zoom-in', 'icon-sm')}<span>放大镜</span>
           </button>
+          <button type="button" class="btn btn-ghost btn-sm reader-pro-btn reader-edge-brightness-btn" id="reader-edge-brightness-btn" data-rd="edge-brightness-reset" title="点击复位左侧边缘调光至 100%" aria-label="复位亮度" hidden>
+            ${iconHtml('sun', 'icon-sm')}<span id="reader-edge-brightness-label">亮度 100%</span>
+          </button>
           <button type="button" class="btn btn-ghost btn-sm" data-rd="night-toggle" title="临时夜读（不覆盖日间主题）">
             ${iconHtml(store.appSettings.night_override ? 'sun' : 'moon', 'icon-sm')}
             <span id="reader-night-label">${store.appSettings.night_override ? '退夜读' : '夜读'}</span>
@@ -662,6 +777,10 @@ function mountReaderShell(session, root) {
       showToast('放大镜已开启：在画面上滑动查看 2.2× 细节', 'info', 1800);
     }
   });
+  root.querySelector('[data-rd="edge-brightness-reset"]')?.addEventListener('click', () => {
+    session.edgeBrightness?.reset({ show: true });
+    showToast('已复位画面亮度至 100%', 'info', 1400);
+  });
   root.querySelector('[data-rd="night-toggle"]')?.addEventListener('click', async () => {
     await updateAppSettings({ night_override: !store.appSettings.night_override });
     const btn = root.querySelector('[data-rd="night-toggle"]');
@@ -678,6 +797,17 @@ function mountReaderShell(session, root) {
 
   // 进度条拖曳（每次按下刷新起始页；支持键盘/脚本直接派发 input/change，避免拿到过期原页）
   const scrubber = root.querySelector('#reader-scrubber');
+  const scrubberRow = root.querySelector('.reader-scrubber-row');
+  session.scrubberPreview?.destroy();
+  session.scrubberPreview = attachScrubberPreview({
+    scrubber,
+    rowEl: scrubberRow,
+    pages: session.pages,
+    onGetTickPages: () => [
+      ...(session.bookmarkPages || []),
+      ...(session.comicInfoToc || []).map((t) => Number(t.page)),
+    ],
+  });
   let scrubOrigin = null;
   scrubber?.addEventListener('pointerdown', () => {
     scrubOrigin = session.currentPage;
@@ -792,11 +922,13 @@ function syncAutoReadUi(session, root) {
 
   const canSlow = state.level > AUTO_READ_MIN_LEVEL;
   const canFast = state.level < AUTO_READ_MAX_LEVEL;
+  const sleepLabel = state.sleepMinutes > 0 ? `${state.sleepMinutes}分` : '定时';
   slot.innerHTML = `
     <div class="reader-autoread-bar" id="reader-autoread-bar" role="region" aria-label="自动阅读调速控制">
       <button type="button" class="reader-autoread-ctrl" data-ar="slower" aria-label="减慢自动阅读速度" ${canSlow ? '' : 'disabled'}>−</button>
       <span class="reader-autoread-speed" id="reader-autoread-speed" aria-live="polite">${esc(state.label)}</span>
       <button type="button" class="reader-autoread-ctrl" data-ar="faster" aria-label="加快自动阅读速度" ${canFast ? '' : 'disabled'}>+</button>
+      <button type="button" class="reader-autoread-ctrl reader-autoread-timer ${state.sleepMinutes > 0 ? 'is-active' : ''}" data-ar="sleep" title="睡前定时自动停止（关 / 10 / 20 / 30 分钟）" aria-label="睡前定时">${esc(sleepLabel)}</button>
       <button type="button" class="reader-autoread-ctrl is-pause" data-ar="pause" aria-label="暂停自动阅读">
         ${iconHtml('pause', 'icon-sm')}
       </button>
@@ -813,6 +945,11 @@ function syncAutoReadUi(session, root) {
   bar?.querySelector('[data-ar="faster"]')?.addEventListener('click', () => {
     bridge.haptic('light');
     session.autoRead?.stepSpeed(1);
+  });
+  bar?.querySelector('[data-ar="sleep"]')?.addEventListener('click', () => {
+    bridge.haptic('light');
+    const mins = session.autoRead?.cycleSleepTimer() || 0;
+    showToast(mins > 0 ? `自动阅读将在 ${mins} 分钟后静默停止` : '已关闭睡前定时', 'info', 1600);
   });
   bar?.querySelector('[data-ar="pause"]')?.addEventListener('click', () => {
     bridge.haptic('light');
@@ -1113,6 +1250,30 @@ function renderPagedStage(session, root, stage, { transitionDir = 'none' } = {})
   const isDouble = visiblePages.length > 1;
   const isRtl = session.prefs.direction === 'rtl';
   const filterCss = getImageFilterCss(session);
+  const pro = session.proPrefs || DEFAULT_PRO_PREFS;
+  const gutterClass = isDouble && pro.doublePageGutter !== 'none'
+    ? `is-gutter-${pro.doublePageGutter}`
+    : '';
+
+  // 竖屏/单页宽跨页虚拟拆页判定（零额外内存）
+  const activeSinglePage = !isDouble ? session.pages[visiblePages[0]] : null;
+  const isVirtualSplit = shouldSplitPageVirtually({
+    page: activeSinglePage,
+    isDoubleSpread: isDouble,
+    isWebtoon: false,
+    proPrefs: pro,
+    comicInfoDoubleSet: session.comicInfoDoubleSet,
+    fullSpreadBypassPage: session.fullSpreadBypassPage,
+  });
+  if (isVirtualSplit) {
+    if (session.splitHalf !== 'first' && session.splitHalf !== 'second') {
+      session.splitHalf = 'first';
+    }
+  } else {
+    session.splitHalf = null;
+  }
+  const splitInfo = isVirtualSplit ? resolveSplitHalfSide(session.splitHalf, isRtl) : null;
+
   let enterClass = '';
   if (transitionDir === 'next') {
     enterClass = isRtl ? 'is-enter-from-left' : 'is-enter-from-right';
@@ -1122,13 +1283,14 @@ function renderPagedStage(session, root, stage, { transitionDir = 'none' } = {})
 
   stage.innerHTML = `
     <div class="reader-paged-canvas" id="reader-paged-canvas">
-      <div class="reader-spread ${isRtl ? 'is-rtl' : ''} ${isDouble ? 'is-double' : ''} ${enterClass}">
+      <div class="reader-spread ${isRtl ? 'is-rtl' : ''} ${isDouble ? 'is-double' : ''} ${gutterClass} ${enterClass}">
         ${visiblePages.map((pgIdx) => {
           const page = session.pages[pgIdx];
+          const splitCls = splitInfo ? `is-split-half is-split-${splitInfo.side}` : '';
           return `
-            <div class="reader-page-slot" data-page-slot="${pgIdx}">
-              <div class="page-media-frame" data-frame-page="${pgIdx}">
-                <img class="reader-page-img"
+            <div class="reader-page-slot ${splitCls}" data-page-slot="${pgIdx}">
+              <div class="page-media-frame ${splitCls}" data-frame-page="${pgIdx}">
+                <img class="reader-page-img ${splitCls}"
                      data-img-page="${pgIdx}"
                      src="${esc(page.url)}"
                      alt="第 ${pgIdx + 1} 页"
@@ -1139,11 +1301,35 @@ function renderPagedStage(session, root, stage, { transitionDir = 'none' } = {})
           `;
         }).join('')}
       </div>
+      ${splitInfo ? `
+        <button type="button" class="reader-split-pill" id="reader-split-full-btn" title="临时查看完整双页跨页构图">
+          <span>${esc(splitInfo.label)} · 看完整跨页</span>
+        </button>
+      ` : (session.fullSpreadBypassPage === visiblePages[0] && !isDouble ? `
+        <button type="button" class="reader-split-pill" id="reader-split-resume-btn" title="恢复竖屏自动拆页阅读">
+          <span>恢复拆页阅读</span>
+        </button>
+      ` : '')}
     </div>
   `;
 
+  stage.querySelector('#reader-split-full-btn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    session.fullSpreadBypassPage = visiblePages[0];
+    session.splitHalf = null;
+    bridge.haptic('light');
+    renderPagedStage(session, root, stage);
+  });
+  stage.querySelector('#reader-split-resume-btn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    session.fullSpreadBypassPage = null;
+    session.splitHalf = 'first';
+    bridge.haptic('light');
+    renderPagedStage(session, root, stage);
+  });
+
   // 监听图片实际尺寸，若在双页状态下发现某页实为横版宽跨页，立即自动独享整页（根治 E20）
-  stage.querySelectorAll('.reader-page-img').forEach((img) => {
+  stage.querySelectorAll('.reader-page-img').forEach((img, idxInSpread) => {
     const pgIdx = Number(img.dataset.imgPage);
     const frame = img.closest('.page-media-frame');
     const onImgReady = () => {
@@ -1159,8 +1345,24 @@ function renderPagedStage(session, root, stage, { transitionDir = 'none' } = {})
           updateHud(session);
           return;
         }
+        if (!hadDims && !isDouble && !isVirtualSplit && shouldSplitPageVirtually({
+          page,
+          isDoubleSpread: false,
+          isWebtoon: false,
+          proPrefs: pro,
+          comicInfoDoubleSet: session.comicInfoDoubleSet,
+          fullSpreadBypassPage: session.fullSpreadBypassPage,
+        })) {
+          session.splitHalf = 'first';
+          renderPagedStage(session, root, stage);
+          updateHud(session);
+          return;
+        }
       }
-      if (session.enhance?.autoCrop) {
+      if (idxInSpread === 0) {
+        applyAmbientForImage(session, root, img);
+      }
+      if (session.enhance?.autoCrop && !splitInfo) {
         applyCropToImage(img, true);
       }
       if (frame && session.translator) {
@@ -1245,7 +1447,7 @@ function bindPagedGestures(session, root, stage) {
   };
 
   stage.onpointerdown = (e) => {
-    if (session.loupe?.isActive()) return;
+    if (session.loupe?.isActive() || session.edgeBrightness?.isActive()) return;
     if (e.target.closest('.translate-bubble')) return;
     if (session.autoRead?.isRunning()) {
       session.autoRead.notifyUserInteraction('user');
@@ -1276,6 +1478,7 @@ function bindPagedGestures(session, root, stage) {
   };
 
   stage.onpointermove = (e) => {
+    if (session.edgeBrightness?.isActive()) return;
     if (!pointers.has(e.pointerId)) return;
     pointers.set(e.pointerId, e);
 
@@ -1371,11 +1574,13 @@ function bindPagedGestures(session, root, stage) {
       return;
     }
 
-    if (moved || session.loupe?.isActive() || session.loupe?.wasJustUsed()) return;
+    if (moved || session.loupe?.isActive() || session.loupe?.wasJustUsed() || session.edgeBrightness?.isActive() || session.edgeBrightness?.wasJustUsed()) return;
 
-    // 检测单指双击缩放
+    // 检测单指双击缩放（若开启「0ms 零延迟单点翻页」则跳过双击等待）
+    const instantTap = Boolean(session.proPrefs?.disableDoubleTapZoom);
     const now = Date.now();
-    const isDoubleTap = (now - session.lastTapAt < 280)
+    const isDoubleTap = !instantTap
+      && (now - session.lastTapAt < 280)
       && Math.hypot(e.clientX - session.lastTapX, e.clientY - session.lastTapY) < 32;
     session.lastTapAt = now;
     session.lastTapX = e.clientX;
@@ -1400,14 +1605,14 @@ function bindPagedGestures(session, root, stage) {
       return;
     }
 
-    // 单击：短延迟等待双击判定，按当前热区预设解析动作
+    // 单击：按当前热区预设解析动作（开启 instantTap 时 0ms 瞬发）
     const tapX = e.clientX;
     const tapY = e.clientY;
     const rect = stage.getBoundingClientRect();
     const relX = (tapX - rect.left) / Math.max(1, rect.width);
     const relY = (tapY - rect.top) / Math.max(1, rect.height);
 
-    singleTapTimer = setTimeout(() => {
+    const runSingleTap = () => {
       singleTapTimer = null;
       if (session.destroyed) return;
       if (session.aaOpen) {
@@ -1428,7 +1633,13 @@ function bindPagedGestures(session, root, stage) {
       } else {
         setHudVisible(session, root, !session.hudVisible);
       }
-    }, 220);
+    };
+
+    if (instantTap) {
+      runSingleTap();
+    } else {
+      singleTapTimer = setTimeout(runSingleTap, 220);
+    }
   };
 
   stage.onpointerup = endPointer;
@@ -1471,7 +1682,7 @@ function renderWebtoonStage(session, root, stage, { restoreAnchor = false } = {}
   `;
 
   stage.onpointerdown = (e) => {
-    if (session.loupe?.isActive()) return;
+    if (session.loupe?.isActive() || session.edgeBrightness?.isActive()) return;
     if (e.target.closest('.translate-bubble')) return;
     if (session.autoRead?.isRunning()) {
       session.autoRead.notifyUserInteraction('user');
@@ -1483,7 +1694,7 @@ function renderWebtoonStage(session, root, stage, { restoreAnchor = false } = {}
 
   // 条漫轻点画布开关 HUD
   stage.onclick = (e) => {
-    if (session.loupe?.isActive() || session.loupe?.wasJustUsed()) return;
+    if (session.loupe?.isActive() || session.loupe?.wasJustUsed() || session.edgeBrightness?.isActive() || session.edgeBrightness?.wasJustUsed()) return;
     if (e.target.closest('.translate-bubble')) return;
     if (session.aaOpen) {
       session.aaOpen = false;
@@ -1643,10 +1854,28 @@ function stepPage(session, root, delta, { fromAutoRead = false } = {}) {
   if (!fromAutoRead && session.autoRead?.isRunning()) {
     session.autoRead.notifyUserInteraction('manual');
   }
+  // 翻页时自动收起 HUD 工具栏（Aidoku v0.8.2）
+  if (session.proPrefs?.hideHudOnTurn && session.hudVisible && !session.aaOpen) {
+    setHudVisible(session, root, false);
+  }
   const stage = root.querySelector('#reader-stage');
   if (session.prefs.direction === 'webtoon') {
     if (!stage) return false;
     stage.scrollBy({ top: delta * Math.round(stage.clientHeight * 0.82), behavior: 'smooth' });
+    return true;
+  }
+
+  // 竖屏/分屏宽跨页虚拟半页先在页内流转（first → second / second → first）
+  if (session.splitHalf === 'first' && delta > 0) {
+    session.splitHalf = 'second';
+    bridge.haptic('light');
+    renderPagedStage(session, root, stage, { transitionDir: 'next' });
+    return true;
+  }
+  if (session.splitHalf === 'second' && delta < 0) {
+    session.splitHalf = 'first';
+    bridge.haptic('light');
+    renderPagedStage(session, root, stage, { transitionDir: 'prev' });
     return true;
   }
 
@@ -1680,6 +1909,8 @@ function stepPage(session, root, delta, { fromAutoRead = false } = {}) {
   }
 
   session.currentPage = spreads[nextSpreadIdx][0];
+  session.splitHalf = delta < 0 ? 'second' : 'first';
+  session.fullSpreadBypassPage = null;
   session.pageFraction = 0;
   session.etaTracker?.recordPageChange(session.currentPage);
   bridge.haptic('light');
@@ -1900,8 +2131,38 @@ function renderAaPopover(session, root) {
               <span class="switch-track"></span>
             </label>
           </div>
+          <div class="pop-row">
+            <span class="pop-label">双页中缝效果</span>
+            <div class="segmented" id="aa-gutter-seg">
+              <button type="button" class="segmented-item ${session.proPrefs.doublePageGutter === 'none' ? 'active' : ''}" data-gutter="none">无缝</button>
+              <button type="button" class="segmented-item ${session.proPrefs.doublePageGutter === 'paper' ? 'active' : ''}" data-gutter="paper">书脊折痕</button>
+              <button type="button" class="segmented-item ${session.proPrefs.doublePageGutter === 'gap' ? 'active' : ''}" data-gutter="gap">间距</button>
+            </div>
+          </div>
+          <div class="pop-row">
+            <div>
+              <div class="pop-label">竖屏宽跨页自动拆页</div>
+              <div class="text-muted" style="font-size:11px;">竖屏/分屏单页时自动分右/左两半读，不缩成小条</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="aa-splitwide-chk" ${session.proPrefs.splitWideSpreads ? 'checked' : ''} />
+              <span class="switch-track"></span>
+            </label>
+          </div>
         ` : `
           <div class="text-muted" style="font-size:11px;">条漫模式已开启 ±3 页虚拟窗口内存保护与旋转锚点恢复。</div>
+          <div>
+            <div class="pop-row"><span class="pop-label">条漫内容宽度</span><span class="pop-value-num" id="aa-wt-width-val">${session.proPrefs.webtoonWidth}%</span></div>
+            <input type="range" class="pop-slider" id="aa-wt-width" min="60" max="100" step="5" value="${session.proPrefs.webtoonWidth}" />
+          </div>
+          <div class="pop-row">
+            <span class="pop-label">条漫页间距</span>
+            <div class="segmented" id="aa-wt-gap-seg">
+              <button type="button" class="segmented-item ${session.proPrefs.webtoonGap === 0 ? 'active' : ''}" data-wt-gap="0">无缝 0px</button>
+              <button type="button" class="segmented-item ${session.proPrefs.webtoonGap === 8 ? 'active' : ''}" data-wt-gap="8">紧凑 8px</button>
+              <button type="button" class="segmented-item ${session.proPrefs.webtoonGap === 16 ? 'active' : ''}" data-wt-gap="16">舒展 16px</button>
+            </div>
+          </div>
         `}
       </div>
 
@@ -1912,6 +2173,25 @@ function renderAaPopover(session, root) {
             <span id="aa-enhance-badge">${activeImageBadges.length ? `<span class="badge badge-amber">${esc(activeImageBadges.join(' · '))}</span>` : '<span class="text-muted" style="font-size:11px;">原画未修饰</span>'}</span>
             ${!enhIsDefault ? '<button type="button" class="pop-enhance-reset" id="aa-enhance-reset-btn">恢复默认</button>' : ''}
           </div>
+        </div>
+        <div class="segmented" style="width:100%;" id="aa-optical-preset-seg" aria-label="快捷光学预设">
+          <button type="button" class="segmented-item" data-optical-preset="raw" style="flex:1;">原画</button>
+          <button type="button" class="segmented-item" data-optical-preset="crisp" style="flex:1;">清晰线稿</button>
+          <button type="button" class="segmented-item" data-optical-preset="night" style="flex:1;">深夜护眼</button>
+        </div>
+        <div class="pop-row">
+          <div>
+            <div class="pop-label">动态页缘环境色</div>
+            <div class="text-muted" style="font-size:11px;">自动采样页边融化黑/白留白，暗页更沉浸</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="aa-ambient-chk" ${session.proPrefs.ambientBg ? 'checked' : ''} />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+        <div>
+          <div class="pop-row"><span class="pop-label">高清线稿锐化</span><span class="pop-value-num" id="aa-sharpen-val">${session.proPrefs.sharpen}%</span></div>
+          <input type="range" class="pop-slider" id="aa-sharpen" min="0" max="100" step="10" value="${session.proPrefs.sharpen}" />
         </div>
         <div class="pop-row">
           <div>
@@ -1962,6 +2242,26 @@ function renderAaPopover(session, root) {
         </div>
         <div class="text-muted" style="font-size:11px;">
           ${esc((TAP_ZONE_PRESETS.find((item) => item.id === session.tapZonePreset) || TAP_ZONE_PRESETS[0]).desc)}
+        </div>
+        <div class="pop-row" style="margin-top:2px;">
+          <div>
+            <div class="pop-label">翻页自动隐藏工具栏</div>
+            <div class="text-muted" style="font-size:11px;">无需额外轻点中央收起顶底栏</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="aa-hidehud-chk" ${session.proPrefs.hideHudOnTurn ? 'checked' : ''} />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+        <div class="pop-row">
+          <div>
+            <div class="pop-label">禁用双击缩放（0ms 瞬发翻页）</div>
+            <div class="text-muted" style="font-size:11px;">消除双击判定等待，双指捏合依然可用</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="aa-instanttap-chk" ${session.proPrefs.disableDoubleTapZoom ? 'checked' : ''} />
+            <span class="switch-track"></span>
+          </label>
         </div>
       </div>
 
@@ -2049,9 +2349,77 @@ function renderAaPopover(session, root) {
 
   pop?.querySelector('#aa-enhance-reset-btn')?.addEventListener('click', () => {
     session.enhance = saveEnhanceState(DEFAULT_ENHANCE_STATE);
+    session.proPrefs = saveProPrefs({ ...session.proPrefs, sharpen: 0 });
     applyVisualPrefs(session, root);
     renderAaPopover(session, root);
     showToast('已恢复默认画面与护眼设置', 'info');
+  });
+
+  const commitProPrefs = (patch, { rerenderStage = false, rerenderPop = true } = {}) => {
+    session.proPrefs = saveProPrefs({ ...session.proPrefs, ...patch });
+    applyVisualPrefs(session, root);
+    if (rerenderStage) {
+      const stage = root.querySelector('#reader-stage');
+      if (stage) renderStage(session, root);
+    }
+    if (rerenderPop) renderAaPopover(session, root);
+  };
+
+  pop?.querySelectorAll('#aa-gutter-seg [data-gutter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      bridge.haptic('light');
+      commitProPrefs({ doublePageGutter: btn.dataset.gutter }, { rerenderStage: true });
+    });
+  });
+  pop?.querySelector('#aa-splitwide-chk')?.addEventListener('change', (e) => {
+    session.splitHalf = e.target.checked ? 'first' : null;
+    session.fullSpreadBypassPage = null;
+    commitProPrefs({ splitWideSpreads: e.target.checked }, { rerenderStage: true });
+  });
+  pop?.querySelector('#aa-wt-width')?.addEventListener('input', (e) => {
+    const val = Number(e.target.value);
+    const valEl = pop.querySelector('#aa-wt-width-val');
+    if (valEl) valEl.textContent = `${val}%`;
+    commitProPrefs({ webtoonWidth: val }, { rerenderStage: false, rerenderPop: false });
+  });
+  pop?.querySelectorAll('#aa-wt-gap-seg [data-wt-gap]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      commitProPrefs({ webtoonGap: Number(btn.dataset.wtGap) }, { rerenderStage: false });
+    });
+  });
+  pop?.querySelector('#aa-ambient-chk')?.addEventListener('change', (e) => {
+    commitProPrefs({ ambientBg: e.target.checked }, { rerenderStage: e.target.checked });
+  });
+  pop?.querySelector('#aa-sharpen')?.addEventListener('input', (e) => {
+    const val = Number(e.target.value);
+    const valEl = pop.querySelector('#aa-sharpen-val');
+    if (valEl) valEl.textContent = `${val}%`;
+    commitProPrefs({ sharpen: val }, { rerenderStage: false, rerenderPop: false });
+  });
+  pop?.querySelectorAll('#aa-optical-preset-seg [data-optical-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const kind = btn.dataset.opticalPreset;
+      bridge.haptic('light');
+      if (kind === 'raw') {
+        session.enhance = saveEnhanceState(DEFAULT_ENHANCE_STATE);
+        commitProPrefs({ sharpen: 0 }, { rerenderStage: false });
+        showToast('已切换：原画模式', 'info', 1400);
+      } else if (kind === 'crisp') {
+        session.enhance = saveEnhanceState({ ...session.enhance, colorMode: 'deyellow', contrast: 112, nightDim: 'off' });
+        commitProPrefs({ sharpen: 50 }, { rerenderStage: false });
+        showToast('已切换：清晰线稿（轻锐化 + 去泛黄）', 'info', 1600);
+      } else if (kind === 'night') {
+        session.enhance = saveEnhanceState({ ...session.enhance, nightDim: 'soft', warmth: 16, brightness: 90 });
+        commitProPrefs({ sharpen: 0 }, { rerenderStage: false });
+        showToast('已切换：深夜护眼（压白底 + 暖色）', 'info', 1600);
+      }
+    });
+  });
+  pop?.querySelector('#aa-hidehud-chk')?.addEventListener('change', (e) => {
+    commitProPrefs({ hideHudOnTurn: e.target.checked }, { rerenderStage: false });
+  });
+  pop?.querySelector('#aa-instanttap-chk')?.addEventListener('change', (e) => {
+    commitProPrefs({ disableDoubleTapZoom: e.target.checked }, { rerenderStage: false });
   });
 
   pop?.querySelectorAll('#aa-tapzone-seg [data-tap-zone]').forEach((btn) => {

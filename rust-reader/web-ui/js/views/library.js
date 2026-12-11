@@ -44,6 +44,10 @@ import {
   openVaultPinModal,
   openBookQuickMenuModal,
 } from './library-vault.js';
+import {
+  renderMomentsEntryPillHtml,
+  openMomentsGalleryModal,
+} from './library-moments.js';
 
 let searchDebounce = null;
 let isComposing = false;
@@ -840,6 +844,7 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
             ${iconHtml('folder', 'icon-sm')}
             <span>系列合集</span>
           </button>
+          ${renderMomentsEntryPillHtml()}
           ${currentDuplicateGroups.length > 0 ? `
             <button type="button"
                     class="series-toggle-pill"
@@ -1000,6 +1005,15 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
       if (act === 'open-reading-flow') {
         openReadingFlowModal({
           onGoalChanged: () => renderLibraryView(container, actions, { skipFetch: true }),
+        });
+        return;
+      }
+      if (act === 'open-moments-gallery') {
+        bridge.haptic('light');
+        openMomentsGalleryModal({
+          onOpenMoment: ({ bookId: targetBookId, title, startPage }) => {
+            actions.openReader({ bookId: targetBookId, title, startPage });
+          },
         });
         return;
       }

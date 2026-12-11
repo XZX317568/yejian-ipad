@@ -49,12 +49,33 @@ function basenameFromPath(filePath) {
   return parts[parts.length - 1] || clean;
 }
 
+const SAVED_SEARCHES_KEY = 'yejian_saved_searches_v1';
+
+function loadSavedSearches() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SAVED_SEARCHES_KEY) || '[]');
+    return Array.isArray(raw) ? raw.filter((s) => typeof s === 'string' && s.trim()).slice(0, 12) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveSavedSearches(list) {
+  const clean = [...new Set(list.map((s) => String(s || '').trim()).filter(Boolean))].slice(0, 12);
+  try { localStorage.setItem(SAVED_SEARCHES_KEY, JSON.stringify(clean)); } catch { /* ignore */ }
+  return clean;
+}
+
 export async function refreshSourcesData() {
-  const res = await api.getSources({ silent: true });
+  const [res, opdsRes] = await Promise.all([
+    api.getSources({ silent: true }),
+    api.getOpdsServers({ silent: true }).catch(() => null),
+  ]);
   store.sources = Array.isArray(res?.sources) ? res.sources : [];
   store.suwayomiServers = Array.isArray(res?.suwayomi_servers) ? res.suwayomi_servers : [];
   store.aidokuRepos = Array.isArray(res?.aidoku_repos) ? res.aidoku_repos : [];
   store.jsRepos = Array.isArray(res?.js_repos) ? res.js_repos : [];
+  store.opdsServers = Array.isArray(opdsRes?.servers) ? opdsRes.servers : [];
   return res;
 }
 
@@ -484,10 +505,219 @@ export async function openMigrationModal({
   });
 }
 
+const MINIMAL_JS_SOURCE_TEMPLATE = `// Yejian / Venera 最小标准 JS 扩展源模板（QuickJS 沙盒可直接导入测试）
+const source = {
+  id: 'demo.minimal.js',
+  name: '示例 JS 漫画源',
+  version: '1.0.0',
+  lang: 'zh-Hans',
+  baseUrl: 'https://example.com',
+
+  async getPopular(page = 1) {
+    return {
+      entries: [
+        {
+          key: 'demo-manga-1',
+          title: '示例作品 · 第一卷',
+          cover_url: '',
+          url: this.baseUrl + '/manga/demo-manga-1',
+        },
+      ],
+      has_next_page: false,
+    };
+  },
+
+  async search(query, page = 1) {
+    const q = String(query || '').trim();
+    if (!q) return this.getPopular(page);
+    return {
+      entries: [
+        {
+          key: 'demo-search-1',
+          title: '搜索命中：' + q,
+          cover_url: '',
+          url: this.baseUrl + '/search?q=' + encodeURIComponent(q),
+        },
+      ],
+      has_next_page: false,
+    };
+  },
+
+  async getMangaDetails(key) {
+    return {
+      key,
+      title: '示例作品',
+      authors: ['示例作者'],
+      description: '这是一个可直接导入页间 QuickJS 沙盒测试的最小标准 JS 源骨架。',
+      status: 'ongoing',
+      tags: ['示例'],
+    };
+  },
+
+  async getChapterList(mangaKey) {
+    return [
+      {
+        key: mangaKey + '/ch-1',
+        title: '第 1 话 · 序章',
+        chapter_number: 1,
+      },
+    ];
+  },
+
+  async getPageList(mangaKey, chapterKey) {
+    return [
+      {
+        index: 0,
+        url: this.baseUrl + '/pages/' + encodeURIComponent(chapterKey) + '/1.jpg',
+      },
+    ];
+  },
+};
+
+export default source;
+`;
+
+async function copyTextToClipboard(text) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // 降级到 textarea 方案
+    }
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.top = '-9999px';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } catch {
+    ok = false;
+  }
+  ta.remove();
+  return ok;
+}
+
+/**
+ * 三大漫画源生态快速上手与模板中心弹窗
+ */
+function openOnboardingGuideModal(onUpdated) {
+  openModal({
+    title: '三大生态接入指南',
+    wide: true,
+    bodyHtml: `
+      <div class="onboarding-guide">
+        <p class="onboarding-lead">页间原生支持三大漫画源生态，按需选择以下任意方式即可快速接入并开启全源并发搜索。</p>
+
+        <article class="onboarding-card">
+          <div class="onboarding-card-head">
+            <div class="onboarding-card-title-row">
+              <span class="onboarding-icon">${iconHtml('globe', 'icon-sm')}</span>
+              <h3 class="onboarding-card-title">1. Aidoku (.aix) 生态</h3>
+            </div>
+            <span class="badge badge-neutral">WASM / .aix</span>
+          </div>
+          <p class="onboarding-card-desc">
+            复制社区仓库的 <code class="onboarding-inline-code">index.min.json</code> 订阅地址（如
+            <code class="onboarding-inline-code">https://example.com/index.min.json</code>），在源管理中粘贴并点击「添加」，即可拉取仓库清单并一键安装所需 <code class="onboarding-inline-code">.aix</code> 扩展；也支持直接导入本地 <code class="onboarding-inline-code">.aix</code> 包。
+          </p>
+          <div class="onboarding-card-actions">
+            <button type="button" class="btn btn-secondary onboarding-action-btn" id="guide-jump-aidoku">
+              ${iconHtml('plus', 'icon-sm')}<span>去订阅 Aidoku 仓库</span>
+            </button>
+          </div>
+        </article>
+
+        <article class="onboarding-card">
+          <div class="onboarding-card-head">
+            <div class="onboarding-card-title-row">
+              <span class="onboarding-icon">${iconHtml('server', 'icon-sm')}</span>
+              <h3 class="onboarding-card-title">2. Mihon / Tachiyomi (Suwayomi) 生态</h3>
+            </div>
+            <span class="badge badge-neutral">局域网同步</span>
+          </div>
+          <p class="onboarding-card-desc">
+            在同一局域网内的电脑或 NAS 启动 Suwayomi 服务后，填入局域网地址（格式如
+            <code class="onboarding-inline-code">http://192.168.1.x:4567</code>），按需选择无认证 / Basic Auth / Bearer Token，即可自动同步全部 Mihon 扩展源。
+          </p>
+          <div class="onboarding-card-actions">
+            <button type="button" class="btn btn-primary onboarding-action-btn" id="guide-jump-suwayomi">
+              ${iconHtml('server', 'icon-sm')}<span>添加 Suwayomi 服务器</span>
+            </button>
+          </div>
+        </article>
+
+        <article class="onboarding-card">
+          <div class="onboarding-card-head">
+            <div class="onboarding-card-title-row">
+              <span class="onboarding-icon">${iconHtml('code', 'icon-sm')}</span>
+              <h3 class="onboarding-card-title">3. JS 扩展源生态（Venera / Mangayomi / Paperback）</h3>
+            </div>
+            <span class="badge badge-neutral">QuickJS 沙盒</span>
+          </div>
+          <p class="onboarding-card-desc">
+            内置安全 QuickJS 沙盒，支持订阅 JS 仓库或直接粘贴 <code class="onboarding-inline-code">.js</code> 源码导入。你可以先复制下方最小标准模板快速验证导入与搜索流程：
+          </p>
+          <pre class="onboarding-pre"><code>${esc(MINIMAL_JS_SOURCE_TEMPLATE.trim())}</code></pre>
+          <div class="onboarding-card-actions">
+            <button type="button" class="btn btn-primary onboarding-action-btn" id="guide-copy-js-tpl">
+              ${iconHtml('code', 'icon-sm')}<span>复制最小标准 JS 源模板</span>
+            </button>
+            <button type="button" class="btn btn-secondary onboarding-action-btn" id="guide-jump-js">
+              <span>去粘贴导入 JS 源</span>
+            </button>
+          </div>
+        </article>
+      </div>
+    `,
+    footerHtml: `
+      <button type="button" class="btn btn-secondary" data-modal-close>关闭</button>
+    `,
+    onMount: (panel, close) => {
+      panel.querySelector('#guide-jump-aidoku')?.addEventListener('click', () => {
+        close();
+        openManageSourcesDrawer(onUpdated, { focusId: 'aidoku-repo-url' });
+      });
+      panel.querySelector('#guide-jump-suwayomi')?.addEventListener('click', () => {
+        close();
+        openManageSourcesDrawer(onUpdated, { focusId: 'suw-url' });
+      });
+      panel.querySelector('#guide-jump-js')?.addEventListener('click', () => {
+        close();
+        openManageSourcesDrawer(onUpdated, { focusId: 'js-script-body' });
+      });
+      panel.querySelector('#guide-copy-js-tpl')?.addEventListener('click', async (ev) => {
+        const btn = ev.currentTarget;
+        const ok = await copyTextToClipboard(MINIMAL_JS_SOURCE_TEMPLATE);
+        if (ok) {
+          bridge.haptic('light');
+          showToast('已复制最小标准 JS 源模板，可前往源管理粘贴导入', 'success');
+          const span = btn.querySelector('span:last-child');
+          if (span) {
+            const orig = span.textContent;
+            span.textContent = '已复制到剪贴板';
+            setTimeout(() => {
+              span.textContent = orig;
+            }, 1800);
+          }
+        } else {
+          showToast('复制失败，请手动选中上方模板代码复制', 'error');
+        }
+      });
+    },
+  });
+}
+
 /**
  * 生态源管理抽屉（Aidoku 仓库 / Suwayomi 服务器与 Mihon 扩展 / JS 源与 JS 仓库）
  */
-function openManageSourcesDrawer(onUpdated) {
+function openManageSourcesDrawer(onUpdated, options = {}) {
   openModal({
     title: '管理三大漫画源生态',
     sheet: true,
@@ -594,10 +824,50 @@ function openManageSourcesDrawer(onUpdated) {
             </div>
             <button type="button" class="btn btn-primary btn-sm" id="import-js-btn">导入并启用 JS 源</button>
           </div>
+
+          <!-- 生态 4：OPDS 1.2 / 2.0 自建漫画书库（Komga / Kavita / LANraragi） -->
+          <div class="eco-section">
+            <h3 class="eco-section-title">4. 自建漫画库（OPDS 1.2 / OPDS-PSE / OPDS 2.0 · Komga / Kavita / LANraragi）</h3>
+            <div class="form-grid-2" style="margin-bottom:8px;">
+              <input id="opds-name" class="input" placeholder="名称，如：家里 Komga 漫画库" />
+              <input id="opds-url" class="input" type="url" placeholder="http://192.168.x.x:25600/opds/v1.2/catalog" />
+            </div>
+            <div class="form-grid-2" style="margin-bottom:8px;">
+              <input id="opds-user" class="input" placeholder="用户名（可选）" />
+              <input id="opds-pass" class="input" type="password" placeholder="密码或留空（可选）" />
+            </div>
+            <div class="field-group" style="margin-bottom:8px;">
+              <input id="opds-apikey" class="input" type="password" placeholder="API Key / Bearer Token（Komga/LANraragi 可选）" />
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" id="save-opds-btn">添加 OPDS / Komga 书库</button>
+
+            <div style="margin-top:12px;">
+              ${(store.opdsServers || []).length ? store.opdsServers.map((srv) => `
+                <div class="server-item">
+                  <div class="server-item-info">
+                    <div class="server-item-name">${esc(srv.name || srv.id)}</div>
+                    <div class="server-item-sub">${esc(srv.base_url)}</div>
+                  </div>
+                  <button type="button" class="btn btn-secondary btn-sm" data-opds-test="${esc(srv.id)}">测通</button>
+                  <button type="button" class="icon-btn" data-opds-del="${esc(srv.id)}" aria-label="删除 OPDS 书库">${iconHtml('trash', 'icon-sm')}</button>
+                </div>
+              `).join('') : '<p class="field-hint">尚未配置 OPDS / Komga / Kavita 自建书库。</p>'}
+            </div>
+          </div>
         `;
       };
 
       render();
+
+      if (options?.focusId) {
+        requestAnimationFrame(() => {
+          const targetEl = body.querySelector(`#${options.focusId}`);
+          if (targetEl) {
+            targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            targetEl.focus({ preventScroll: true });
+          }
+        });
+      }
 
       body.addEventListener('click', async (e) => {
         if (e.target.closest('#add-aidoku-repo')) {
@@ -838,6 +1108,37 @@ function openManageSourcesDrawer(onUpdated) {
             body.querySelector('#js-script-name').value = file.name;
             body.querySelector('#js-script-body').value = await file.text();
           }
+          return;
+        }
+        if (e.target.closest('#save-opds-btn')) {
+          const name = body.querySelector('#opds-name').value.trim() || 'OPDS 书库';
+          const base_url = body.querySelector('#opds-url').value.trim();
+          const username = body.querySelector('#opds-user').value.trim() || undefined;
+          const password = body.querySelector('#opds-pass').value.trim() || undefined;
+          const api_key = body.querySelector('#opds-apikey').value.trim() || undefined;
+          if (!base_url) return showToast('请输入 OPDS 目录地址', 'error');
+          await api.saveOpdsServer({ name, base_url, username, password, api_key });
+          await refreshSourcesData();
+          showToast('OPDS 自建书库已保存', 'success');
+          render();
+          onUpdated();
+          return;
+        }
+        const testOpds = e.target.closest('[data-opds-test]');
+        if (testOpds) {
+          const id = testOpds.getAttribute('data-opds-test');
+          const r = await api.testOpdsServer(id);
+          showToast(r?.catalog_title ? `连接成功：${r.catalog_title}（${r.entry_count ?? 0} 条目）` : 'OPDS 书库连通性正常', 'success');
+          return;
+        }
+        const delOpds = e.target.closest('[data-opds-del]');
+        if (delOpds) {
+          const id = delOpds.getAttribute('data-opds-del');
+          await api.deleteOpdsServer(id);
+          await refreshSourcesData();
+          showToast('已移除 OPDS 书库', 'info');
+          render();
+          onUpdated();
           return;
         }
         if (e.target.closest('#import-js-btn')) {
@@ -1389,16 +1690,21 @@ export async function renderDiscoverView(container, actions, { skipFetch = false
     ['aidoku_wasm', `Aidoku (.aix)`],
     ['suwayomi_mihon', `Mihon (Suwayomi)`],
     ['js_extension', `JS 扩展源`],
+    ['opds_server', `OPDS / Komga`],
   ];
+  const savedSearches = loadSavedSearches();
 
   container.innerHTML = `
     <section class="discover-view">
       <header class="page-header">
         <div class="page-title-group">
           <h1 class="page-title">探索</h1>
-          <p class="page-subtitle">三大漫画源生态统一中心 · Aidoku / Mihon (Suwayomi) / JS 扩展源</p>
+          <p class="page-subtitle">四大漫画源生态统一中心 · Aidoku / Mihon (Suwayomi) / JS 扩展源 / OPDS (Komga·Kavita)</p>
         </div>
         <div class="page-actions">
+          <button type="button" class="btn btn-secondary discover-guide-btn" data-action="open-onboarding-guide">
+            ${iconHtml('info', 'icon-sm')}<span>生态接入指南</span>
+          </button>
           <button type="button" class="btn btn-primary" data-action="manage-sources">
             ${iconHtml('plus', 'icon-sm')}<span>源与仓库管理</span>
           </button>
@@ -1410,11 +1716,23 @@ export async function renderDiscoverView(container, actions, { skipFetch = false
           <label class="search-field" aria-label="全源并发搜索">
             ${iconHtml('search', 'icon-sm')}
             <input id="global-search-input" type="search" value="${esc(viewState.query)}"
-                   placeholder="输入漫画名，跨三大生态并发搜索…" autocomplete="off" />
+                   placeholder="输入漫画名，跨四大生态并发搜索…" autocomplete="off" />
             ${viewState.query ? `<button type="button" class="search-clear" data-action="clear-global-search" aria-label="清空">${iconHtml('close', 'icon-sm')}</button>` : ''}
           </label>
+          ${viewState.query ? `<button type="button" class="btn btn-secondary" data-action="save-search-query" title="收藏此搜索词以便一键复用">收藏搜索</button>` : ''}
           <button type="button" class="btn btn-primary" data-action="run-global-search">并发搜书</button>
         </div>
+        ${savedSearches.length ? `
+          <div class="saved-searches-row" aria-label="收藏搜索">
+            <span class="text-muted" style="font-size:12px;">收藏搜索：</span>
+            ${savedSearches.map((sq) => `
+              <span class="saved-search-chip" data-run-saved-search="${esc(sq)}">
+                <span>${esc(sq)}</span>
+                <button type="button" class="saved-search-del" data-del-saved-search="${esc(sq)}" aria-label="移除收藏搜索 ${esc(sq)}">×</button>
+              </span>
+            `).join('')}
+          </div>
+        ` : ''}
 
         <div class="chip-row eco-tabs" role="tablist" aria-label="生态筛选">
           ${ecoTabs.map(([id, label]) => `
@@ -1720,10 +2038,37 @@ export async function renderDiscoverView(container, actions, { skipFetch = false
       return;
     }
 
+    const delSavedBtn = e.target.closest('[data-del-saved-search]');
+    if (delSavedBtn) {
+      e.stopPropagation();
+      const target = delSavedBtn.getAttribute('data-del-saved-search');
+      saveSavedSearches(loadSavedSearches().filter((x) => x !== target));
+      renderDiscoverView(container, actions, { skipFetch: true });
+      return;
+    }
+    const runSavedChip = e.target.closest('[data-run-saved-search]');
+    if (runSavedChip) {
+      const sq = runSavedChip.getAttribute('data-run-saved-search') || '';
+      executeGlobalSearch(sq);
+      return;
+    }
+
     const actBtn = e.target.closest('[data-action]');
     if (!actBtn) return;
     const act = actBtn.getAttribute('data-action');
-    if (act === 'manage-sources') {
+    if (act === 'save-search-query') {
+      const q = (container.querySelector('#global-search-input')?.value || viewState.query || '').trim();
+      if (q) {
+        saveSavedSearches([q, ...loadSavedSearches()]);
+        bridge.haptic('light');
+        showToast(`已收藏搜索「${q}」`, 'success', 1500);
+        renderDiscoverView(container, actions, { skipFetch: true });
+      }
+      return;
+    }
+    if (act === 'open-onboarding-guide') {
+      openOnboardingGuideModal(() => renderDiscoverView(container, actions, { skipFetch: true }));
+    } else if (act === 'manage-sources') {
       openManageSourcesDrawer(() => renderDiscoverView(container, actions, { skipFetch: true }));
     } else if (act === 'run-global-search') {
       executeGlobalSearch(container.querySelector('#global-search-input')?.value || '');

@@ -387,16 +387,18 @@ export async function renderDetailView(container, actions, bookId) {
           </div>
 
           <div class="detail-archive-slot" id="detail-archive-slot"></div>
+          <div id="detail-comicinfo-slot"></div>
 
           <div class="detail-section-title">
-            <span>章节与卷册（${chapters.length}）</span>
+            <span>章节与卷册（<span id="detail-chapter-count">${chapters.length}</span>）</span>
             <div class="page-actions">
               <button type="button" class="btn btn-ghost btn-sm" data-action="mark-all-read">标已读</button>
               <button type="button" class="btn btn-ghost btn-sm" data-action="mark-all-unread">标未读</button>
             </div>
           </div>
 
-          <div class="chapter-list">
+          <div id="detail-scanlator-bar-slot"></div>
+          <div class="chapter-list" id="detail-chapter-list">
             ${chapters.map((ch, idx) => {
               const targetBookId = ch.book_id || book.id;
               const isRead = Boolean(ch.completed) && !ch.explicitly_unread;
@@ -591,4 +593,165 @@ export async function renderDetailView(container, actions, bookId) {
       });
     }
   };
+
+  // v7.0-A: 封面主色微光氛围（32x32 离屏采样，饱和度钳制 <=42%，绝不破坏 Apple Books 静谧）
+  const detailSection = container.querySelector('.detail-view');
+  const coverImg = container.querySelector('.detail-cover-box img');
+  const extractCoverAccent = () => {
+    if (!detailSection || !coverImg || !coverImg.complete || coverImg.naturalWidth < 8) return;
+    try {
+      const c = document.createElement('canvas');
+      c.width = 32;
+      c.height = 32;
+      const ctx2d = c.getContext('2d', { willReadFrequently: true });
+      if (!ctx2d) return;
+      ctx2d.drawImage(coverImg, 0, 0, 32, 32);
+      const data = ctx2d.getImageData(0, 0, 32, 32).data;
+      let rSum = 0; let gSum = 0; let bSum = 0; let wSum = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        const r = data[i]; const g = data[i + 1]; const b = data[i + 2];
+        const max = Math.max(r, g, b); const min = Math.min(r, g, b);
+        const sat = max === 0 ? 0 : (max - min) / max;
+        const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        if (lum < 25 || lum > 235) continue;
+        const weight = 0.25 + sat * 1.4;
+        rSum += r * weight; gSum += g * weight; bSum += b * weight; wSum += weight;
+      }
+      if (wSum > 0) {
+        // 混合中性暖灰抑制过高饱和度，保证克制耐看
+        const mix = (v) => Math.round(v * 0.68 + 128 * 0.32);
+        const rr = mix(rSum / wSum);
+        const gg = mix(gSum / wSum);
+        const bb = mix(bSum / wSum);
+        detailSection.style.setProperty('--detail-accent-rgb', `${rr}, ${gg}, ${bb}`);
+        detailSection.classList.add('has-cover-accent');
+      }
+    } catch {
+      // ignore tainted cross-origin cover
+    }
+  };
+  if (coverImg?.complete && coverImg.naturalWidth > 0) extractCoverAccent();
+  else coverImg?.addEventListener('load', extractCoverAccent, { once: true });
+
+  // v7.0-B: 异步拉取本地归档 ComicInfo.xml 元数据与卷内书签目录（Komga/Kavita/Mihon 规范）
+  api.getComicInfo(book.id).then((ci) => {
+    const slot = container.querySelector('#detail-comicinfo-slot');
+    if (!slot || !ci?.available || !ci.comic_info) return;
+    const info = ci.comic_info;
+    const metaBits = [];
+    if (info.localized_series || info.series) metaBits.push(`系列：${info.localized_series || info.series}`);
+    if (info.writer) metaBits.push(`编剧：${info.writer}`);
+    if (info.penciller && info.penciller !== info.writer) metaBits.push(`作画：${info.penciller}`);
+    if (info.year) metaBits.push(`年份：${info.year}`);
+    if (info.format) metaBits.push(`装帧：${info.format}`);
+    if (ci.inferred_direction) {
+      const dirMap = { rtl: '日漫从右向左', ltr: '美漫从左向右', webtoon: '长条漫' };
+      metaBits.push(`推荐方向：${dirMap[ci.inferred_direction] || ci.inferred_direction}`);
+    }
+    const tocList = Array.isArray(ci.toc_bookmarks) ? ci.toc_bookmarks : [];
+    const ciTags = [...(info.genre || []), ...(info.tags || [])].slice(0, 10);
+
+    slot.innerHTML = `
+      <div class="comicinfo-card" id="detail-comicinfo-card">
+        <div class="comicinfo-head">
+          <span class="comicinfo-title">ComicInfo.xml 元数据档案</span>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            ${ci.is_oneshot ? '<span class="badge badge-amber">短篇 One-Shot</span>' : ''}
+            ${ci.double_page_indices?.length ? `<span class="badge badge-neutral">含 ${ci.double_page_indices.length} 处标注跨页</span>` : ''}
+          </div>
+        </div>
+        ${metaBits.length ? `<div class="comicinfo-meta-grid">${metaBits.map((m) => `<span>${esc(m)}</span>`).join('')}</div>` : ''}
+        ${info.summary && !book.description ? `<p class="detail-desc" style="margin:0;font-size:13px;">${esc(info.summary)}</p>` : ''}
+        ${ciTags.length ? `<div class="chip-row">${ciTags.map((t) => `<span class="badge badge-neutral">${esc(t)}</span>`).join('')}</div>` : ''}
+        ${tocList.length ? `
+          <div>
+            <div style="font-size:11px;color:var(--ink-3);margin-bottom:6px;">卷内目录（点选直达对应页）</div>
+            <div class="comicinfo-toc-list">
+              ${tocList.map((item) => `
+                <button type="button" class="btn btn-secondary btn-sm" data-ci-jump-page="${Number(item.page) || 0}">
+                  <span>${esc(item.title)} · P${(Number(item.page) || 0) + 1}</span>
+                </button>
+              `).join('')}
+            </div>
+          </div>
+        ` : ''}
+      </div>
+    `;
+    slot.querySelectorAll('[data-ci-jump-page]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        bridge.haptic('light');
+        actions.openReader({
+          bookId: book.id,
+          title: book.title,
+          startPage: Number(btn.dataset.ciJumpPage) || 0,
+        });
+      });
+    });
+  }).catch(() => {});
+
+  // v7.0-C: 汉化组筛选与同话重复章节自动折叠（Mihon / Komikku / Yōkai）
+  const scanlators = [...new Set(chapters.map((c) => String(c.scanlator || '').trim()).filter(Boolean))];
+  const chNums = chapters.map((c) => c.chapter_number).filter((n) => n !== null && n !== undefined && Number(n) >= 0);
+  const hasDupChapters = new Set(chNums).size < chNums.length;
+  if (scanlators.length > 1 || hasDupChapters) {
+    const prefKey = `yejian_scanlator_pref_${workId}`;
+    let pref = { preferred: '', skipDuplicates: true };
+    try {
+      const saved = JSON.parse(localStorage.getItem(prefKey) || 'null');
+      if (saved && typeof saved === 'object') pref = { ...pref, ...saved };
+    } catch { /* ignore */ }
+
+    const barSlot = container.querySelector('#detail-scanlator-bar-slot');
+    const listEl = container.querySelector('#detail-chapter-list');
+    const countEl = container.querySelector('#detail-chapter-count');
+
+    const applyScanlatorFilter = () => {
+      try { localStorage.setItem(prefKey, JSON.stringify(pref)); } catch { /* ignore */ }
+      const seenNums = new Set();
+      let visibleCount = 0;
+      const rows = listEl?.querySelectorAll('.chapter-row') || [];
+      chapters.forEach((ch, idx) => {
+        const row = rows[idx];
+        if (!row) return;
+        const sc = String(ch.scanlator || '').trim();
+        let hide = false;
+        if (pref.preferred && sc && sc !== pref.preferred) hide = true;
+        if (!hide && pref.skipDuplicates && ch.chapter_number != null && Number(ch.chapter_number) >= 0) {
+          const numKey = String(ch.chapter_number);
+          if (seenNums.has(numKey)) hide = true;
+          else seenNums.add(numKey);
+        }
+        row.hidden = hide;
+        if (!hide) visibleCount += 1;
+      });
+      if (countEl) countEl.textContent = String(visibleCount);
+    };
+
+    if (barSlot) {
+      barSlot.innerHTML = `
+        <div class="scanlator-filter-bar">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="text-muted">汉化组筛选：</span>
+            <select id="detail-scanlator-select" class="select" style="min-height:32px;padding:4px 10px;width:auto;">
+              <option value="">全部汉化组（${scanlators.length}）</option>
+              ${scanlators.map((s) => `<option value="${esc(s)}" ${pref.preferred === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}
+            </select>
+          </div>
+          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+            <input type="checkbox" id="detail-skip-dup-chk" ${pref.skipDuplicates ? 'checked' : ''} />
+            <span>自动跳过同话重复章</span>
+          </label>
+        </div>
+      `;
+      barSlot.querySelector('#detail-scanlator-select')?.addEventListener('change', (e) => {
+        pref.preferred = e.target.value;
+        applyScanlatorFilter();
+      });
+      barSlot.querySelector('#detail-skip-dup-chk')?.addEventListener('change', (e) => {
+        pref.skipDuplicates = e.target.checked;
+        applyScanlatorFilter();
+      });
+      applyScanlatorFilter();
+    }
+  }
 }

@@ -13,6 +13,7 @@ import { iconHtml } from '../icons.js';
 import {
   store,
   updateAppSettings,
+  setGlobalIncognito,
   openModal,
   showToast,
   esc,
@@ -395,6 +396,15 @@ export async function renderSettingsView(container, actions) {
         </div>
       </header>
 
+      <div class="settings-search-wrap">
+        <label class="search-field" aria-label="即时搜索设置项">
+          ${iconHtml('search', 'icon-sm')}
+          <input id="settings-search-input" type="search" placeholder="搜索设置项（如：无痕、翻译、缓存、备份、追踪、主题…）" autocomplete="off" />
+          <button type="button" class="search-clear" id="settings-search-clear" aria-label="清空搜索" hidden>${iconHtml('close', 'icon-sm')}</button>
+        </label>
+        <div id="settings-search-empty" class="text-muted" style="font-size:12px;margin-top:6px;" hidden>未找到匹配的设置项，换个关键词试试。</div>
+      </div>
+
       <div class="settings-stack">
         <!-- 1. 外观与护眼主题 -->
         <section class="settings-group">
@@ -421,6 +431,17 @@ export async function renderSettingsView(container, actions) {
             </div>
             <label class="switch">
               <input type="checkbox" id="set-night-override" ${appCfg.night_override ? 'checked' : ''} />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-copy">
+              <div class="settings-row-title">全局无痕阅读模式</div>
+              <div class="settings-row-sub">开启后后端完全拦截翻页进度、阅读历史与心流统计写入（⌘K 也可随时一键切换）</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="set-incognito-toggle" ${store.incognito ? 'checked' : ''} />
               <span class="switch-track"></span>
             </label>
           </div>
@@ -738,6 +759,59 @@ export async function renderSettingsView(container, actions) {
   container.querySelector('#set-night-override')?.addEventListener('change', async (e) => {
     await updateAppSettings({ night_override: e.target.checked });
     bridge.haptic('light');
+  });
+
+  container.querySelector('#set-incognito-toggle')?.addEventListener('change', async (e) => {
+    const next = await setGlobalIncognito(e.target.checked);
+    bridge.haptic('light');
+    showToast(next ? '已开启全局无痕阅读模式' : '已关闭全局无痕阅读模式', 'info', 1800);
+  });
+
+  // v7.0 设置页即时搜索过滤（OpenComic v2.0.1 风格）
+  const setSearchInput = container.querySelector('#settings-search-input');
+  const setSearchClear = container.querySelector('#settings-search-clear');
+  const setSearchEmpty = container.querySelector('#settings-search-empty');
+  const applySettingsSearch = (rawQuery) => {
+    const q = String(rawQuery || '').trim().toLowerCase();
+    if (setSearchClear) setSearchClear.hidden = !q;
+    const groups = container.querySelectorAll('.settings-group');
+    let visibleGroups = 0;
+    groups.forEach((group) => {
+      if (!q) {
+        group.hidden = false;
+        group.querySelectorAll('.settings-row').forEach((row) => { row.hidden = false; });
+        visibleGroups += 1;
+        return;
+      }
+      const headText = (group.querySelector('.settings-group-head')?.textContent || '').toLowerCase();
+      const rows = group.querySelectorAll('.settings-row');
+      let anyRowMatch = false;
+      rows.forEach((row) => {
+        const match = headText.includes(q) || (row.textContent || '').toLowerCase().includes(q);
+        row.hidden = !match;
+        if (match) anyRowMatch = true;
+      });
+      const groupMatch = headText.includes(q) || anyRowMatch || (rows.length === 0 && (group.textContent || '').toLowerCase().includes(q));
+      group.hidden = !groupMatch;
+      if (groupMatch) visibleGroups += 1;
+    });
+    if (setSearchEmpty) setSearchEmpty.hidden = !q || visibleGroups > 0;
+  };
+  let setSearchComposing = false;
+  setSearchInput?.addEventListener('compositionstart', () => { setSearchComposing = true; });
+  setSearchInput?.addEventListener('compositionend', (e) => {
+    setSearchComposing = false;
+    applySettingsSearch(e.target.value);
+  });
+  setSearchInput?.addEventListener('input', (e) => {
+    if (!setSearchComposing) applySettingsSearch(e.target.value);
+  });
+  setSearchClear?.addEventListener('click', () => {
+    if (setSearchInput) {
+      setSearchInput.value = '';
+      setSearchInput.focus();
+    }
+    applySettingsSearch('');
   });
 
   container.querySelectorAll('#set-def-tr-mode [data-mode]').forEach((btn) => {

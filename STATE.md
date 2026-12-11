@@ -83,6 +83,18 @@
   - **后端跨生态去重引擎（`dedup-engine`）**：新建 `crates/source-engine/src/dedup.rs`，实现标题归一化 `normalize_manga_title`（剥离 `[完整版]`/`(全彩)`/`【汉化】` 等括号标注与卷话后缀、全角转半角、去标点空白）与 `group_global_search_duplicates`（将 Aidoku / Mihon(Suwayomi) / JS 三生态同名作品聚合并按 `source_count` 降序排列）；`POST /api/sources/search/global` 向后兼容新增 `dedup_groups` 与 `duplicate_group_count`。
   - **前端跨源聚合与书库查重（`dedup-ui`）**：探索页全源搜索新增「发现 N 组跨源重复作品」徽章与「跨源聚合 / 按源平铺」切换胶囊，聚合卡片展示多生态来源徽章并一键展开直达任意源详情；书库顶部自动检测重复同名副本（排除私密书房与不同卷号），提供「发现 N 组重复」弹窗与一键软删多余副本。
   - **独立证伪证据（`falsifier`，一次 `PASS`，0 P0 / 0 P1 / 0 P2）**：24/24 JS `node --check` 0 失败；全量离线 Rust 单测 **193 passed / 0 failed / 3 ignored**（EXIT=0，含 4 项新增 `dedup::` 单测）；`yejian-desktop` 重建 EXIT=0；Chrome CDP 三套 iPad 视口 0 水平溢出、0 `console.error`、0 `pageerror`、0 失败请求；实测同名 CBZ 查重与全源搜索 `dedup_groups` 全部通过。报告：`C:\Users\28198\.gemini\antigravity\brain\6e0e8b64-7dd0-4f43-b91a-09f7bde804ba\scratch\falsifier-v68\REPORT.md`。
+- ✅ **v6.9 + v7.0 · 全品类 25+ 竞品深度拆解与终极精华大融合（2026-12-11，独立证伪一次 `PASS`）**
+  - **竞品拆解与取舍裁决**：覆盖 25+ 款 2025–2026 同类产品（Panels / Chunky / Apple Books / Aidoku / Tachimanga / Paperback / Suwatte / YACReader / Kindle / MANGA Plus / Piccoma / 哔哩哔哩漫画 / Mihon / SY / Yōkai / Komikku / Kotatsu / Komga / Kavita / LANraragi / NeeView / OpenComic / BandiView / Torii / MangaLens / BallonsTranslator / Mokuro），明确 14 项吸收升级与 10 条坚决拒绝红线，完整归档于 `reports/2026-12-11-competitor-teardown-and-roadmap.md`。
+  - **v6.9 收口**：修复 `updates.js` 语法闭合缺陷并完成全局阅读历史时间线（`library-history.js`）、名场面剪藏画廊（`library-moments.js`）、阅读器左侧边缘无级调光（`reader-focus.js`）及三大生态接入指南。
+  - **v7.0 后端核心升级（零新增 Cargo 依赖）**：
+    1. **完整 `ComicInfo.xml` 元数据引擎**（`crates/reader-core/src/comicinfo.rs` + `GET /api/reader/:book_id/comicinfo`）：支持 CBZ/ZIP/CBT/TAR/文件夹，提取作者/简介/标签/自动方向推断（RTL/LTR/条漫）/One-Shot/`<Pages>` 真封面、宽跨页标注与卷内书签目录。
+    2. **第四大生态 OPDS 1.2 / OPDS-PSE / OPDS 2.0 自建书库**（`crates/source-engine/src/unified/opds.rs` + `/api/sources/opds/servers*`）：支持直连 Komga / Kavita / LANraragi / Calibre（含 Basic/Bearer/API-Key 鉴权与按页直读流）。
+    3. **全栈全局无痕阅读模式**（`AppState.incognito` + `GET/POST /api/system/incognito` + `PUT /api/reader/:book_id/progress` 服务端真拦截写入 + SSE 广播）。
+  - **v7.0 阅读器光学与 AI 翻译 / 书库全栈升级**：
+    - 新建 `reader-ambient.js`：Komikku 8点+4列页缘环境色自适应（含上下渐变与 OLED 柔化钳制）、竖屏/分屏宽跨页零额外内存虚拟拆页、零内存 SVG Unsharp Mask 高清线稿锐化 + 3 套光学预设、自动隐藏进度条缩略图预览与书签/目录刻度；同步落地双页中缝折痕阴影/间距、翻页自动隐藏 HUD、禁用双击缩放（0ms 瞬发单点翻页）、条漫居中宽度与 0px 无白缝模式（严守 E21）及自动阅读 10/20/30 分钟睡前定时关闭。
+    - 升级 `translate-overlay.js` / `translate-layout.js`：180ms 气泡长按与 `Space` 键 0ms X 光透视原图、SFX 拟声词三态控制（浮签不遮画/覆写/隐藏）、实时字号微调（80%–140%）与喊叫/耳语情绪排版、零配置 **Mokuro 划词学习模式**（透明可选中原文层）、以及批量预译前 Token 与参考费用预估确认卡。
+    - 升级 `detail.js` / `discover.js` / `settings.js` / `command-palette.js`：详情页封面主色微光氛围 + `ComicInfo.xml` 档案与卷内目录跳转 + 汉化组过滤与自动跳过同话重复章；探索页 OPDS 第四生态与收藏搜索胶囊；设置页实时搜索过滤与无痕开关；顶栏静谧无痕细条与 `⌘K` 一键切换。
+  - **独立证伪证据（`evaluator`，一次 `PASS`，0 P0 / 0 P1 / 2 非阻塞 P2 观察）**：28/28 JS `node --check` EXIT=0；全量离线 Rust 4-crate 单测 **197 passed / 0 failed / 3 ignored**（EXIT=0）；`yejian-desktop.exe` 重建 EXIT=0；真实 `yejian-desktop.exe` + 含 `ComicInfo.xml` 与 1600×900 宽跨页真 CBZ + 本地 Mock OPDS 1.2/PSE 服务器 + Headless Chrome CDP 三套 iPad 视口（`820×1180` / `1180×820` / `375×1180`）端到端 **41 / 41 PASS**，0 `console.error`、0 `pageerror`、0 失败 HTTP、7 视图 × 3 视口全零水平溢出。报告：`reports/2026-12-11-v70-falsifier-report.md`。
 - ⏳ **待核实 / 待用户授权项**
   - **待核实**：GitHub Actions `ipad-sim.yml` iPad 模拟器真跑 `YejianUITests/IPadRotationTests.swift`，以及 **iPad Air 5 真机**安装/触控手势/原生分享与文件选择面板实测。macOS 真机目标编译链接已由下述 IPA 构建验证。
   - **已获打包授权（2026-12-08 09:02 +08:00）**：用户确认推送 `work/v6-books-reader` 至公开仓库并触发云端 macOS IPA 构建；不推主线、不改写历史。

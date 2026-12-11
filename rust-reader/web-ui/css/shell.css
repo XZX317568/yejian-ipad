@@ -577,3 +577,141 @@
     transition: none;
   }
 }
+
+/* ==========================================================================
+   v7.0 全局无痕阅读顶栏细条（Aidoku v0.8 风格，克制不挡内容）
+   ========================================================================== */
+.incognito-banner {
+  position: fixed;
+  top: calc(8px + var(--safe-top));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: calc(var(--z-modal) - 5);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100vw - 24px);
+  padding: 5px 12px;
+  border-radius: var(--r-pill);
+  background: var(--glass-thick);
+  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--shadow-sm);
+  font-size: 12px;
+  color: var(--ink);
+}
+.incognito-banner-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+.incognito-banner-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.incognito-banner-exit {
+  border: none;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: var(--r-pill);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.detail-view.has-cover-accent {
+  background: radial-gradient(
+    ellipse 72% 280px at 26% 64px,
+    rgba(var(--detail-accent-rgb, 170, 94, 24), 0.11) 0%,
+    rgba(var(--detail-accent-rgb, 170, 94, 24), 0) 76%
+  );
+  border-radius: var(--r-xl);
+}
+.comicinfo-card {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: var(--r-lg);
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-subtle, var(--sep));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.comicinfo-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.comicinfo-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink-2);
+}
+.comicinfo-meta-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.comicinfo-toc-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.scanlator-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  padding: 8px 12px;
+  border-radius: var(--r-md);
+  background: var(--bg-secondary);
+  font-size: 12px;
+}
+.settings-search-wrap {
+  margin-bottom: 14px;
+}
+.saved-searches-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: -4px 0 12px;
+}
+.saved-search-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 4px 10px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--border-subtle, var(--sep));
+  background: var(--bg-secondary);
+  color: var(--ink-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+.saved-search-chip:hover {
+  border-color: var(--accent);
+  color: var(--ink);
+}
+.saved-search-del {
+  border: none;
+  background: transparent;
+  color: var(--ink-3);
+  font-size: 13px;
+  line-height: 1;
+  padding: 0 2px;
+  cursor: pointer;
+}
+

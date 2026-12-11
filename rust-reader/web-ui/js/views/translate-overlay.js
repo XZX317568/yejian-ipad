@@ -272,13 +272,34 @@ export async function openGlossaryDrawer(workId, workTitle = '', { suggestedEntr
  * 创建绑定于当前阅读器会话的 AI 翻译叠层控制器
  */
 export function createTranslateController(ctx) {
-  const validModes = ['original', 'translated', 'bilingual'];
+  const SFX_MODE_KEY = 'yejian_translate_sfx_mode_v1';
+  const FONT_SCALE_KEY = 'yejian_translate_font_scale_v1';
+
+  const loadSfxMode = () => {
+    try {
+      const v = window.localStorage?.getItem(SFX_MODE_KEY);
+      return ['floating', 'overlay', 'hidden'].includes(v) ? v : 'floating';
+    } catch { return 'floating'; }
+  };
+  const loadFontScale = () => {
+    try {
+      const n = Number(window.localStorage?.getItem(FONT_SCALE_KEY));
+      if (Number.isFinite(n) && n >= 0.8 && n <= 1.4) return Math.round(n * 10) / 10;
+    } catch { /* ignore */ }
+    return 1.0;
+  };
+
+  const validModes = ['original', 'translated', 'bilingual', 'study'];
   const defaultMode = validModes.includes(store.appSettings.default_translate_mode)
     ? store.appSettings.default_translate_mode
     : 'original';
 
   const state = {
     mode: defaultMode,
+    sfxMode: loadSfxMode(),     // 'floating' | 'overlay' | 'hidden'
+    fontScale: loadFontScale(), // 0.8 .. 1.4
+    xrayActive: false,
+    batchConfirmOpen: false,
     cache: new Map(),           // pageIndex -> PageTranslationResult
     inflight: new Map(),        // pageIndex -> Promise
     lastFgAt: new Map(),        // pageIndex -> timestamp of latest foreground response
@@ -665,7 +686,7 @@ export function createTranslateController(ctx) {
     }
   }
 
-  function startChapterPrefetch(startPage = 0) {
+  function startChapterPrefetch(startPage = 0, { maxCount = 0 } = {}) {
     if (state.destroyed) return;
     const total = ctx.getTotalPages?.() || 0;
     if (total <= 0) {
@@ -677,7 +698,10 @@ export function createTranslateController(ctx) {
     const ordered = [];
     for (let i = safeStart; i < total; i += 1) ordered.push(i);
     for (let i = 0; i < safeStart; i += 1) ordered.push(i);
-    const pending = ordered.filter((p) => !state.cache.has(p));
+    let pending = ordered.filter((p) => !state.cache.has(p));
+    if (maxCount > 0 && pending.length > maxCount) {
+      pending = pending.slice(0, maxCount);
+    }
 
     syncBatchCounts();
     if (pending.length === 0) {
@@ -774,12 +798,103 @@ export function createTranslateController(ctx) {
     }
   }
 
+  function setXrayPeeking(active) {
+    const next = Boolean(active) && (state.mode === 'translated' || state.mode === 'bilingual');
+    if (state.xrayActive === next) return;
+    state.xrayActive = next;
+    const root = document.getElementById('reader-root');
+    if (!root) return;
+    root.querySelectorAll('.translate-overlay-layer').forEach((layer) => {
+      layer.classList.toggle('is-xray-peeking', next);
+    });
+    let pill = root.querySelector('.translate-xray-pill');
+    if (next) {
+      if (!pill) {
+        pill = document.createElement('div');
+        pill.className = 'translate-xray-pill';
+        pill.setAttribute('aria-live', 'polite');
+        pill.textContent = '透视原图 · 松手恢复译文';
+        root.appendChild(pill);
+      }
+      pill.classList.add('is-visible');
+    } else if (pill) {
+      pill.classList.remove('is-visible');
+    }
+  }
+
+  let xraySpaceKeyDown = null;
+  let xraySpaceKeyUp = null;
+  let xrayBlurHandler = null;
+  function ensureXrayKeyboardBindings() {
+    if (xraySpaceKeyDown || typeof window === 'undefined') return;
+    xraySpaceKeyDown = (e) => {
+      if (state.destroyed || e.code !== 'Space' || e.repeat) return;
+      const tag = e.target?.tagName?.toLowerCase() || '';
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target?.isContentEditable) return;
+      if (state.mode !== 'translated' && state.mode !== 'bilingual') return;
+      e.preventDefault();
+      setXrayPeeking(true);
+    };
+    xraySpaceKeyUp = (e) => {
+      if (e.code === 'Space' && state.xrayActive) {
+        e.preventDefault();
+        setXrayPeeking(false);
+      }
+    };
+    xrayBlurHandler = () => {
+      if (state.xrayActive) setXrayPeeking(false);
+    };
+    window.addEventListener('keydown', xraySpaceKeyDown);
+    window.addEventListener('keyup', xraySpaceKeyUp);
+    window.addEventListener('blur', xrayBlurHandler);
+  }
+  ensureXrayKeyboardBindings();
+
+  function setSfxMode(next) {
+    if (!['floating', 'overlay', 'hidden'].includes(next)) return;
+    state.sfxMode = next;
+    try { window.localStorage?.setItem(SFX_MODE_KEY, next); } catch { /* ignore */ }
+    ctx.onReRenderOverlays?.();
+  }
+
+  function setFontScale(next) {
+    const clamped = Math.max(0.8, Math.min(1.4, Math.round((Number(next) || 1.0) * 10) / 10));
+    state.fontScale = clamped;
+    try { window.localStorage?.setItem(FONT_SCALE_KEY, String(clamped)); } catch { /* ignore */ }
+    ctx.onReRenderOverlays?.();
+  }
+
+  function estimateBatchCostInfo(pendingCount) {
+    const model = String(store.translateConfig?.model || 'gemini-2.5-flash').toLowerCase();
+    const inTokens = pendingCount * 1750;
+    const outTokens = pendingCount * 420;
+    let usdPerPage = null;
+    if (model.includes('flash')) usdPerPage = 0.00055;
+    else if (model.includes('gemini') && model.includes('pro')) usdPerPage = 0.0042;
+    else if (model.includes('4o-mini') || model.includes('gpt-4.1-mini') || model.includes('haiku')) usdPerPage = 0.00045;
+    else if (model.includes('gpt-4o') || model.includes('sonnet')) usdPerPage = 0.0058;
+    const estUsd = usdPerPage !== null ? pendingCount * usdPerPage : null;
+    return {
+      model: store.translateConfig?.model || '默认视觉模型',
+      inTokens,
+      outTokens,
+      costText: estUsd !== null
+        ? (estUsd < 0.01 ? '约 < $0.01' : `约 $${estUsd.toFixed(3)}`)
+        : '按自定义模型费率计费',
+    };
+  }
+
   function cycleMode() {
-    const order = ['original', 'translated', 'bilingual'];
+    const order = ['original', 'translated', 'bilingual', 'study'];
     const next = order[(order.indexOf(state.mode) + 1) % order.length];
     setMode(next);
-    const labelMap = { original: '原图模式', translated: '译文叠层模式', bilingual: '双语对照模式' };
-    showToast(labelMap[next], 'info', 1400);
+    const labelMap = {
+      original: '原图模式',
+      translated: '译文叠层模式',
+      bilingual: '双语对照模式',
+      study: '划词学习模式（原图可选中查词）',
+    };
+    showToast(labelMap[next], 'info', 1500);
   }
 
   function collectPrevSummaries(pageIndex) {
@@ -1541,6 +1656,8 @@ export function createTranslateController(ctx) {
     layer.className = [
       'translate-overlay-layer',
       state.mode === 'bilingual' ? 'mode-bilingual' : '',
+      state.mode === 'study' ? 'mode-study' : '',
+      state.xrayActive ? 'is-xray-peeking' : '',
       shouldFadeIn ? 'is-entering' : '',
     ].filter(Boolean).join(' ');
 
@@ -1560,7 +1677,15 @@ export function createTranslateController(ctx) {
       const widthPct = (xmax - xmin) / 10;
 
       const visual = resolveBubbleVisualMeta(b);
-      const isVertical = visual.renderStyle === 'floating_note'
+      const isSfx = visual.kind === 'sfx';
+      if (isSfx && state.sfxMode === 'hidden' && state.mode !== 'study') {
+        return;
+      }
+      const effectiveRenderStyle = (isSfx && state.sfxMode === 'floating' && !visual.keepOriginal)
+        ? 'floating_note'
+        : visual.renderStyle;
+
+      const isVertical = effectiveRenderStyle === 'floating_note'
         ? false
         : (
           b.direction === 'vertical'
@@ -1571,19 +1696,27 @@ export function createTranslateController(ctx) {
         && String(state.selected.bubbleId) === String(b.id);
 
       const kindCls = b.kind ? `kind-${String(b.kind).replace(/[^a-z0-9_-]/gi, '')}` : '';
-      const styleCls = `style-${visual.renderStyle}`;
-      const shapeCls = visual.renderStyle === 'soft_patch'
+      const emotionCls = ['shout', 'scream', 'exclamation'].includes(visual.kind)
+        ? 'translate-bubble--shout'
+        : (['whisper', 'thought', 'aside'].includes(visual.kind)
+          ? 'translate-bubble--whisper'
+          : (['narration', 'caption'].includes(visual.kind) ? 'translate-bubble--narration' : ''));
+      const styleCls = `style-${effectiveRenderStyle}`;
+      const shapeCls = effectiveRenderStyle === 'soft_patch'
         ? (visual.patchShape === 'ellipse' ? 'patch-ellipse' : 'patch-rounded')
         : '';
 
-      const el = document.createElement('button');
-      el.type = 'button';
+      const isStudy = state.mode === 'study';
+      const el = document.createElement(isStudy ? 'div' : 'button');
+      if (!isStudy) el.type = 'button';
       el.className = [
         'translate-bubble',
         isVertical ? 'is-vertical' : '',
         kindCls,
+        emotionCls,
         styleCls,
         shapeCls,
+        isStudy ? 'mode-study-bubble' : '',
         visual.bgIsDark ? 'is-dark-bg' : '',
         visual.keepOriginal ? 'is-keep-original' : '',
         isSelected ? 'is-selected' : '',
@@ -1594,28 +1727,31 @@ export function createTranslateController(ctx) {
       el.style.height = `${heightPct}%`;
 
       if (state.mode === 'translated') {
-        if (visual.renderStyle === 'soft_patch') {
+        if (effectiveRenderStyle === 'soft_patch') {
           el.style.background = hexToRgba(visual.bgColor, 0.96);
           el.style.color = visual.textColor;
           el.style.boxShadow = visual.softShadow;
-        } else if (visual.renderStyle === 'outlined_text') {
+        } else if (effectiveRenderStyle === 'outlined_text') {
           el.style.background = 'transparent';
           el.style.color = visual.textColor;
           el.style.setProperty('--bubble-stroke-color', visual.strokeColor);
           el.style.setProperty('--bubble-halo-color', visual.haloColor);
-        } else if (visual.renderStyle === 'floating_note') {
-          el.style.background = 'transparent';
-        } else if (visual.renderStyle === 'keep_original') {
+        } else if (effectiveRenderStyle === 'floating_note' || effectiveRenderStyle === 'keep_original') {
           el.style.background = 'transparent';
         }
       }
 
       el.setAttribute('aria-label', `气泡 ${idx + 1}：${b.translated || b.original || ''}`);
-      if (state.mode === 'bilingual') {
+      if (isStudy) {
+        const origHtml = isVertical
+          ? formatVerticalTextHtml(b.original || b.translated || '', esc)
+          : formatHorizontalTextHtml(b.original || b.translated || '', esc);
+        el.innerHTML = `<span class="translate-study-text">${origHtml}</span>`;
+      } else if (state.mode === 'bilingual') {
         el.innerHTML = `<span class="translate-bubble-badge">${idx + 1}</span>`;
-      } else if (visual.renderStyle === 'keep_original') {
+      } else if (effectiveRenderStyle === 'keep_original') {
         el.innerHTML = '<span class="translate-keep-dot" aria-hidden="true"></span>';
-      } else if (visual.renderStyle === 'floating_note') {
+      } else if (effectiveRenderStyle === 'floating_note') {
         el.innerHTML = `<span class="translate-floating-pill">${formatHorizontalTextHtml(b.translated || '', esc)}</span>`;
       } else {
         const html = isVertical
@@ -1624,18 +1760,61 @@ export function createTranslateController(ctx) {
         el.innerHTML = `<span class="translate-bubble-text">${html}</span>`;
       }
 
+      // 180ms 按住气泡触发 0ms X 光透视原图（与画布 420ms 放大镜严格分层，短按仍开双语卡）
+      let holdTimer = null;
+      let holdStartX = 0;
+      let holdStartY = 0;
+      let triggeredXray = false;
+      if (!isStudy) {
+        el.addEventListener('pointerdown', (e) => {
+          if (e.button && e.button !== 0) return;
+          holdStartX = e.clientX;
+          holdStartY = e.clientY;
+          triggeredXray = false;
+          clearTimeout(holdTimer);
+          holdTimer = setTimeout(() => {
+            triggeredXray = true;
+            setXrayPeeking(true);
+            bridge.haptic('light');
+          }, 180);
+        });
+        el.addEventListener('pointermove', (e) => {
+          if (holdTimer && Math.hypot(e.clientX - holdStartX, e.clientY - holdStartY) > 8) {
+            clearTimeout(holdTimer);
+            holdTimer = null;
+          }
+        });
+        const releaseHold = () => {
+          clearTimeout(holdTimer);
+          holdTimer = null;
+          if (triggeredXray) {
+            setXrayPeeking(false);
+          }
+        };
+        el.addEventListener('pointerup', releaseHold);
+        el.addEventListener('pointercancel', releaseHold);
+        el.addEventListener('pointerleave', releaseHold);
+      }
+
       el.addEventListener('click', (e) => {
         e.stopPropagation();
+        if (triggeredXray) {
+          triggeredXray = false;
+          return;
+        }
+        if (isStudy && window.getSelection?.()?.toString?.().trim()) {
+          return;
+        }
         selectBubble(pageIndex, b.id);
       });
 
       layer.appendChild(el);
-      if (state.mode === 'translated' && visual.renderStyle !== 'keep_original') {
+      if (state.mode === 'translated' && effectiveRenderStyle !== 'keep_original') {
         bubbleEntries.push({
           el,
           bubble: b,
           isVertical,
-          renderStyle: visual.renderStyle,
+          renderStyle: effectiveRenderStyle,
         });
       }
     });
@@ -1652,6 +1831,7 @@ export function createTranslateController(ctx) {
           const fit = fitBubbleLayout(item.el, item.bubble, {
             isVertical: item.isVertical,
             renderStyle: item.renderStyle,
+            fontScale: state.fontScale,
           });
           if (fit.needsCompact) {
             overflowItems.push({
@@ -1682,6 +1862,7 @@ export function createTranslateController(ctx) {
       { id: 'original', label: '原图' },
       { id: 'translated', label: '译文' },
       { id: 'bilingual', label: '双语' },
+      { id: 'study', label: '划词' },
     ];
     const regionActive = state.regionSelect.active;
     return `
@@ -1806,6 +1987,9 @@ export function createTranslateController(ctx) {
         ? 'is-paused'
         : (bp.status === 'completed' || (totalPages > 0 && donePages >= totalPages) ? 'is-done' : '');
 
+      const pendingPages = Math.max(0, totalPages - donePages);
+      const costEst = estimateBatchCostInfo(pendingPages);
+
       return `
         <div class="tr-batch-head">
           <span class="tr-batch-status">
@@ -1817,22 +2001,37 @@ export function createTranslateController(ctx) {
         <div class="tr-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="${totalPages}" aria-valuenow="${donePages}">
           <div class="tr-progress-fill ${fillCls}" style="width:${pct}%;"></div>
         </div>
-        <div class="tr-batch-actions">
-          <span class="text-muted" style="font-size:11px;">后台顺序预译整章并写入本地缓存，翻页时零延迟呈现。</span>
-          <div style="display:flex;gap:6px;flex-wrap:wrap;">
-            ${bp.status === 'running' ? `
-              <button type="button" class="btn btn-secondary btn-sm" id="tr-batch-pause">暂停</button>
-              <button type="button" class="btn btn-ghost btn-sm" id="tr-batch-cancel" style="color:var(--red);">取消</button>
-            ` : bp.status === 'paused' ? `
-              <button type="button" class="btn btn-primary btn-sm" id="tr-batch-resume">继续</button>
-              <button type="button" class="btn btn-ghost btn-sm" id="tr-batch-cancel" style="color:var(--red);">取消</button>
-            ` : `
-              <button type="button" class="btn btn-secondary btn-sm" id="tr-prefetch-chapter">
-                ${iconHtml('sparkles', 'icon-sm')}<span>${donePages > 0 && donePages < totalPages ? `预译剩余 ${totalPages - donePages} 页` : '开始整章预译'}</span>
-              </button>
-            `}
+        ${state.batchConfirmOpen && bp.status !== 'running' && bp.status !== 'paused' && pendingPages > 0 ? `
+          <div class="tr-cost-card" id="tr-cost-confirm-card">
+            <div class="tr-cost-title">预译用量与费用预估（${esc(costEst.model)}）</div>
+            <div class="tr-cost-meta">
+              待译 <strong>${pendingPages}</strong> 页（已跳过 <strong>${donePages}</strong> 页本地缓存）· 约 ${(costEst.inTokens / 1000).toFixed(1)}K 输入 + ${(costEst.outTokens / 1000).toFixed(1)}K 输出 tokens · <strong>${esc(costEst.costText)}</strong>
+            </div>
+            <div class="tr-cost-hint">已启用作品术语表与语境前缀复用，连续翻页可享 Prompt Cache 省费。</div>
+            <div class="tr-cost-actions">
+              ${pendingPages > 10 ? `<button type="button" class="btn btn-secondary btn-sm" id="tr-confirm-next10">仅预译下 10 页</button>` : ''}
+              <button type="button" class="btn btn-primary btn-sm" id="tr-confirm-all">确认翻译整章（${pendingPages} 页）</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="tr-confirm-cancel">取消</button>
+            </div>
           </div>
-        </div>
+        ` : `
+          <div class="tr-batch-actions">
+            <span class="text-muted" style="font-size:11px;">后台顺序预译整章并写入本地缓存，翻页时零延迟呈现。</span>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              ${bp.status === 'running' ? `
+                <button type="button" class="btn btn-secondary btn-sm" id="tr-batch-pause">暂停</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="tr-batch-cancel" style="color:var(--red);">取消</button>
+              ` : bp.status === 'paused' ? `
+                <button type="button" class="btn btn-primary btn-sm" id="tr-batch-resume">继续</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="tr-batch-cancel" style="color:var(--red);">取消</button>
+              ` : `
+                <button type="button" class="btn btn-secondary btn-sm" id="tr-prefetch-chapter">
+                  ${iconHtml('sparkles', 'icon-sm')}<span>${donePages > 0 && donePages < totalPages ? `预译剩余 ${totalPages - donePages} 页` : '开始整章预译'}</span>
+                </button>
+              `}
+            </div>
+          </div>
+        `}
       `;
     };
 
@@ -1842,17 +2041,34 @@ export function createTranslateController(ctx) {
       wide: true,
       bodyHtml: `
         <div class="pop-section">
-          <div class="pop-row">
-            <span class="pop-label">叠层显示模式（快捷键 T）</span>
+          <div class="pop-row" style="flex-wrap:wrap;">
+            <span class="pop-label">叠层显示模式（快捷键 T · 长按气泡/按住空格透视原图）</span>
             <div class="segmented" id="tr-drawer-mode">
               <button type="button" class="segmented-item ${state.mode === 'original' ? 'active' : ''}" data-mode="original">原图</button>
               <button type="button" class="segmented-item ${state.mode === 'translated' ? 'active' : ''}" data-mode="translated">译文</button>
               <button type="button" class="segmented-item ${state.mode === 'bilingual' ? 'active' : ''}" data-mode="bilingual">双语</button>
+              <button type="button" class="segmented-item ${state.mode === 'study' ? 'active' : ''}" data-mode="study">划词</button>
             </div>
           </div>
           <p class="text-muted" style="margin:0;font-size:12px;">
-            译文采用柔边自适应补丁、透明描边拟声词与角落浮签无损叠加在原图上方，原图文件永不被改动；切换「原图」即可瞬间复原。
+            译文采用柔边自适应补丁无损叠加；切换「划词」即可零配置开启 Mokuro 式透明原文层，长按直接调用系统词典或 Yomitan 查词。
           </p>
+          <div class="pop-row" style="margin-top:8px;flex-wrap:wrap;">
+            <span class="pop-label">拟声词（SFX）显示</span>
+            <div class="segmented" id="tr-sfx-mode-seg" role="radiogroup" aria-label="拟声词显示策略">
+              <button type="button" class="segmented-item ${state.sfxMode === 'floating' ? 'active' : ''}" data-sfx-mode="floating">浮签不遮画</button>
+              <button type="button" class="segmented-item ${state.sfxMode === 'overlay' ? 'active' : ''}" data-sfx-mode="overlay">覆写译文</button>
+              <button type="button" class="segmented-item ${state.sfxMode === 'hidden' ? 'active' : ''}" data-sfx-mode="hidden">隐藏</button>
+            </div>
+          </div>
+          <div class="pop-row" style="margin-top:6px;">
+            <span class="pop-label">译文字号微调（零重调实时重排）</span>
+            <div class="segmented" id="tr-font-scale-seg">
+              <button type="button" class="segmented-item" id="tr-font-dec" aria-label="减小译文字号">A−</button>
+              <button type="button" class="segmented-item active" id="tr-font-reset" title="点击复位 100%">${Math.round(state.fontScale * 100)}%</button>
+              <button type="button" class="segmented-item" id="tr-font-inc" aria-label="增大译文字号">A+</button>
+            </div>
+          </div>
         </div>
 
         <div class="pop-section">
@@ -1940,7 +2156,22 @@ export function createTranslateController(ctx) {
           if (!card) return;
           card.querySelector('#tr-prefetch-chapter')?.addEventListener('click', () => {
             bridge.haptic('light');
+            state.batchConfirmOpen = true;
+            refreshBatchCard();
+          });
+          card.querySelector('#tr-confirm-next10')?.addEventListener('click', () => {
+            bridge.haptic('light');
+            state.batchConfirmOpen = false;
+            startChapterPrefetch(currentPage, { maxCount: 10 });
+          });
+          card.querySelector('#tr-confirm-all')?.addEventListener('click', () => {
+            bridge.haptic('light');
+            state.batchConfirmOpen = false;
             startChapterPrefetch(currentPage);
+          });
+          card.querySelector('#tr-confirm-cancel')?.addEventListener('click', () => {
+            state.batchConfirmOpen = false;
+            refreshBatchCard();
           });
           card.querySelector('#tr-batch-pause')?.addEventListener('click', () => {
             bridge.haptic('light');
@@ -1952,10 +2183,40 @@ export function createTranslateController(ctx) {
           });
           card.querySelector('#tr-batch-cancel')?.addEventListener('click', () => {
             bridge.haptic('light');
+            state.batchConfirmOpen = false;
             cancelChapterPrefetch();
             showToast('已取消整章后台预译', 'info', 1600);
           });
         };
+
+        panel.querySelectorAll('#tr-sfx-mode-seg [data-sfx-mode]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            bridge.haptic('light');
+            setSfxMode(btn.dataset.sfxMode);
+            panel.querySelectorAll('#tr-sfx-mode-seg [data-sfx-mode]').forEach((b) => {
+              b.classList.toggle('active', b.dataset.sfxMode === state.sfxMode);
+            });
+          });
+        });
+        const syncFontScaleLabel = () => {
+          const resetBtn = panel.querySelector('#tr-font-reset');
+          if (resetBtn) resetBtn.textContent = `${Math.round(state.fontScale * 100)}%`;
+        };
+        panel.querySelector('#tr-font-dec')?.addEventListener('click', () => {
+          bridge.haptic('light');
+          setFontScale(state.fontScale - 0.1);
+          syncFontScaleLabel();
+        });
+        panel.querySelector('#tr-font-reset')?.addEventListener('click', () => {
+          bridge.haptic('light');
+          setFontScale(1.0);
+          syncFontScaleLabel();
+        });
+        panel.querySelector('#tr-font-inc')?.addEventListener('click', () => {
+          bridge.haptic('light');
+          setFontScale(state.fontScale + 0.1);
+          syncFontScaleLabel();
+        });
 
         const refreshBatchCard = () => {
           if (!panel.isConnected) {
@@ -2066,6 +2327,15 @@ export function createTranslateController(ctx) {
       window.removeEventListener('keydown', windowKeydownHandler);
     }
     windowKeydownHandler = null;
+    if (xraySpaceKeyDown && typeof window !== 'undefined') {
+      window.removeEventListener('keydown', xraySpaceKeyDown);
+      window.removeEventListener('keyup', xraySpaceKeyUp);
+      window.removeEventListener('blur', xrayBlurHandler);
+    }
+    xraySpaceKeyDown = null;
+    xraySpaceKeyUp = null;
+    xrayBlurHandler = null;
+    setXrayPeeking(false);
     state.batchPrefetch.runId += 1;
     state.batchPrefetch.status = 'cancelled';
     state.batchPrefetch.queue = [];
