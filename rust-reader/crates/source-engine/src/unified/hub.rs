@@ -45,7 +45,7 @@ use super::suwayomi::{SuwayomiClient, check_http_response, sniff_image_mime};
 use crate::dedup::DedupRankContext;
 use crate::network::{
     NetworkConfig, NetworkRuntimeStatus, get_all_source_telemetry, get_network_runtime_status,
-    set_active_network_config, with_source_context,
+    register_cookie_persist_hook, set_active_network_config, with_source_context,
 };
 
 const STATE_FILENAME: &str = "unified-sources.json";
@@ -182,6 +182,13 @@ impl UnifiedSourceHub {
                 latest_generation: AtomicU64::new(0),
             }),
         };
+
+        // Persist auto-solved Cloudflare cookies & pinned UAs across restarts.
+        let hub_for_hook = hub.clone();
+        register_cookie_persist_hook(Arc::new(move |url, cookies, ua| {
+            let _ = hub_for_hook.set_cookies(url, cookies, ua);
+        }));
+
         Ok(hub)
     }
 
@@ -1461,50 +1468,71 @@ impl UnifiedSourceHub {
         }
     }
 
-    /// Probes every enabled source concurrently (bounded) and returns latency,
-    /// health state, and resolved route metadata for the Network Center UI.
+    /// Probes every enabled source with bounded concurrency (up to 6 workers)
+    /// and returns latency, health state, and resolved route metadata.
     pub fn benchmark_sources(&self) -> Vec<Value> {
         let sources: Vec<UnifiedSourceInfo> = self
             .list_sources()
             .into_iter()
             .filter(|s| s.enabled)
             .collect();
-        let mut out = Vec::with_capacity(sources.len());
-        for s in sources {
-            let started = Instant::now();
-            let probe = self.get_listings(&s.id);
-            let elapsed_ms = started.elapsed().as_millis() as u64;
-            let telem = get_all_source_telemetry().remove(&s.id);
-            match probe {
-                Ok(listings) => {
-                    out.push(json!({
-                        "source_id": s.id,
-                        "name": s.name,
-                        "ecosystem": s.ecosystem,
-                        "ok": true,
-                        "health": SourceHealthState::Healthy,
-                        "latency_ms": elapsed_ms,
-                        "listings_count": listings.len(),
-                        "route_used": telem.and_then(|t| t.last_route_used),
-                    }));
-                }
-                Err(err) => {
-                    let diag = SourceDiagnosis::from_anyhow(&err);
-                    out.push(json!({
-                        "source_id": s.id,
-                        "name": s.name,
-                        "ecosystem": s.ecosystem,
-                        "ok": false,
-                        "health": diag.to_health_state(),
-                        "latency_ms": elapsed_ms,
-                        "error_kind": diag.kind,
-                        "error": diag.message,
-                        "route_used": telem.and_then(|t| t.last_route_used),
-                    }));
-                }
-            }
+        if sources.is_empty() {
+            return Vec::new();
         }
-        out
+        let worker_count = sources.len().min(6);
+        let queue = Mutex::new(
+            sources
+                .into_iter()
+                .enumerate()
+                .collect::<VecDeque<(usize, UnifiedSourceInfo)>>(),
+        );
+        let results: Mutex<Vec<(usize, Value)>> = Mutex::new(Vec::new());
+
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| {
+                    loop {
+                        let next = queue.lock().pop_front();
+                        let Some((idx, s)) = next else { break };
+                        let started = Instant::now();
+                        let probe = self.get_listings(&s.id);
+                        let elapsed_ms = started.elapsed().as_millis() as u64;
+                        let telem = get_all_source_telemetry().remove(&s.id);
+                        let row = match probe {
+                            Ok(listings) => json!({
+                                "source_id": s.id,
+                                "name": s.name,
+                                "ecosystem": s.ecosystem,
+                                "ok": true,
+                                "health": SourceHealthState::Healthy,
+                                "latency_ms": elapsed_ms,
+                                "listings_count": listings.len(),
+                                "route_used": telem.and_then(|t| t.last_route_used),
+                            }),
+                            Err(err) => {
+                                let diag = SourceDiagnosis::from_anyhow(&err);
+                                json!({
+                                    "source_id": s.id,
+                                    "name": s.name,
+                                    "ecosystem": s.ecosystem,
+                                    "ok": false,
+                                    "health": diag.to_health_state(),
+                                    "latency_ms": elapsed_ms,
+                                    "error_kind": diag.kind,
+                                    "error": diag.message,
+                                    "route_used": telem.and_then(|t| t.last_route_used),
+                                })
+                            }
+                        };
+                        results.lock().push((idx, row));
+                    }
+                });
+            }
+        });
+
+        let mut indexed = results.into_inner();
+        indexed.sort_by_key(|(idx, _)| *idx);
+        indexed.into_iter().map(|(_, v)| v).collect()
     }
 }
 

@@ -299,6 +299,7 @@ struct NetworkRuntime {
     cf_auto_solved_total: Mutex<u64>,
     cf_auto_failed_total: Mutex<u64>,
     cleared_hosts: Mutex<BTreeMap<String, i64>>,
+    cookie_persist_hook: Mutex<Option<Arc<dyn Fn(&str, &[(String, String)], Option<&str>) + Send + Sync>>>,
 }
 
 static RUNTIME: Lazy<NetworkRuntime> = Lazy::new(|| NetworkRuntime {
@@ -310,7 +311,17 @@ static RUNTIME: Lazy<NetworkRuntime> = Lazy::new(|| NetworkRuntime {
     cf_auto_solved_total: Mutex::new(0),
     cf_auto_failed_total: Mutex::new(0),
     cleared_hosts: Mutex::new(BTreeMap::new()),
+    cookie_persist_hook: Mutex::new(None),
 });
+
+/// Registers a persistence callback invoked whenever auto-CF solving mints
+/// fresh `cf_clearance` cookies & pinned `User-Agent`, ensuring cleared sites
+/// survive app restarts automatically.
+pub fn register_cookie_persist_hook(
+    hook: Arc<dyn Fn(&str, &[(String, String)], Option<&str>) + Send + Sync>,
+) {
+    *RUNTIME.cookie_persist_hook.lock() = Some(hook);
+}
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -728,6 +739,12 @@ pub fn try_auto_solve_cloudflare(
     }
     if let Some(agent) = ua.as_deref() {
         set_site_user_agent(target_url, agent);
+    }
+    if !pairs.is_empty() || ua.is_some() {
+        let hook = RUNTIME.cookie_persist_hook.lock().clone();
+        if let Some(cb) = hook {
+            cb(target_url, &pairs, ua.as_deref());
+        }
     }
 
     *RUNTIME.cf_auto_solved_total.lock() += 1;

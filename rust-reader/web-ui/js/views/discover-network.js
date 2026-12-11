@@ -251,6 +251,13 @@ export function openNetworkCenterModal({ onUpdated = null, initialTab = 'ranking
 
           <div class="eco-section">
             <h3 class="eco-section-title">2. 代理线路管理（支持 HTTP / HTTPS / SOCKS5）</h3>
+            <div class="chip-row" style="margin-bottom:8px;">
+              <span class="text-muted" style="font-size:11px;align-self:center;">常用本地代理一键填入：</span>
+              <button type="button" class="chip" data-proxy-preset="Clash 本地|http://127.0.0.1:7890">Clash :7890</button>
+              <button type="button" class="chip" data-proxy-preset="Clash Verge|http://127.0.0.1:7897">Clash Verge :7897</button>
+              <button type="button" class="chip" data-proxy-preset="v2rayN HTTP|http://127.0.0.1:10809">v2rayN HTTP :10809</button>
+              <button type="button" class="chip" data-proxy-preset="v2rayN SOCKS5|socks5h://127.0.0.1:10808">SOCKS5 :10808</button>
+            </div>
             <div class="form-grid-2" style="margin-bottom:8px;">
               <input id="net-proxy-name" class="input" placeholder="线路名称（如：Clash 本地 / 日本节点）" />
               <input id="net-proxy-url" class="input" placeholder="http://127.0.0.1:7890 或 socks5h://127.0.0.1:7891" />
@@ -472,6 +479,18 @@ export function openNetworkCenterModal({ onUpdated = null, initialTab = 'ranking
         if (defModeBtn) {
           cfg.default_mode = defModeBtn.getAttribute('data-default-mode');
           await saveConfig('已更新全局分流模式');
+          return;
+        }
+
+        const presetBtn = e.target.closest('[data-proxy-preset]');
+        if (presetBtn) {
+          const [pName, pUrl] = String(presetBtn.getAttribute('data-proxy-preset') || '').split('|');
+          const nameInput = body.querySelector('#net-proxy-name');
+          const urlInput = body.querySelector('#net-proxy-url');
+          if (nameInput) nameInput.value = pName || '';
+          if (urlInput) urlInput.value = pUrl || '';
+          bridge.haptic('light');
+          showToast(`已填入「${pName}」，点「添加代理线路」即可保存`, 'info', 1500);
           return;
         }
 

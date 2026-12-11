@@ -106,6 +106,11 @@
   - **Cloudflare 自动过盾引擎**（`network.rs` + `http.rs`）：支持 FlareSolverr `/v1` 兼容过盾服务配置与测通；任意源撞到 `403/429/503` CF 盾时，按同源代理透传过盾（防 `cf_clearance` IP 不匹配失效）、注入 `cf_clearance` Cookie + 匹配 UA 并透明重试原请求（含 15s 防雪崩冷却与已过盾域名管理）。
   - **网络分流与选优中心 UI**（新建 `rust-reader/web-ui/js/views/discover-network.js` + `/api/sources/network*` 5 条路由）：聚合选优与一键全源测速体检、多代理与按源/域名分流、CF 自动过盾与已清除站点凭证管理三分区一体化弹窗。
   - **独立证伪证据（`evaluator`，两轮闭环最终 `PASS`，0 P0 / 0 P1 / 0 P2）**：29/29 JS `node --check` EXIT=0；离线 4-crate Rust 单测 **202 passed / 0 failed / 3 ignored**（EXIT=0，含本地 Mock HTTP 代理分流、真实 403 CF 盾 + Mock FlareSolverr 自动过盾透明重试拿到 `200 UNLOCKED_CHAPTER`、以及多因子选优单测）；`yejian-desktop.exe` 重建 EXIT=0；Round 1 捕获满分置顶平局与首芯片名称两项缺陷并修复，Round 2 复验 **22/22 PASS**（含真 500 报错触发实时 Auto-Failover 自动切至次优源加载章节、iPad 三视口零溢出零报错）。报告：`reports/2026-12-12-v71-falsifier-report.md`。
+- ✅ **v7.1.1 · 并发测速、429/503 退避重试、过盾 Cookie 落盘持久化、断图自愈与阅读器内换源续读（2026-12-12，两轮独立证伪闭环 `PASS`）**
+  - **并发全源测速**（`hub.rs::benchmark_sources`）：由串行升级为 6 线程有界并发（`std::thread::scope`），3 个各延迟 250ms 的源实测总耗时 `287ms`（`< 650ms`）。
+  - **瞬时限流自愈 + 现代 CF 识别 + 自动过盾落盘持久化**（`http.rs` + `network.rs` + `hub.rs`）：幂等 `GET/HEAD` 遇 `429/502/503/504` 自动按 `Retry-After` / 退避重试最多 2 次（新增单测）；扩展识别 Turnstile / `Attention Required!` / DDoS-Guard；自动过盾拿到 `cf_clearance` 与 UA 后自动持久化至 `unified-sources.json`，重启不丢失。
+  - **阅读器断图自愈 + 跨源换源续读 + 一键代理预设**（`reader.js` + `discover.js` + `discover-network.js`）：分页/条漫图片加载失败自动退避重试 2 次，仍失败时提供单页「点此重试」按钮；在线阅读携带 `backupCandidates`，底栏「换源」支持一键切同作品备选源并自动匹配相同话号无缝续读；网络分流中心新增 Clash `:7890` / Clash Verge `:7897` / v2rayN HTTP `:10809` / SOCKS5 `:10808` 一键预设，在线报错卡片直达分流/过盾设置。
+  - **独立证伪证据（`evaluator`，Round 1 捕获 `reader.js:1389` `page` 作用域 `ReferenceError` → 修复后 Round 2 **42/42 PASS**，0 P0 / 0 P1 / 0 P2）**：29/29 JS `node --check` EXIT=0；离线 4-crate Rust 单测 **203 passed / 0 failed / 3 ignored**（EXIT=0）；`yejian-desktop.exe` 重建 EXIT=0；3 套 iPad 视口全零报错零溢出。报告：`reports/2026-12-12-v711-falsifier-report.md`。
 - ⏳ **待核实 / 待用户授权项**
   - **待核实**：GitHub Actions `ipad-sim.yml` iPad 模拟器真跑 `YejianUITests/IPadRotationTests.swift`，以及 **iPad Air 5 真机**安装/触控手势/原生分享与文件选择面板实测。macOS 真机目标编译链接已由下述 IPA 构建验证。
   - **已获打包授权（2026-12-08 09:02 +08:00）**：用户确认推送 `work/v6-books-reader` 至公开仓库并触发云端 macOS IPA 构建；不推主线、不改写历史。

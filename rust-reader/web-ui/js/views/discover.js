@@ -280,10 +280,12 @@ export function openOnlineMangaModal(
               chapterKey: ch.key,
               title: manga.title,
               chapterTitle: ch.title || (ch.chapter_number != null ? `第 ${ch.chapter_number} 话` : ''),
+              chapterNumber: ch.chapter_number ?? null,
               workId: `${curSourceId}:${manga.key || curSummary.key}`,
               chapters,
               chapterIndex: idx,
               viewerHint: manga.viewer || '',
+              backupCandidates: candidates.filter((_, cIdx) => cIdx !== activeIdx),
             });
           };
 
@@ -369,10 +371,14 @@ export function openOnlineMangaModal(
               </div>
               <div class="page-actions">
                 ${isCf ? `<button type="button" class="btn btn-primary btn-sm" id="online-cf-verify">网页验证</button>` : ''}
+                <button type="button" class="btn btn-secondary btn-sm" id="online-open-net-center">代理分流 / 自动过盾</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="online-retry">重试</button>
               </div>
             </div>
           `;
+          body.querySelector('#online-open-net-center')?.addEventListener('click', () => {
+            openNetworkCenterModal({ initialTab: isCf ? 'cf' : 'routing' });
+          });
           body.onclick = (ev) => {
             const swBtn = ev.target.closest('[data-switch-candidate]');
             if (swBtn) {

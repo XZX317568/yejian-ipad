@@ -154,8 +154,41 @@ fn is_challenge(status: u16, headers: &[(String, String)], body: &[u8]) -> bool 
         return true;
     }
     let text = String::from_utf8_lossy(&body[..body.len().min(64 * 1024)]);
-    header("server").is_some_and(|v| v.contains("cloudflare"))
-        && (text.contains("challenge-platform") || text.contains("Just a moment"))
+    let is_cf_server = header("server").is_some_and(|v| v.contains("cloudflare"))
+        || header("cf-ray").is_some();
+    if is_cf_server
+        && (text.contains("challenge-platform")
+            || text.contains("Just a moment")
+            || text.contains("challenges.cloudflare.com")
+            || text.contains("Checking your browser")
+            || text.contains("Attention Required!"))
+    {
+        return true;
+    }
+    header("server").is_some_and(|v| v.contains("ddos-guard"))
+        && (text.contains("ddos-guard") || text.contains("Checking your browser"))
+}
+
+fn is_transient_retryable_status(status: u16) -> bool {
+    matches!(status, 429 | 502 | 503 | 504)
+}
+
+fn parse_retry_after_ms(headers: &[(String, String)], attempt: u8) -> u64 {
+    let default_ms = match attempt {
+        0 => 350,
+        _ => 900,
+    };
+    let Some(val) = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+        .map(|(_, v)| v.trim())
+    else {
+        return default_ms;
+    };
+    if let Ok(secs) = val.parse::<u64>() {
+        return (secs.saturating_mul(1000)).min(2_500);
+    }
+    default_ms
 }
 
 /// Default browser-like user agent used by the Mangayomi Dart stack for source
@@ -479,6 +512,31 @@ impl NativeHttp {
             }
         };
 
+        // Smart transient retry for idempotent GET/HEAD on 429/502/503/504
+        // (skipping Cloudflare challenges which go straight to the CF solver).
+        if matches!(method, Method::GET | Method::HEAD)
+            && is_transient_retryable_status(resp.status_code)
+            && !is_challenge(resp.status_code, &resp.headers, &resp.body)
+        {
+            for attempt in 0..2u8 {
+                let wait_ms = parse_retry_after_ms(&resp.headers, attempt);
+                if wait_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(wait_ms));
+                }
+                match self.execute_once(&active_client, &parsed, method.clone(), &request, None) {
+                    Ok(next) => {
+                        resp = next;
+                        if !is_transient_retryable_status(resp.status_code)
+                            || is_challenge(resp.status_code, &resp.headers, &resp.body)
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+
         let mut hit_cf = false;
         let mut cf_solved = false;
 
@@ -621,6 +679,36 @@ mod tests {
         use reqwest::cookie::CookieStore;
         assert!(jar.cookies(&"https://a.clear.test/".parse().unwrap()).is_none());
         assert!(jar.cookies(&"https://b.clear.test/".parse().unwrap()).is_some());
+    }
+
+    #[test]
+    fn retries_transient_429_and_503_before_succeeding() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for (idx, stream_res) in listener.incoming().take(3).enumerate() {
+                let Ok(mut stream) = stream_res else { break };
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let resp = match idx {
+                    0 => "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+                    1 => "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndown",
+                    _ => "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nRETRIED_OK",
+                };
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let http = NativeHttp::new().unwrap();
+        let res = http.send(NetRequestData {
+            method: "GET".into(),
+            url: format!("http://{addr}/page/1"),
+            headers: Vec::new(),
+            body: None,
+            timeout_ms: 8_000,
+        });
+        assert_eq!(res.status_code, 200);
+        assert_eq!(String::from_utf8_lossy(&res.body), "RETRIED_OK");
     }
 
     #[test]

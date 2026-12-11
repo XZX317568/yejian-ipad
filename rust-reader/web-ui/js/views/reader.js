@@ -269,6 +269,8 @@ export async function openReader(opts = {}, actions = {}) {
     chapterTitle: opts.chapterTitle || '',
     chapters: Array.isArray(opts.chapters) ? opts.chapters : [],
     chapterIndex: Number.isInteger(opts.chapterIndex) ? opts.chapterIndex : -1,
+    chapterNumber: opts.chapterNumber ?? null,
+    backupCandidates: Array.isArray(opts.backupCandidates) ? opts.backupCandidates : [],
     viewerHint: opts.viewerHint || '',
     actions,
 
@@ -728,6 +730,11 @@ function mountReaderShell(session, root) {
             ${iconHtml(store.appSettings.night_override ? 'sun' : 'moon', 'icon-sm')}
             <span id="reader-night-label">${store.appSettings.night_override ? '退夜读' : '夜读'}</span>
           </button>
+          ${session.online && session.backupCandidates.length > 0 ? `
+            <button type="button" class="btn btn-ghost btn-sm" data-rd="switch-source" title="当前源慢或缺章时一键切至同作品备选源">
+              ${iconHtml('server', 'icon-sm')}<span>换源</span>
+            </button>
+          ` : ''}
         </div>
         <div class="reader-quick-group">
           ${session.chapters.length > 1 ? `
@@ -757,6 +764,7 @@ function mountReaderShell(session, root) {
     renderAaPopover(session, root);
   });
   root.querySelector('[data-rd="thumbs"]')?.addEventListener('click', () => openThumbsDrawer(session, root));
+  root.querySelector('[data-rd="switch-source"]')?.addEventListener('click', () => openSwitchSourceModal(session));
   root.querySelector('[data-rd="bookmarks"]')?.addEventListener('click', () => openBookmarksDrawer(session, root));
   root.querySelector('[data-rd="save-page"]')?.addEventListener('click', () => saveCurrentPageImage(session, root));
   root.querySelector('[data-rd="spread-offset"]')?.addEventListener('click', async () => {
@@ -1378,14 +1386,7 @@ function renderPagedStage(session, root, stage, { transitionDir = 'none' } = {})
     } else {
       img.addEventListener('load', onImgReady, { once: true });
     }
-    img.addEventListener('error', () => {
-      if (frame) {
-        frame.insertAdjacentHTML(
-          'beforeend',
-          `<div class="badge badge-red" style="position:absolute;top:12px;left:12px;">第 ${pgIdx + 1} 页加载失败</div>`,
-        );
-      }
-    }, { once: true });
+    attachResilientImageLoader(img, frame, pgIdx, session.pages[pgIdx]?.url || img.src, session);
   });
 
   // 绑定单指点击翻页 / 中心开关HUD / 双击缩放 / 双指捏合缩放
@@ -1842,7 +1843,48 @@ function updateWebtoonWindow(session, stage) {
     };
     if (img.complete && img.naturalWidth > 0) onLoad();
     else img.addEventListener('load', onLoad, { once: true });
+    attachResilientImageLoader(img, frame, idx, page.url, session);
   }
+}
+
+/**
+ * 断图自动重试（最多 2 次退避重拉）+ 彻底失败时提供单页一键重载按钮
+ */
+function attachResilientImageLoader(img, frame, pageIdx, baseUrl, session) {
+  if (!img || !baseUrl) return;
+  let retries = 0;
+  const maxRetries = 2;
+
+  const appendRetryParam = (url, attempt) => {
+    const sep = url.includes('?') ? '&' : '?';
+    return `${url}${sep}_r=${attempt}&_t=${Date.now()}`;
+  };
+
+  img.addEventListener('error', () => {
+    if (session?.destroyed) return;
+    if (retries < maxRetries) {
+      retries += 1;
+      const delayMs = retries === 1 ? 450 : 1100;
+      setTimeout(() => {
+        if (session?.destroyed || !img.isConnected) return;
+        img.src = appendRetryParam(baseUrl, retries);
+      }, delayMs);
+      return;
+    }
+    if (!frame || frame.querySelector('.reader-img-retry-pill')) return;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn btn-secondary btn-sm reader-img-retry-pill';
+    btn.style.cssText = 'position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);z-index:8;';
+    btn.textContent = `第 ${pageIdx + 1} 页加载失败 · 点此重试`;
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      btn.remove();
+      retries = 0;
+      img.src = appendRetryParam(baseUrl, Date.now() % 10000);
+    });
+    frame.appendChild(btn);
+  });
 }
 
 function refreshVisibleOverlays(session) {
@@ -1968,9 +2010,11 @@ async function switchChapter(session, delta) {
       workId: session.workId,
       title: session.title,
       chapterTitle: ch.title || `第 ${ch.chapter_number ?? nextIdx + 1} 话`,
+      chapterNumber: ch.chapter_number ?? null,
       chapters: session.chapters,
       chapterIndex: nextIdx,
       viewerHint: session.viewerHint,
+      backupCandidates: session.backupCandidates,
     }, session.actions);
   } else if (ch.book_id || ch.id) {
     await openReader({
@@ -1985,6 +2029,86 @@ async function switchChapter(session, delta) {
       startPage: 0,
     }, session.actions);
   }
+}
+
+/**
+ * 阅读器内「跨源换源续读」：切至同作品其他备选源，并自动匹配相同话数无缝续读
+ */
+function openSwitchSourceModal(session) {
+  if (!session.online || !session.backupCandidates.length) return;
+  const targetNum = session.chapterNumber ?? session.chapters[session.chapterIndex]?.chapter_number ?? null;
+
+  openModal({
+    title: '换源续读（同作品备选源）',
+    sheet: true,
+    bodyHtml: `
+      <p class="field-hint" style="margin:0 0 12px;">
+        当前正在阅读：<strong>${esc(session.chapterTitle || session.title)}</strong>${targetNum != null ? `（自动为您匹配第 ${targetNum} 话）` : ''}。
+      </p>
+      <div class="chapter-list">
+        ${session.backupCandidates.map((cand, idx) => `
+          <div class="chapter-row">
+            <div class="chapter-main" data-reader-pick-src="${idx}">
+              <div class="chapter-title">${esc(cand.source_name || cand.source_id)} ${cand.score ? `<span class="badge badge-accent">${cand.score}分</span>` : ''}</div>
+              <div class="chapter-sub"><span>${esc(cand.source_id)}</span>${cand.avg_latency_ms != null ? `<span>${cand.avg_latency_ms}ms</span>` : ''}</div>
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" data-reader-pick-src="${idx}">切换</button>
+          </div>
+        `).join('')}
+      </div>
+    `,
+    onMount: (panel, close) => {
+      panel.querySelectorAll('[data-reader-pick-src]').forEach((el) => {
+        el.addEventListener('click', async () => {
+          const idx = Number(el.getAttribute('data-reader-pick-src'));
+          const cand = session.backupCandidates[idx];
+          if (!cand) return;
+          close();
+          showToast(`正在从「${cand.source_name || cand.source_id}」拉取同话章节…`, 'info', 1800);
+          try {
+            const res = await api.getSourceChapters(cand.source_id, cand.manga.key, { silent: true });
+            const chs = Array.isArray(res?.chapters) ? res.chapters : (Array.isArray(res) ? res : []);
+            if (!chs.length) {
+              showToast('该备选源暂未返回章节', 'error');
+              return;
+            }
+            let matchIdx = -1;
+            if (targetNum != null) {
+              matchIdx = chs.findIndex((c) => c.chapter_number != null && Number(c.chapter_number) === Number(targetNum));
+            }
+            if (matchIdx < 0) matchIdx = Math.min(Math.max(0, session.chapterIndex), chs.length - 1);
+            const nextCh = chs[matchIdx];
+            const nextBackups = [
+              {
+                source_id: session.sourceId,
+                source_name: session.sourceId,
+                manga: { key: session.mangaKey, title: session.title },
+              },
+              ...session.backupCandidates.filter((_, i) => i !== idx),
+            ];
+            openReader({
+              online: true,
+              sourceId: cand.source_id,
+              mangaKey: cand.manga.key,
+              chapterKey: nextCh.key,
+              title: cand.manga.title || session.title,
+              chapterTitle: nextCh.title || (nextCh.chapter_number != null ? `第 ${nextCh.chapter_number} 话` : ''),
+              chapterNumber: nextCh.chapter_number ?? null,
+              workId: `${cand.source_id}:${cand.manga.key}`,
+              chapters: chs,
+              chapterIndex: matchIdx,
+              viewerHint: session.viewerHint,
+              backupCandidates: nextBackups,
+              startPage: 0,
+            }, session.actions);
+            bridge.haptic('success');
+          } catch (err) {
+            showToast(`换源失败：${err?.message || '请稍后再试'}`, 'error', 2400);
+          }
+        });
+      });
+    },
+  });
 }
 
 function scheduleSaveProgress(session) {
