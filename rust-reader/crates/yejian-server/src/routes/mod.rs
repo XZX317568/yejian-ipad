@@ -308,6 +308,9 @@ async fn dispatch_api(
         ["api", "translate", "page"] if method == Method::POST => {
             translate::handle_translate_page(state, req).await
         }
+        ["api", "translate", "compact"] if method == Method::POST => {
+            translate::handle_compact_bubbles(state, req).await
+        }
         ["api", "translate", "prefetch"] if method == Method::POST => {
             translate::handle_prefetch(state, req).await
         }
@@ -315,15 +318,18 @@ async fn dispatch_api(
             translate::handle_clear_cache(state).await
         }
         ["api", "translate", "cache", page_hash] if method == Method::GET => {
-            translate::handle_get_cached(state, page_hash).await
+            translate::handle_get_cached(state, page_hash, query).await
         }
         ["api", "translate", "bubble", page_hash, bubble_id]
             if method == Method::PUT || method == Method::PATCH =>
         {
-            translate::handle_update_bubble(state, page_hash, bubble_id, req).await
+            translate::handle_update_bubble(state, page_hash, bubble_id, query, req).await
         }
         ["api", "translate", "glossary", work_id] => {
             translate::handle_glossary(state, &method, work_id, req).await
+        }
+        ["api", "translate", "characters", work_id] => {
+            translate::handle_characters(state, &method, work_id, req).await
         }
         ["api", "translate", "stats"] if method == Method::GET => {
             translate::handle_stats(state).await

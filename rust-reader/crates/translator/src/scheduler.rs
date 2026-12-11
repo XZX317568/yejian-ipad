@@ -14,16 +14,24 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::{Notify, Semaphore};
 
 use crate::cache::TranslationCache;
-use crate::glossary::{SlicePromptHint, build_translation_prompts, compute_glossary_hash};
+use crate::glossary::{
+    SlicePromptHint, build_compact_retranslate_prompts, build_translation_prompts_with_context,
+    compute_context_hash_with_options,
+};
+use crate::hanzi_skip::apply_hanzi_equivalence_skip;
 use crate::models::{
-    BubbleTranslation, GlossaryEntry, PageTranslationResult, TranslationStats, TranslatorConfig,
-    compute_page_hash,
+    BubblePatch, BubbleTranslation, CharacterProfile, CompactBubbleRequest, DialogueTurn,
+    GlossaryEntry, PageTranslationResult, TranslationStats, TranslatorConfig, compute_page_hash,
+    extract_recent_dialogues,
 };
 use crate::preprocess::{
     SlicedBubble, box_iou, deduplicate_single_page_bubbles, deduplicate_slice_bubbles,
     make_sliced_bubble, prepare_page_images,
 };
-use crate::provider::{call_provider_test_connection, call_provider_translate_slice};
+use crate::provider::{
+    call_provider_compact_bubbles, call_provider_test_connection, call_provider_translate_slice,
+};
+use crate::visual::refine_bubbles_visually;
 
 /// One queued page item passed to `TranslatorService::schedule_prefetch`.
 #[derive(Debug, Clone)]
@@ -46,6 +54,24 @@ pub enum PrefetchEvent {
         error: String,
     },
 }
+
+/// Typed error returned by `TranslatorService::compact_bubbles` so HTTP handlers
+/// can distinguish client input errors (`400`), missing cache (`404`), and upstream failures (`502`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompactError {
+    BadRequest(String),
+    NotFound(String),
+}
+
+impl std::fmt::Display for CompactError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BadRequest(msg) | Self::NotFound(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for CompactError {}
 
 /// Internal cancellation sentinel used to short-circuit superseded prefetch work.
 #[derive(Debug)]
@@ -178,23 +204,105 @@ impl TranslatorService {
         prev_summaries: &[String],
         force: bool,
     ) -> Result<PageTranslationResult> {
-        let _fg_guard = ForegroundGuard::enter(&self.inner);
-        self.translate_page_inner(work_id, page_bytes, prev_summaries, force, None)
+        self.translate_page_with_context(work_id, page_bytes, prev_summaries, &[], force)
             .await
     }
 
-    /// Looks up a cached translation result by raw page SHA-256 hash.
+    /// Translates a single manga page with full caching, character persona memory,
+    /// recent dialogue sliding window, visual border color sampling, and Hanzi auto-skip.
+    pub async fn translate_page_with_context(
+        &self,
+        work_id: &str,
+        page_bytes: &[u8],
+        prev_summaries: &[String],
+        prev_dialogues: &[DialogueTurn],
+        force: bool,
+    ) -> Result<PageTranslationResult> {
+        let _fg_guard = ForegroundGuard::enter(&self.inner);
+        self.translate_page_inner(
+            work_id,
+            page_bytes,
+            prev_summaries,
+            prev_dialogues,
+            force,
+            None,
+        )
+        .await
+    }
+
+    /// Resolves the active `(work_id, context_hash)` for a cached page given the current
+    /// translator config, locked glossary, and locked character profiles.
+    fn resolve_active_context_for_page(
+        &self,
+        page_hash: &str,
+        work_id: Option<&str>,
+        cfg: &TranslatorConfig,
+    ) -> Result<(String, String)> {
+        let model = cfg.effective_model();
+        let target_lang = cfg.effective_target_lang();
+        let source_lang = cfg.effective_source_lang();
+
+        let resolved_work_id = match work_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(wid) => wid.to_string(),
+            None => self
+                .inner
+                .cache
+                .resolve_work_id_for_hash(page_hash, Some((cfg.provider, &model, &target_lang)))?
+                .unwrap_or_default(),
+        };
+
+        let glossary = if resolved_work_id.is_empty() {
+            Vec::new()
+        } else {
+            self.inner.cache.get_glossary(&resolved_work_id)?
+        };
+        let characters = if resolved_work_id.is_empty() {
+            Vec::new()
+        } else {
+            self.inner.cache.get_characters(&resolved_work_id)?
+        };
+
+        let context_hash = compute_context_hash_with_options(
+            &glossary,
+            &characters,
+            &cfg.style_prompt,
+            &source_lang,
+            cfg.skip_readable_hanzi,
+            cfg.smart_sfx_style,
+        );
+        Ok((resolved_work_id, context_hash))
+    }
+
+    /// Looks up a cached translation result by raw page SHA-256 hash, prioritizing the active
+    /// context hash (current switches, locked glossary, and locked characters).
     pub fn get_cached(&self, page_hash: &str) -> Result<Option<PageTranslationResult>> {
+        self.get_cached_for_work(page_hash, None)
+    }
+
+    /// Looks up a cached translation result by raw page SHA-256 hash scoped to an optional
+    /// `work_id`, prioritizing the active context hash before falling back to latest profile row
+    /// owned by the same work (or legacy unowned rows).
+    pub fn get_cached_for_work(
+        &self,
+        page_hash: &str,
+        work_id: Option<&str>,
+    ) -> Result<Option<PageTranslationResult>> {
         let cfg = self.get_config();
         let model = cfg.effective_model();
         let target_lang = cfg.effective_target_lang();
-        self.inner
-            .cache
-            .get_cached_by_hash(page_hash, Some((cfg.provider, &model, &target_lang)))
+        let (resolved_wid, active_hash) =
+            self.resolve_active_context_for_page(page_hash, work_id, &cfg)?;
+        let scoped_wid = (!resolved_wid.is_empty()).then_some(resolved_wid.as_str());
+        self.inner.cache.get_cached_by_hash_with_context_for_work(
+            page_hash,
+            scoped_wid,
+            Some((cfg.provider, &model, &target_lang)),
+            Some(&active_hash),
+        )
     }
 
     /// Updates a single bubble's translation (and optional notes), marking `user_edited = true`
-    /// and persisting immediately to SQLite.
+    /// and persisting immediately to SQLite on the active context hash row.
     pub fn update_bubble(
         &self,
         page_hash: &str,
@@ -205,13 +313,158 @@ impl TranslatorService {
         let cfg = self.get_config();
         let model = cfg.effective_model();
         let target_lang = cfg.effective_target_lang();
-        self.inner.cache.update_bubble(
+        let (resolved_wid, active_hash) =
+            self.resolve_active_context_for_page(page_hash, None, &cfg)?;
+        let scoped_wid = (!resolved_wid.is_empty()).then_some(resolved_wid.as_str());
+        self.inner.cache.update_bubble_with_context_for_work(
             page_hash,
             bubble_id,
             translated,
             notes,
+            scoped_wid,
             Some((cfg.provider, &model, &target_lang)),
+            Some(&active_hash),
         )
+    }
+
+    /// Applies a partial edit patch (text, notes, `keep_original`, `render_style`) onto
+    /// a single bubble and persists immediately to SQLite. Text/notes edits mark
+    /// `user_edited = true`; pure display-style toggles preserve `user_edited` untouched.
+    pub fn patch_bubble(
+        &self,
+        page_hash: &str,
+        bubble_id: &str,
+        patch: BubblePatch,
+    ) -> Result<PageTranslationResult> {
+        self.patch_bubble_for_work(page_hash, bubble_id, patch, None)
+    }
+
+    /// Applies a partial edit patch targeting the active context hash row for `work_id`
+    /// (falling back to the stored `work_id` for `page_hash` when omitted).
+    pub fn patch_bubble_for_work(
+        &self,
+        page_hash: &str,
+        bubble_id: &str,
+        patch: BubblePatch,
+        work_id: Option<&str>,
+    ) -> Result<PageTranslationResult> {
+        let cfg = self.get_config();
+        let model = cfg.effective_model();
+        let target_lang = cfg.effective_target_lang();
+        let (resolved_wid, active_hash) =
+            self.resolve_active_context_for_page(page_hash, work_id, &cfg)?;
+        let scoped_wid = (!resolved_wid.is_empty()).then_some(resolved_wid.as_str());
+        self.inner.cache.patch_bubble_with_context_for_work(
+            page_hash,
+            bubble_id,
+            &patch,
+            true,
+            scoped_wid,
+            Some((cfg.provider, &model, &target_lang)),
+            Some(&active_hash),
+        )
+    }
+
+    /// Runs image-free, text-only compact retranslation for overflowing bubbles on a cached page,
+    /// updates SQLite (`compacted = true`, never overwriting `user_edited`), and returns the
+    /// refreshed page translation result.
+    ///
+    /// Validates cache presence and pre-filters out non-existent or `user_edited` bubbles BEFORE
+    /// invoking any upstream VLM so zero API quota is ever wasted.
+    pub async fn compact_bubbles(
+        &self,
+        work_id: &str,
+        page_hash: &str,
+        items: Vec<CompactBubbleRequest>,
+    ) -> Result<PageTranslationResult> {
+        let valid_items: Vec<CompactBubbleRequest> = items
+            .into_iter()
+            .filter(|it| !it.id.trim().is_empty() && it.target_max_chars > 0)
+            .collect();
+        if valid_items.is_empty() {
+            return Err(anyhow::Error::new(CompactError::BadRequest(
+                "精简重译清单为空或参数非法".to_string(),
+            )));
+        }
+
+        let cfg = self.get_config();
+        let model = cfg.effective_model();
+        let target_lang = cfg.effective_target_lang();
+        let (effective_work_id, active_hash) =
+            self.resolve_active_context_for_page(page_hash, Some(work_id), &cfg)?;
+        let scoped_wid = (!effective_work_id.is_empty()).then_some(effective_work_id.as_str());
+
+        // 1. Check active context cache FIRST before spending any upstream VLM call.
+        let Some(cached) = self.inner.cache.get_cached_by_hash_with_context_for_work(
+            page_hash,
+            scoped_wid,
+            Some((cfg.provider, &model, &target_lang)),
+            Some(&active_hash),
+        )? else {
+            return Err(anyhow::Error::new(CompactError::NotFound(format!(
+                "未找到页面 {page_hash} 的翻译缓存，无法精简气泡"
+            ))));
+        };
+
+        // 2. Keep only existing, non-user_edited bubbles (deduplicated by bubble id).
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut eligible_items: Vec<CompactBubbleRequest> = Vec::new();
+        for mut item in valid_items {
+            let trimmed_id = item.id.trim().to_string();
+            if !seen_ids.insert(trimmed_id.clone()) {
+                continue;
+            }
+            let Some(existing) = cached.bubbles.iter().find(|b| b.id == trimmed_id) else {
+                continue;
+            };
+            if existing.user_edited {
+                continue;
+            }
+            item.id = trimmed_id;
+            if item.original.trim().is_empty() {
+                item.original = existing.original.clone();
+            }
+            if item.translated.trim().is_empty() {
+                item.translated = existing.translated.clone();
+            }
+            if item.direction.trim().is_empty() {
+                item.direction = existing.direction.clone();
+            }
+            eligible_items.push(item);
+        }
+
+        // If every requested bubble is already manually edited or not on this page,
+        // return the cached page immediately with ZERO upstream VLM calls.
+        if eligible_items.is_empty() {
+            return Ok(cached);
+        }
+
+        let glossary = if effective_work_id.is_empty() {
+            Vec::new()
+        } else {
+            self.inner.cache.get_glossary(&effective_work_id)?
+        };
+        let characters = if effective_work_id.is_empty() {
+            Vec::new()
+        } else {
+            self.inner.cache.get_characters(&effective_work_id)?
+        };
+
+        let prompts =
+            build_compact_retranslate_prompts(&cfg, &eligible_items, &glossary, &characters);
+        let output = call_provider_compact_bubbles(&cfg, &prompts).await?;
+
+        self.inner
+            .cache
+            .apply_compacted_bubbles_with_usage_for_work(
+                page_hash,
+                &output.items,
+                scoped_wid,
+                Some((cfg.provider, &model, &target_lang)),
+                Some(&active_hash),
+                output.prompt_tokens,
+                output.completion_tokens,
+            )
     }
 
     /// Returns all glossary terms saved for `work_id` (locked terms first).
@@ -225,6 +478,19 @@ impl TranslatorService {
     /// on subsequent translations while preserving `user_edited = true` bubbles.
     pub fn save_glossary(&self, work_id: &str, entries: Vec<GlossaryEntry>) -> Result<()> {
         self.inner.cache.save_glossary(work_id, &entries)
+    }
+
+    /// Returns all character persona profiles saved for `work_id` (locked profiles first).
+    pub fn get_characters(&self, work_id: &str) -> Result<Vec<CharacterProfile>> {
+        self.inner.cache.get_characters(work_id)
+    }
+
+    /// Replaces all character persona profiles for `work_id`.
+    ///
+    /// Updating locked profiles changes the context hash, invalidating stale caches
+    /// while preserving manually edited bubbles.
+    pub fn save_characters(&self, work_id: &str, entries: Vec<CharacterProfile>) -> Result<()> {
+        self.inner.cache.save_characters(work_id, &entries)
     }
 
     /// Clears all cached page translations (keeps config and work glossaries).
@@ -267,6 +533,29 @@ impl TranslatorService {
     where
         F: Fn(PrefetchEvent) + Send + Sync + 'static,
     {
+        self.schedule_prefetch_with_context(
+            work_id,
+            pages,
+            initial_summaries,
+            Vec::new(),
+            on_event,
+        )
+    }
+
+    /// Schedules silent background prefetch translation seeded with both preceding page
+    /// summaries and recent dialogue turns so prefetched pages inherit the full cross-page
+    /// sliding conversation window.
+    pub fn schedule_prefetch_with_context<F>(
+        &self,
+        work_id: String,
+        pages: Vec<PrefetchPageItem>,
+        initial_summaries: Vec<String>,
+        initial_dialogues: Vec<DialogueTurn>,
+        on_event: F,
+    ) -> u64
+    where
+        F: Fn(PrefetchEvent) + Send + Sync + 'static,
+    {
         let gen_counter = self.generation_counter(&work_id);
         let generation = gen_counter.fetch_add(1, Ordering::AcqRel) + 1;
         self.inner.foreground_notify.notify_waiters();
@@ -289,6 +578,18 @@ impl TranslatorService {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
+            if rolling_summaries.len() > 2 {
+                let drop_n = rolling_summaries.len() - 2;
+                rolling_summaries.drain(0..drop_n);
+            }
+            let mut rolling_dialogues: Vec<DialogueTurn> = initial_dialogues
+                .into_iter()
+                .filter(|d| !d.translated.trim().is_empty())
+                .collect();
+            if rolling_dialogues.len() > 8 {
+                let drop_n = rolling_dialogues.len() - 8;
+                rolling_dialogues.drain(0..drop_n);
+            }
 
             for item in queued {
                 if gen_counter.load(Ordering::Acquire) != generation {
@@ -324,6 +625,7 @@ impl TranslatorService {
                         &work_id,
                         &item.page_bytes,
                         &rolling_summaries,
+                        &rolling_dialogues,
                         false,
                         Some((&gen_counter, generation)),
                     )
@@ -340,6 +642,13 @@ impl TranslatorService {
                             if rolling_summaries.len() > 2 {
                                 let drop_n = rolling_summaries.len() - 2;
                                 rolling_summaries.drain(0..drop_n);
+                            }
+                        }
+                        if !result.recent_dialogues.is_empty() {
+                            rolling_dialogues.extend(result.recent_dialogues.iter().cloned());
+                            if rolling_dialogues.len() > 8 {
+                                let drop_n = rolling_dialogues.len() - 8;
+                                rolling_dialogues.drain(0..drop_n);
                             }
                         }
                         on_event(PrefetchEvent::Done {
@@ -380,6 +689,7 @@ impl TranslatorService {
         work_id: &str,
         page_bytes: &[u8],
         prev_summaries: &[String],
+        prev_dialogues: &[DialogueTurn],
         force: bool,
         cancel_guard: Option<(&AtomicU64, u64)>,
     ) -> Result<PageTranslationResult> {
@@ -393,27 +703,50 @@ impl TranslatorService {
         let source_lang = cfg.effective_source_lang();
 
         let glossary = self.inner.cache.get_glossary(work_id)?;
-        let glossary_hash = compute_glossary_hash(&glossary, &cfg.style_prompt, &source_lang);
+        let characters = self.inner.cache.get_characters(work_id)?;
+        let context_hash = compute_context_hash_with_options(
+            &glossary,
+            &characters,
+            &cfg.style_prompt,
+            &source_lang,
+            cfg.skip_readable_hanzi,
+            cfg.smart_sfx_style,
+        );
 
-        // 1. Exact cache lookup unless forced.
+        // 1. Exact cache lookup unless forced (strictly work-scoped, falling back only to legacy
+        //    unowned rows where `work_id = ''`).
         if !force {
-            if let Some(cached) = self.inner.cache.get_exact(
+            if let Some(cached) = self.inner.cache.get_exact_for_work(
                 &page_hash,
+                work_id.trim(),
                 provider,
                 &model,
                 &target_lang,
-                &glossary_hash,
+                &context_hash,
             )? {
+                let _ = self.inner.cache.backfill_work_id(
+                    &page_hash,
+                    provider,
+                    &model,
+                    &target_lang,
+                    &context_hash,
+                    work_id.trim(),
+                );
                 return Ok(cached);
             }
         }
 
-        // 2. Load any prior manually edited bubbles so normal glossary-triggered re-translation
-        //    never silently overwrites user-curated edits.
+        // 2. Load any prior manually edited bubbles for THIS work so normal glossary/character-triggered
+        //    re-translation never silently overwrites user-curated edits, while never leaking edits
+        //    across distinct works that happen to share identical image bytes.
         let prior_edited = if !force {
-            self.inner
-                .cache
-                .get_latest_edited_for_profile(&page_hash, provider, &model, &target_lang)?
+            self.inner.cache.get_latest_edited_for_profile_for_work(
+                &page_hash,
+                work_id.trim(),
+                provider,
+                &model,
+                &target_lang,
+            )?
         } else {
             None
         };
@@ -435,7 +768,9 @@ impl TranslatorService {
         let mut total_completion_tokens: u64 = 0;
         let mut slice_summaries: Vec<String> = Vec::new();
         let mut raw_suggested: Vec<GlossaryEntry> = Vec::new();
+        let mut raw_suggested_characters: Vec<CharacterProfile> = Vec::new();
         let mut rolling_summaries: Vec<String> = prev_summaries.to_vec();
+        let mut rolling_dialogues: Vec<DialogueTurn> = prev_dialogues.to_vec();
 
         let mut bubbles = if !prepared.is_strip {
             check_not_cancelled(cancel_guard)?;
@@ -443,7 +778,14 @@ impl TranslatorService {
                 .slices
                 .first()
                 .ok_or_else(|| anyhow!("image preprocessor returned zero slices"))?;
-            let prompts = build_translation_prompts(&cfg, &glossary, &rolling_summaries, None);
+            let prompts = build_translation_prompts_with_context(
+                &cfg,
+                &glossary,
+                &characters,
+                &rolling_summaries,
+                &rolling_dialogues,
+                None,
+            );
             let output = call_provider_translate_slice(&cfg, &slice.jpeg_bytes, &prompts).await?;
             check_not_cancelled(cancel_guard)?;
 
@@ -454,15 +796,18 @@ impl TranslatorService {
                 slice_summaries.push(output.page_summary);
             }
             raw_suggested.extend(output.new_glossary);
+            raw_suggested_characters.extend(output.new_characters);
             deduplicate_single_page_bubbles(output.bubbles)
         } else {
             let mut sliced_candidates: Vec<SlicedBubble> = Vec::new();
             for slice in &prepared.slices {
                 check_not_cancelled(cancel_guard)?;
-                let prompts = build_translation_prompts(
+                let prompts = build_translation_prompts_with_context(
                     &cfg,
                     &glossary,
+                    &characters,
                     &rolling_summaries,
+                    &rolling_dialogues,
                     Some(SlicePromptHint {
                         index: slice.index,
                         total_slices: slice.total_slices,
@@ -485,7 +830,16 @@ impl TranslatorService {
                         rolling_summaries.drain(0..drop_n);
                     }
                 }
+                let slice_turns = extract_recent_dialogues(&output.bubbles, 6);
+                if !slice_turns.is_empty() {
+                    rolling_dialogues.extend(slice_turns);
+                    if rolling_dialogues.len() > 8 {
+                        let drop_n = rolling_dialogues.len() - 8;
+                        rolling_dialogues.drain(0..drop_n);
+                    }
+                }
                 raw_suggested.extend(output.new_glossary);
+                raw_suggested_characters.extend(output.new_characters);
 
                 for bubble in output.bubbles {
                     sliced_candidates.push(make_sliced_bubble(slice, bubble));
@@ -494,13 +848,24 @@ impl TranslatorService {
             deduplicate_slice_bubbles(sliced_candidates)
         };
 
-        // 4. Preserve any manually edited bubbles from prior translations on normal re-translation.
+        // 4. Conservative Hanzi/numeric equivalence auto-skip (never hides false friends).
+        apply_hanzi_equivalence_skip(&mut bubbles, &target_lang, cfg.skip_readable_hanzi);
+
+        // 5. Pixel-level border sampling, uniformity analysis, and smart SFX/sign style assignment.
+        if let Some(ref sampling_rgb) = prepared.sampling_rgb {
+            refine_bubbles_visually(sampling_rgb, &mut bubbles, cfg.smart_sfx_style);
+        }
+
+        // 6. Preserve any manually edited bubbles from prior translations on normal re-translation.
         if let Some(prev_res) = prior_edited {
             bubbles = merge_preserved_edited_bubbles(bubbles, &prev_res.bubbles);
         }
 
-        // 5. Deduplicate suggested glossary against existing glossary & across slices.
+        // 7. Deduplicate suggested glossary & character personas and extract recent dialogue turns.
         let suggested_glossary = deduplicate_suggested_glossary(&glossary, raw_suggested);
+        let suggested_characters =
+            deduplicate_suggested_characters(&characters, raw_suggested_characters);
+        let recent_dialogues = extract_recent_dialogues(&bubbles, 8);
         let page_summary = join_unique_summaries(&slice_summaries);
 
         let result = PageTranslationResult {
@@ -511,6 +876,8 @@ impl TranslatorService {
             page_summary,
             bubbles,
             suggested_glossary,
+            suggested_characters,
+            recent_dialogues,
             from_cache: false,
             prompt_tokens: total_prompt_tokens,
             completion_tokens: total_completion_tokens,
@@ -520,12 +887,19 @@ impl TranslatorService {
 
         check_not_cancelled(cancel_guard)?;
 
-        // 6. Persist result cache & merge newly discovered unlocked glossary terms.
-        self.inner.cache.put_translation(&glossary_hash, &result)?;
+        // 8. Persist result cache & merge newly discovered unlocked glossary/character entries.
+        self.inner
+            .cache
+            .put_translation_for_work(work_id.trim(), &context_hash, &result)?;
         if !work_id.trim().is_empty() && !result.suggested_glossary.is_empty() {
             self.inner
                 .cache
                 .merge_suggested_glossary(work_id, &result.suggested_glossary)?;
+        }
+        if !work_id.trim().is_empty() && !result.suggested_characters.is_empty() {
+            self.inner
+                .cache
+                .merge_suggested_characters(work_id, &result.suggested_characters)?;
         }
 
         Ok(result)
@@ -545,8 +919,10 @@ fn merge_preserved_edited_bubbles(
     mut fresh: Vec<BubbleTranslation>,
     previous: &[BubbleTranslation],
 ) -> Vec<BubbleTranslation> {
-    let edited_prev: Vec<&BubbleTranslation> =
-        previous.iter().filter(|b| b.user_edited).collect();
+    let edited_prev: Vec<&BubbleTranslation> = previous
+        .iter()
+        .filter(|b| b.user_edited || b.keep_original_overridden)
+        .collect();
     if edited_prev.is_empty() {
         return fresh;
     }
@@ -576,10 +952,22 @@ fn merge_preserved_edited_bubbles(
 
         if let Some(idx) = target_idx {
             matched_fresh[idx] = true;
-            fresh[idx].translated = prev.translated.clone();
-            fresh[idx].notes = prev.notes.clone();
-            fresh[idx].user_edited = true;
-        } else {
+            if prev.user_edited {
+                fresh[idx].translated = prev.translated.clone();
+                fresh[idx].notes = prev.notes.clone();
+                fresh[idx].user_edited = true;
+            }
+            if prev.keep_original_overridden {
+                fresh[idx].keep_original = prev.keep_original;
+                if prev.render_style.is_some() {
+                    fresh[idx].render_style = prev.render_style.clone();
+                }
+                if prev.prev_render_style.is_some() {
+                    fresh[idx].prev_render_style = prev.prev_render_style.clone();
+                }
+                fresh[idx].keep_original_overridden = true;
+            }
+        } else if prev.user_edited {
             unmatched_edited.push(prev.clone());
         }
     }
@@ -608,6 +996,42 @@ fn deduplicate_suggested_glossary(
                 source: src.to_string(),
                 target: tgt.to_string(),
                 note: entry.note.trim().to_string(),
+                locked: false,
+            });
+        }
+    }
+    out
+}
+
+fn deduplicate_suggested_characters(
+    existing: &[CharacterProfile],
+    raw_suggested: Vec<CharacterProfile>,
+) -> Vec<CharacterProfile> {
+    let mut seen: HashSet<String> = existing
+        .iter()
+        .map(|c| c.name.trim().to_lowercase())
+        .collect();
+    let mut out = Vec::new();
+    for ch in raw_suggested {
+        let name = ch.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if seen.insert(name.to_lowercase()) {
+            let mut aliases: Vec<String> = ch
+                .aliases
+                .iter()
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case(name))
+                .collect();
+            aliases.sort();
+            aliases.dedup();
+            out.push(CharacterProfile {
+                name: name.to_string(),
+                aliases,
+                first_person: ch.first_person.trim().to_string(),
+                speech_style: ch.speech_style.trim().to_string(),
+                relations: ch.relations.trim().to_string(),
                 locked: false,
             });
         }
@@ -648,6 +1072,13 @@ mod tests {
             text_color: "#111111".to_string(),
             confidence: 0.9,
             user_edited: edited,
+            bg_uniformity: None,
+            render_style: None,
+            patch_shape: None,
+            keep_original: false,
+            compacted: false,
+            prev_render_style: None,
+            keep_original_overridden: false,
         }
     }
 

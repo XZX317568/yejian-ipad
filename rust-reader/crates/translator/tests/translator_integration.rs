@@ -399,8 +399,12 @@ async fn openai_compatible_dirty_markdown_json_and_base_url_normalization() {
     let b = &res.bubbles[0];
     assert_eq!(b.id, "b1");
     assert_eq!(b.box_2d, [0, 511, 220, 1000]);
-    assert_eq!(b.bg_color, "#FFFFFF");
+    // Visual border sampling detects the true #F0F0F0 paper fill on the synthetic PNG.
+    assert_eq!(b.bg_color, "#F0F0F0");
     assert_eq!(b.text_color, "#111111");
+    assert!(b.bg_uniformity.unwrap_or(0.0) > 0.95);
+    assert_eq!(b.render_style.as_deref(), Some("soft_patch"));
+    assert_eq!(b.patch_shape.as_deref(), Some("ellipse"));
     assert_eq!(b.confidence, 1.0);
     assert_eq!(b.translated, "站住别动！");
 
@@ -887,4 +891,1224 @@ async fn test_connection_and_prefetch_cancellation_guard() {
         }
         other => panic!("expected two PrefetchEvent::Done, got {other:?}"),
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn visual_sampling_hanzi_skip_and_smart_sfx_styles_end_to_end() {
+    // Build a synthetic 800x1000 manga page with:
+    // - Upper-left warm cream speech bubble (#F5EEE2)
+    // - Upper-right dark narration box (#181818)
+    // - Lower half busy checkerboard artwork for SFX & Sign
+    let mut img = image::RgbImage::from_pixel(800, 1000, image::Rgb([245, 238, 226]));
+    for y in 40..280 {
+        for x in 420..760 {
+            img.put_pixel(x, y, image::Rgb([24, 24, 24]));
+        }
+    }
+    for y in 450..960 {
+        for x in 20..780 {
+            let v = if ((x / 6) + (y / 6)) % 2 == 0 { 242 } else { 28 };
+            img.put_pixel(x, y, image::Rgb([v, v, v]));
+        }
+    }
+    let mut png_bytes = Vec::new();
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .unwrap();
+
+    let server = MockServer::start(|_req| async move {
+        let model_json = serde_json::json!({
+            "page_summary": "角色步入东京站并响起轰鸣。",
+            "bubbles": [
+                {
+                    "id": "b_dialogue",
+                    "box_2d": [80, 60, 260, 320],
+                    "kind": "dialogue",
+                    "direction": "vertical",
+                    "original": "大丈夫！",
+                    "translated": "没关系！",
+                    "bg_color": "#FFFFFF",
+                    "text_color": "#111111",
+                    "confidence": 0.96
+                },
+                {
+                    "id": "b_hanzi_skip",
+                    "box_2d": [80, 460, 220, 720],
+                    "kind": "sign",
+                    "direction": "horizontal",
+                    "original": "東京駅",
+                    "translated": "东京站",
+                    "bg_color": "#FFFFFF",
+                    "text_color": "#111111",
+                    "confidence": 0.94
+                },
+                {
+                    "id": "b_hanzi_chapter",
+                    "box_2d": [290, 60, 390, 320],
+                    "kind": "sign",
+                    "direction": "horizontal",
+                    "original": "第13話",
+                    "translated": "第13话",
+                    "bg_color": "#FFFFFF",
+                    "text_color": "#111111",
+                    "confidence": 0.95
+                },
+                {
+                    "id": "b_sfx_busy",
+                    "box_2d": [520, 80, 700, 360],
+                    "kind": "sfx",
+                    "direction": "horizontal",
+                    "original": "ドゴォン",
+                    "translated": "轰隆！",
+                    "bg_color": "#FFFFFF",
+                    "text_color": "#111111",
+                    "confidence": 0.9
+                },
+                {
+                    "id": "b_sign_busy",
+                    "box_2d": [520, 440, 700, 720],
+                    "kind": "sign",
+                    "direction": "horizontal",
+                    "original": "EXIT ONLY",
+                    "translated": "仅限出口",
+                    "bg_color": "#FFFFFF",
+                    "text_color": "#111111",
+                    "confidence": 0.91
+                }
+            ],
+            "new_glossary": [],
+            "new_characters": []
+        });
+        let resp = serde_json::json!({
+            "candidates": [{
+                "content": { "parts": [{ "text": model_json.to_string() }] },
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": { "promptTokenCount": 500, "candidatesTokenCount": 200 }
+        });
+        (StatusCode::OK, resp.to_string())
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let svc = TranslatorService::open(tmp.path()).unwrap();
+    svc.save_config(TranslatorConfig {
+        enabled: true,
+        provider: ProviderKind::GeminiNative,
+        base_url: server.base_url(),
+        api_key: "AIza-visual-test".to_string(),
+        model: "gemini-2.5-flash".to_string(),
+        ..TranslatorConfig::default()
+    })
+    .unwrap();
+
+    let res = svc
+        .translate_page("work-visual", &png_bytes, &[], false)
+        .await
+        .unwrap();
+
+    // 1. False friend "大丈夫" -> "没关系！" must NOT be skipped; warm cream paper sampled.
+    let dlg = res.bubbles.iter().find(|b| b.id == "b_dialogue").unwrap();
+    assert!(!dlg.keep_original);
+    assert_eq!(dlg.render_style.as_deref(), Some("soft_patch"));
+    assert_eq!(dlg.patch_shape.as_deref(), Some("ellipse"));
+    assert!(dlg.bg_uniformity.unwrap_or(0.0) > 0.9);
+    // Warm cream (#F5EEE2) sampled accurately (allow minor JPEG compression tolerance).
+    assert_ne!(dlg.bg_color, "#FFFFFF");
+
+    // 2. "東京駅" -> "东京站" has different semantics ("駅"->"站" not pure simplified), wait:
+    // check "第13話" -> "第13话" IS exact Hanzi equivalence and MUST be kept original!
+    let ch = res.bubbles.iter().find(|b| b.id == "b_hanzi_chapter").unwrap();
+    assert!(ch.keep_original, "第13話 / 第13话 should auto-skip");
+    assert_eq!(ch.render_style.as_deref(), Some("keep_original"));
+
+    // 3. Busy checkerboard SFX becomes transparent outlined_text.
+    let sfx = res.bubbles.iter().find(|b| b.id == "b_sfx_busy").unwrap();
+    assert_eq!(sfx.render_style.as_deref(), Some("outlined_text"));
+    assert!(sfx.bg_uniformity.unwrap_or(1.0) < 0.72);
+
+    // 4. Busy checkerboard Sign becomes unobtrusive floating_note.
+    let sign = res.bubbles.iter().find(|b| b.id == "b_sign_busy").unwrap();
+    assert_eq!(sign.render_style.as_deref(), Some("floating_note"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn character_persona_memory_dialogue_window_and_text_only_compact_flow() {
+    use yejian_translator::{CharacterProfile, CompactBubbleRequest, DialogueTurn};
+
+    let call_num = Arc::new(AtomicUsize::new(0));
+    let call_num_srv = Arc::clone(&call_num);
+
+    let server = MockServer::start(move |req| {
+        let idx = call_num_srv.fetch_add(1, Ordering::SeqCst);
+        let body = req.json_body();
+        async move {
+            // Detect compact retranslation request (text-only: no inline_data part).
+            let parts = body["contents"][0]["parts"].as_array().cloned().unwrap_or_default();
+            let has_image = parts.iter().any(|p| p.get("inline_data").is_some());
+            if !has_image {
+                let compact_json = serde_json::json!({
+                    "items": [
+                        { "id": "b1", "translated": "快住手！" },
+                        { "id": "b2", "translated": "不应覆盖人工编辑" }
+                    ]
+                });
+                let resp = serde_json::json!({
+                    "candidates": [{
+                        "content": { "parts": [{ "text": compact_json.to_string() }] },
+                        "finishReason": "STOP"
+                    }],
+                    "usageMetadata": { "promptTokenCount": 90, "candidatesTokenCount": 30 }
+                });
+                return (StatusCode::OK, resp.to_string());
+            }
+
+            let model_json = serde_json::json!({
+                "page_summary": format!("第 {} 次推理摘要", idx + 1),
+                "bubbles": [
+                    {
+                        "id": "b1",
+                        "box_2d": [100, 100, 260, 260],
+                        "kind": "dialogue",
+                        "direction": "vertical",
+                        "original": "やめてくれ！",
+                        "translated": "拜托你现在立刻马上赶紧住手不要再继续了！",
+                        "confidence": 0.95
+                    },
+                    {
+                        "id": "b2",
+                        "box_2d": [320, 100, 480, 260],
+                        "kind": "dialogue",
+                        "direction": "vertical",
+                        "original": "わかった",
+                        "translated": "我知道了",
+                        "confidence": 0.94
+                    }
+                ],
+                "new_glossary": [],
+                "new_characters": [
+                    {
+                        "name": "玲奈",
+                        "aliases": ["レイナ"],
+                        "first_person": "本小姐",
+                        "speech_style": "元气傲娇",
+                        "relations": "主角搭档"
+                    }
+                ]
+            });
+            let resp = serde_json::json!({
+                "candidates": [{
+                    "content": { "parts": [{ "text": model_json.to_string() }] },
+                    "finishReason": "STOP"
+                }],
+                "usageMetadata": { "promptTokenCount": 300, "candidatesTokenCount": 120 }
+            });
+            (StatusCode::OK, resp.to_string())
+        }
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let svc = TranslatorService::open(tmp.path()).unwrap();
+    svc.save_config(TranslatorConfig {
+        enabled: true,
+        provider: ProviderKind::GeminiNative,
+        base_url: server.base_url(),
+        api_key: "AIza-persona-compact-test".to_string(),
+        model: "gemini-2.5-flash".to_string(),
+        ..TranslatorConfig::default()
+    })
+    .unwrap();
+
+    let page1 = make_test_png(600, 900, [255, 255, 255]);
+    let prev_turns = vec![DialogueTurn {
+        speaker: "主角".to_string(),
+        original: "行くぞ".to_string(),
+        translated: "出发吧！".to_string(),
+    }];
+
+    // 1. First translation injects recent dialogues and auto-extracts unlocked character persona.
+    let res1 = svc
+        .translate_page_with_context("work-persona", &page1, &["前页摘要".to_string()], &prev_turns, false)
+        .await
+        .unwrap();
+    assert_eq!(res1.suggested_characters.len(), 1);
+    assert_eq!(res1.recent_dialogues.len(), 2);
+
+    let saved_chars = svc.get_characters("work-persona").unwrap();
+    assert_eq!(saved_chars.len(), 1);
+    assert_eq!(saved_chars[0].name, "玲奈");
+    assert!(!saved_chars[0].locked);
+
+    // Verify first prompt contained the recent dialogue sliding window.
+    let req0_text = server.captured_requests()[0].json_body()["contents"][0]["parts"][1]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(req0_text.contains("近期对话滑动窗口"));
+    assert!(req0_text.contains("出发吧！"));
+
+    // 2. Manually edit b2 so compact retranslation must NOT overwrite it.
+    svc.update_bubble(&res1.page_hash, "b2", "人工精校：明白！", None)
+        .unwrap();
+
+    // 3. Run text-only compact retranslation on b1 and b2.
+    let compacted = svc
+        .compact_bubbles(
+            "work-persona",
+            &res1.page_hash,
+            vec![
+                CompactBubbleRequest {
+                    id: "b1".to_string(),
+                    original: "やめてくれ！".to_string(),
+                    translated: "拜托你现在立刻马上赶紧住手不要再继续了！".to_string(),
+                    target_max_chars: 6,
+                    direction: "vertical".to_string(),
+                },
+                CompactBubbleRequest {
+                    id: "b2".to_string(),
+                    original: "わかった".to_string(),
+                    translated: "人工精校：明白！".to_string(),
+                    target_max_chars: 4,
+                    direction: "vertical".to_string(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    let b1 = compacted.bubbles.iter().find(|b| b.id == "b1").unwrap();
+    let b2 = compacted.bubbles.iter().find(|b| b.id == "b2").unwrap();
+    assert_eq!(b1.translated, "快住手！");
+    assert!(b1.compacted);
+    assert!(!b1.user_edited);
+    assert_eq!(b2.translated, "人工精校：明白！");
+    assert!(b2.user_edited);
+    assert!(!b2.compacted);
+
+    // Verify compact HTTP call sent zero image parts.
+    let compact_req_parts = server.captured_requests()[1].json_body()["contents"][0]["parts"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(compact_req_parts.iter().all(|p| p.get("inline_data").is_none()));
+
+    // 4. Lock a character persona -> cache hash changes -> triggers fresh call injecting [锁定人设].
+    svc.save_characters(
+        "work-persona",
+        vec![CharacterProfile {
+            name: "玲奈".to_string(),
+            aliases: vec!["レイナ".to_string()],
+            first_person: "本大爷".to_string(),
+            speech_style: "豪爽直率".to_string(),
+            relations: "队长".to_string(),
+            locked: true,
+        }],
+    )
+    .unwrap();
+
+    let res2 = svc
+        .translate_page("work-persona", &page1, &[], false)
+        .await
+        .unwrap();
+    assert!(!res2.from_cache, "locking character persona must invalidate stale cache");
+    let b2_after = res2.bubbles.iter().find(|b| b.id == "b2").unwrap();
+    assert_eq!(b2_after.translated, "人工精校：明白！");
+    assert!(b2_after.user_edited);
+
+    let req2_text = server.captured_requests()[2].json_body()["contents"][0]["parts"][1]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(req2_text.contains("[锁定人设] 玲奈"));
+    assert!(req2_text.contains("自称：本大爷"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn falsifier_r1_regression_guards_cache_switches_compact_style_prefetch_and_dialogues() {
+    use yejian_translator::{
+        BubblePatch, CompactBubbleRequest, CompactError, DialogueTurn,
+    };
+
+    // Upper half: solid cream (#F5EEE2); lower half: high-contrast checkerboard for busy SFX.
+    let mut img = RgbImage::from_pixel(800, 1000, Rgb([245, 238, 226]));
+    for y in 460..960 {
+        for x in 20..780 {
+            let v = if ((x / 6) + (y / 6)) % 2 == 0 { 242 } else { 24 };
+            img.put_pixel(x, y, Rgb([v, v, v]));
+        }
+    }
+    let mut page_png = Vec::new();
+    DynamicImage::ImageRgb8(img)
+        .write_to(&mut Cursor::new(&mut page_png), image::ImageFormat::Png)
+        .unwrap();
+
+    let server = MockServer::start(|req| async move {
+        let body = req.json_body();
+        let parts = body["contents"][0]["parts"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let has_image = parts.iter().any(|p| p.get("inline_data").is_some());
+        if !has_image {
+            let compact_json = json!({
+                "items": [
+                    { "id": "b_ff", "translated": "没事！" }
+                ]
+            });
+            return (StatusCode::OK, gemini_ok_response(compact_json, 60, 20));
+        }
+
+        let model_json = json!({
+            "page_summary": "回归验证页摘要。",
+            "bubbles": [
+                {
+                    "id": "b_dlg",
+                    "box_2d": [60, 60, 240, 320],
+                    "kind": "dialogue",
+                    "direction": "vertical",
+                    "original": "やめてくれ！",
+                    "translated": "快点给我停下来！",
+                    "bg_color": "#FFFFFF",
+                    "text_color": "#111111",
+                    "confidence": 0.95
+                },
+                {
+                    "id": "b_ff",
+                    "box_2d": [60, 420, 240, 720],
+                    "kind": "dialogue",
+                    "direction": "vertical",
+                    "original": "大丈夫",
+                    "translated": "大丈夫",
+                    "bg_color": "#FFFFFF",
+                    "text_color": "#111111",
+                    "confidence": 0.92
+                },
+                {
+                    "id": "b_hanzi",
+                    "box_2d": [270, 60, 380, 340],
+                    "kind": "sign",
+                    "direction": "horizontal",
+                    "original": "第13話",
+                    "translated": "第13话",
+                    "bg_color": "#FFFFFF",
+                    "text_color": "#111111",
+                    "confidence": 0.96
+                },
+                {
+                    "id": "b_sfx",
+                    "box_2d": [520, 80, 700, 360],
+                    "kind": "sfx",
+                    "direction": "horizontal",
+                    "original": "ドゴォン",
+                    "translated": "轰隆！",
+                    "bg_color": "#FFFFFF",
+                    "text_color": "#111111",
+                    "confidence": 0.90
+                },
+                {
+                    "id": "b_sfx2",
+                    "box_2d": [520, 420, 700, 720],
+                    "kind": "sfx",
+                    "direction": "horizontal",
+                    "original": "バキッ",
+                    "translated": "咔嚓！",
+                    "bg_color": "#FFFFFF",
+                    "text_color": "#111111",
+                    "confidence": 0.91
+                }
+            ],
+            "new_glossary": [],
+            "new_characters": []
+        });
+        (StatusCode::OK, gemini_ok_response(model_json, 400, 120))
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let svc = TranslatorService::open(tmp.path()).unwrap();
+    svc.save_config(TranslatorConfig {
+        enabled: true,
+        provider: ProviderKind::GeminiNative,
+        base_url: server.base_url(),
+        api_key: "AIza-r1-regression-key".to_string(),
+        model: "gemini-2.5-flash".to_string(),
+        ..TranslatorConfig::default()
+    })
+    .unwrap();
+
+    // 1. Initial translate with default switches (skip_readable_hanzi=true, smart_sfx_style=true).
+    let res1 = svc
+        .translate_page("work-r1", &page_png, &[], false)
+        .await
+        .unwrap();
+    assert!(!res1.from_cache);
+    assert_eq!(server.hits(), 1);
+
+    // P2-3: VLM verbatim copy of Japanese false friend "大丈夫" must NOT be auto-skipped.
+    let b_ff = res1.bubbles.iter().find(|b| b.id == "b_ff").unwrap();
+    assert!(!b_ff.keep_original);
+    assert_ne!(b_ff.render_style.as_deref(), Some("keep_original"));
+
+    // Readable hanzi "第13話" -> "第13话" IS auto-skipped.
+    let b_hanzi = res1.bubbles.iter().find(|b| b.id == "b_hanzi").unwrap();
+    assert!(b_hanzi.keep_original);
+    assert_eq!(b_hanzi.render_style.as_deref(), Some("keep_original"));
+
+    // Busy SFX resolves to outlined_text.
+    let b_sfx = res1.bubbles.iter().find(|b| b.id == "b_sfx").unwrap();
+    assert_eq!(b_sfx.render_style.as_deref(), Some("outlined_text"));
+
+    // 2. P1-3: Toggle keep_original true -> false on outlined_text SFX restores outlined_text
+    //    and leaves user_edited == false (edited_bubbles remains 0).
+    let kept = svc
+        .patch_bubble(
+            &res1.page_hash,
+            "b_sfx",
+            BubblePatch {
+                keep_original: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let sfx_kept = kept.bubbles.iter().find(|b| b.id == "b_sfx").unwrap();
+    assert!(sfx_kept.keep_original);
+    assert_eq!(sfx_kept.render_style.as_deref(), Some("keep_original"));
+    assert_eq!(sfx_kept.prev_render_style.as_deref(), Some("outlined_text"));
+    assert!(!sfx_kept.user_edited);
+    assert!(sfx_kept.keep_original_overridden);
+    assert_eq!(svc.stats().unwrap().edited_bubbles, 0);
+
+    let restored = svc
+        .patch_bubble(
+            &res1.page_hash,
+            "b_sfx",
+            BubblePatch {
+                keep_original: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let sfx_restored = restored.bubbles.iter().find(|b| b.id == "b_sfx").unwrap();
+    assert!(!sfx_restored.keep_original);
+    assert_eq!(sfx_restored.render_style.as_deref(), Some("outlined_text"));
+    assert!(!sfx_restored.user_edited);
+
+    // 3. P2-1: Manual text edit immediately refreshes recent_dialogues.
+    let edited = svc
+        .update_bubble(&res1.page_hash, "b_dlg", "人工精校台词", None)
+        .unwrap();
+    assert!(
+        edited
+            .recent_dialogues
+            .iter()
+            .any(|d| d.translated == "人工精校台词")
+    );
+    assert!(
+        !edited
+            .recent_dialogues
+            .iter()
+            .any(|d| d.translated == "快点给我停下来！")
+    );
+
+    // 4. P1-2: Compact validation & pre-filtering must burn ZERO VLM calls.
+    let hits_before_invalid = server.hits();
+    let err_bad = svc
+        .compact_bubbles(
+            "work-r1",
+            &res1.page_hash,
+            vec![CompactBubbleRequest {
+                id: "b_ff".to_string(),
+                original: "大丈夫".to_string(),
+                translated: "大丈夫".to_string(),
+                direction: "vertical".to_string(),
+                target_max_chars: 0,
+            }],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_bad.downcast_ref::<CompactError>(),
+        Some(CompactError::BadRequest(_))
+    ));
+    assert_eq!(server.hits(), hits_before_invalid);
+
+    let err_missing = svc
+        .compact_bubbles(
+            "work-r1",
+            "nonexistent_hash_0000",
+            vec![CompactBubbleRequest {
+                id: "b_ff".to_string(),
+                original: "大丈夫".to_string(),
+                translated: "大丈夫".to_string(),
+                direction: "vertical".to_string(),
+                target_max_chars: 4,
+            }],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_missing.downcast_ref::<CompactError>(),
+        Some(CompactError::NotFound(_))
+    ));
+    assert_eq!(server.hits(), hits_before_invalid);
+
+    // Targeting only user_edited b_dlg returns cached page immediately with 0 VLM calls.
+    let noop_compact = svc
+        .compact_bubbles(
+            "work-r1",
+            &res1.page_hash,
+            vec![CompactBubbleRequest {
+                id: "b_dlg".to_string(),
+                original: "やめてくれ！".to_string(),
+                translated: "人工精校台词".to_string(),
+                direction: "vertical".to_string(),
+                target_max_chars: 4,
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(server.hits(), hits_before_invalid);
+    assert_eq!(
+        noop_compact
+            .bubbles
+            .iter()
+            .find(|b| b.id == "b_dlg")
+            .unwrap()
+            .translated,
+        "人工精校台词"
+    );
+
+    // Compacting eligible b_ff makes 1 text-only VLM call and syncs recent_dialogues (P2-1).
+    let compacted = svc
+        .compact_bubbles(
+            "work-r1",
+            &res1.page_hash,
+            vec![CompactBubbleRequest {
+                id: "b_ff".to_string(),
+                original: "大丈夫".to_string(),
+                translated: "大丈夫".to_string(),
+                direction: "vertical".to_string(),
+                target_max_chars: 3,
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(server.hits(), hits_before_invalid + 1);
+    assert!(
+        compacted
+            .recent_dialogues
+            .iter()
+            .any(|d| d.translated == "没事！")
+    );
+
+    // 5. P1-1: Turning off skip_readable_hanzi & smart_sfx_style invalidates cache naturally,
+    //    applies updated switches to untouched bubbles, and preserves edited/overridden bubbles.
+    let mut cfg = svc.get_config();
+    cfg.skip_readable_hanzi = false;
+    cfg.smart_sfx_style = false;
+    svc.save_config(cfg).unwrap();
+
+    let res_off = svc
+        .translate_page("work-r1", &page_png, &[], false)
+        .await
+        .unwrap();
+    assert!(!res_off.from_cache, "toggling visual switches must invalidate stale cache");
+    assert_eq!(server.hits(), hits_before_invalid + 2);
+
+    let hanzi_off = res_off.bubbles.iter().find(|b| b.id == "b_hanzi").unwrap();
+    assert!(!hanzi_off.keep_original);
+    assert_eq!(hanzi_off.render_style.as_deref(), Some("soft_patch"));
+
+    let sfx2_off = res_off.bubbles.iter().find(|b| b.id == "b_sfx2").unwrap();
+    assert_eq!(sfx2_off.render_style.as_deref(), Some("soft_patch"));
+
+    // Manually edited dialogue is still preserved across cache invalidation.
+    let dlg_off = res_off.bubbles.iter().find(|b| b.id == "b_dlg").unwrap();
+    assert_eq!(dlg_off.translated, "人工精校台词");
+    assert!(dlg_off.user_edited);
+
+    // 6. P1-5: schedule_prefetch_with_context injects initial_dialogues into the first prefetched page.
+    let prefetch_page = make_test_png(600, 900, [225, 228, 232]);
+    let done_events = Arc::new(Mutex::new(Vec::<PrefetchEvent>::new()));
+    let done_clone = Arc::clone(&done_events);
+    let hits_before_prefetch = server.hits();
+    svc.schedule_prefetch_with_context(
+        "work-r1-prefetch".to_string(),
+        vec![PrefetchPageItem {
+            page_index: 1,
+            page_bytes: prefetch_page,
+        }],
+        vec!["锚点页剧情摘要".to_string()],
+        vec![DialogueTurn {
+            speaker: "路飞".to_string(),
+            original: "いくぞ".to_string(),
+            translated: "预译滑动窗口台词！".to_string(),
+        }],
+        move |ev| {
+            done_clone.lock().push(ev);
+        },
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while done_events.lock().is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(done_events.lock().len(), 1);
+    assert_eq!(server.hits(), hits_before_prefetch + 1);
+    let prefetch_prompt = server
+        .captured_requests()
+        .last()
+        .unwrap()
+        .json_body()["contents"][0]["parts"][1]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(prefetch_prompt.contains("锚点页剧情摘要"));
+    assert!(prefetch_prompt.contains("近期对话滑动窗口"));
+    assert!(prefetch_prompt.contains("预译滑动窗口台词！"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn falsifier_r2_multi_context_cache_toggle_edits_compact_and_furo_guard() {
+    use yejian_translator::{CompactBubbleRequest, GlossaryEntry};
+
+    // Upper half solid warm paper, lower half checkerboard for busy SFX.
+    let mut img = RgbImage::from_pixel(800, 1000, Rgb([245, 238, 226]));
+    for y in 480..960 {
+        for x in 20..780 {
+            let v = if ((x / 6) + (y / 6)) % 2 == 0 { 242 } else { 20 };
+            img.put_pixel(x, y, Rgb([v, v, v]));
+        }
+    }
+    let mut page_png = Vec::new();
+    DynamicImage::ImageRgb8(img)
+        .write_to(&mut Cursor::new(&mut page_png), image::ImageFormat::Png)
+        .unwrap();
+
+    let server = MockServer::start(|req| async move {
+        let body = req.json_body();
+        let parts = body["contents"][0]["parts"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let has_image = parts.iter().any(|p| p.get("inline_data").is_some());
+        if !has_image {
+            let compact_json = json!({
+                "items": [
+                    { "id": "b_furo", "translated": "澡堂" }
+                ]
+            });
+            return (StatusCode::OK, gemini_ok_response(compact_json, 50, 20));
+        }
+
+        let model_json = json!({
+            "page_summary": "R2 多上下文回归测试摘要。",
+            "bubbles": [
+                {
+                    "id": "b_edit",
+                    "box_2d": [60, 60, 220, 340],
+                    "kind": "dialogue",
+                    "direction": "vertical",
+                    "original": "行こう",
+                    "translated": "初始对白译文",
+                    "bg_color": "#FFFFFF",
+                    "text_color": "#111111",
+                    "confidence": 0.95
+                },
+                {
+                    "id": "b_furo",
+                    "box_2d": [60, 420, 220, 720],
+                    "kind": "sign",
+                    "direction": "horizontal",
+                    "original": "風呂",
+                    "translated": "風呂",
+                    "bg_color": "#FFFFFF",
+                    "text_color": "#111111",
+                    "confidence": 0.92
+                },
+                {
+                    "id": "b_hanzi",
+                    "box_2d": [260, 60, 380, 340],
+                    "kind": "sign",
+                    "direction": "horizontal",
+                    "original": "第13話",
+                    "translated": "第13话",
+                    "bg_color": "#FFFFFF",
+                    "text_color": "#111111",
+                    "confidence": 0.96
+                },
+                {
+                    "id": "b_sfx",
+                    "box_2d": [540, 80, 740, 420],
+                    "kind": "sfx",
+                    "direction": "horizontal",
+                    "original": "ドゴォン",
+                    "translated": "轰隆！",
+                    "bg_color": "#FFFFFF",
+                    "text_color": "#111111",
+                    "confidence": 0.91
+                }
+            ],
+            "new_glossary": [],
+            "new_characters": []
+        });
+        (StatusCode::OK, gemini_ok_response(model_json, 320, 110))
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let svc = TranslatorService::open(tmp.path()).unwrap();
+    svc.save_config(TranslatorConfig {
+        enabled: true,
+        provider: ProviderKind::GeminiNative,
+        base_url: server.base_url(),
+        api_key: "{{SECRET_r2guard1}}".to_string(),
+        model: "gemini-2.5-flash".to_string(),
+        ..TranslatorConfig::default()
+    })
+    .unwrap();
+
+    // 1. Translate with (true, true) -> Row #1 (H1).
+    let res_on = svc
+        .translate_page("work-r2", &page_png, &[], false)
+        .await
+        .unwrap();
+    let page_hash = res_on.page_hash.clone();
+    assert!(!res_on.from_cache);
+    // R2-P2: Japanese false friend "風呂" -> "風呂" must NEVER be auto-skipped!
+    let b_furo = res_on.bubbles.iter().find(|b| b.id == "b_furo").unwrap();
+    assert!(!b_furo.keep_original, "風呂 must not be auto-skipped");
+    assert_ne!(b_furo.render_style.as_deref(), Some("keep_original"));
+    // Readable Hanzi & busy SFX apply smart styles in H1.
+    assert!(
+        res_on
+            .bubbles
+            .iter()
+            .find(|b| b.id == "b_hanzi")
+            .unwrap()
+            .keep_original
+    );
+    assert_eq!(
+        res_on
+            .bubbles
+            .iter()
+            .find(|b| b.id == "b_sfx")
+            .unwrap()
+            .render_style
+            .as_deref(),
+        Some("outlined_text")
+    );
+
+    // 2. Toggle to (false, false) -> Row #2 (H2, newer created_at, all soft_patch).
+    let mut cfg = svc.get_config();
+    cfg.skip_readable_hanzi = false;
+    cfg.smart_sfx_style = false;
+    svc.save_config(cfg.clone()).unwrap();
+
+    let res_off = svc
+        .translate_page("work-r2", &page_png, &[], false)
+        .await
+        .unwrap();
+    assert!(!res_off.from_cache);
+    assert!(
+        !res_off
+            .bubbles
+            .iter()
+            .find(|b| b.id == "b_hanzi")
+            .unwrap()
+            .keep_original
+    );
+    assert_eq!(
+        res_off
+            .bubbles
+            .iter()
+            .find(|b| b.id == "b_sfx")
+            .unwrap()
+            .render_style
+            .as_deref(),
+        Some("soft_patch")
+    );
+
+    // 3. Toggle BACK to (true, true) -> active context hash is H1 again!
+    cfg.skip_readable_hanzi = true;
+    cfg.smart_sfx_style = true;
+    svc.save_config(cfg.clone()).unwrap();
+
+    // R2-P1: get_cached (even WITHOUT work_id) MUST return H1, NOT newer stale H2!
+    let cached_back = svc.get_cached(&page_hash).unwrap().unwrap();
+    assert!(
+        cached_back
+            .bubbles
+            .iter()
+            .find(|b| b.id == "b_hanzi")
+            .unwrap()
+            .keep_original,
+        "get_cached must hit active H1 row, not stale H2"
+    );
+    assert_eq!(
+        cached_back
+            .bubbles
+            .iter()
+            .find(|b| b.id == "b_sfx")
+            .unwrap()
+            .render_style
+            .as_deref(),
+        Some("outlined_text")
+    );
+
+    // R2-P1: update_bubble (WITHOUT work_id) MUST edit H1 and survive subsequent translate_page!
+    let edited_back = svc
+        .update_bubble(&page_hash, "b_edit", "切回智能模式后二次人工精校", None)
+        .unwrap();
+    assert_eq!(
+        edited_back
+            .bubbles
+            .iter()
+            .find(|b| b.id == "b_sfx")
+            .unwrap()
+            .render_style
+            .as_deref(),
+        Some("outlined_text"),
+        "update_bubble must target active H1 row"
+    );
+    let reload_h1 = svc
+        .translate_page("work-r2", &page_png, &[], false)
+        .await
+        .unwrap();
+    assert!(reload_h1.from_cache);
+    let edit_after = reload_h1.bubbles.iter().find(|b| b.id == "b_edit").unwrap();
+    assert_eq!(edit_after.translated, "切回智能模式后二次人工精校");
+    assert!(edit_after.user_edited);
+
+    // R2-P1: compact_bubbles MUST target active H1 row!
+    let compacted = svc
+        .compact_bubbles(
+            "work-r2",
+            &page_hash,
+            vec![CompactBubbleRequest {
+                id: "b_furo".to_string(),
+                original: "風呂".to_string(),
+                translated: "風呂".to_string(),
+                direction: "horizontal".to_string(),
+                target_max_chars: 2,
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        compacted
+            .bubbles
+            .iter()
+            .find(|b| b.id == "b_sfx")
+            .unwrap()
+            .render_style
+            .as_deref(),
+        Some("outlined_text")
+    );
+    assert_eq!(
+        compacted
+            .bubbles
+            .iter()
+            .find(|b| b.id == "b_furo")
+            .unwrap()
+            .translated,
+        "澡堂"
+    );
+
+    // Bonus: Switching to a brand-new context (locked glossary H3) MUST inherit the
+    // edit made on H1 (not older H2), because patch_bubble bumps created_at on H1!
+    svc.save_glossary(
+        "work-r2",
+        vec![GlossaryEntry {
+            source: "風呂".to_string(),
+            target: "公共澡堂".to_string(),
+            note: String::new(),
+            locked: true,
+        }],
+    )
+    .unwrap();
+    let res_h3 = svc
+        .translate_page("work-r2", &page_png, &[], false)
+        .await
+        .unwrap();
+    assert!(!res_h3.from_cache);
+    let h3_edit = res_h3.bubbles.iter().find(|b| b.id == "b_edit").unwrap();
+    assert_eq!(h3_edit.translated, "切回智能模式后二次人工精校");
+    assert!(h3_edit.user_edited);
+
+    // Unlocking glossary back to H1 makes get_cached return H1 (with compacted "澡堂") again!
+    svc.save_glossary("work-r2", Vec::new()).unwrap();
+    let cached_h1_again = svc.get_cached(&page_hash).unwrap().unwrap();
+    assert_eq!(
+        cached_h1_again
+            .bubbles
+            .iter()
+            .find(|b| b.id == "b_furo")
+            .unwrap()
+            .translated,
+        "澡堂"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn falsifier_r3_cross_work_shared_page_hash_isolation_and_same_ms_edits() {
+    use yejian_translator::{BubblePatch, CompactBubbleRequest};
+
+    let server = MockServer::start(move |req| async move {
+        let body_text = String::from_utf8_lossy(&req.body);
+        if body_text.contains("target_max_chars") {
+            let content = json!({
+                "items": [{ "id": "b2", "translated": "简短！" }]
+            })
+            .to_string();
+            return (
+                StatusCode::OK,
+                json!({
+                    "choices": [{ "message": { "content": content } }],
+                    "usage": { "prompt_tokens": 30, "completion_tokens": 12 }
+                })
+                .to_string(),
+            );
+        }
+
+        let translated = if body_text.contains("剑圣A") {
+            "最强剑圣A登场！"
+        } else if body_text.contains("剑豪B") {
+            "最强剑豪B登场！"
+        } else if body_text.contains("剑客C") {
+            "最强剑客C登场！"
+        } else {
+            "默认无术语译文！"
+        };
+
+        let content = json!({
+            "page_summary": format!("摘要：{translated}"),
+            "bubbles": [
+                {
+                    "id": "b1",
+                    "box_2d": [80, 80, 240, 380],
+                    "kind": "dialogue",
+                    "direction": "vertical",
+                    "original": "最強の剣士が登場！",
+                    "translated": translated,
+                    "bg_color": "#FFFFFF",
+                    "text_color": "#111111",
+                    "confidence": 0.96
+                },
+                {
+                    "id": "b2",
+                    "box_2d": [280, 80, 440, 380],
+                    "kind": "dialogue",
+                    "direction": "horizontal",
+                    "original": "これは長すぎる台詞だ",
+                    "translated": "这是一句用于测试精简隔离的超长译文",
+                    "bg_color": "#FFFFFF",
+                    "text_color": "#111111",
+                    "confidence": 0.94
+                }
+            ],
+            "new_glossary": [],
+            "new_characters": []
+        })
+        .to_string();
+        (
+            StatusCode::OK,
+            json!({
+                "choices": [{ "message": { "content": content } }],
+                "usage": { "prompt_tokens": 70, "completion_tokens": 35 }
+            })
+            .to_string(),
+        )
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let svc = TranslatorService::open(tmp.path()).unwrap();
+    let mut cfg = TranslatorConfig::default();
+    cfg.enabled = true;
+    cfg.provider = ProviderKind::OpenAiCompatible;
+    cfg.base_url = format!("{}/v1", server.base_url());
+    cfg.api_key = "{{SECRET_r3test11}}".to_string();
+    cfg.model = "gpt-4o-mini".to_string();
+    svc.save_config(cfg).unwrap();
+
+    let shared_png = make_test_png(640, 900, [244, 240, 232]);
+
+    // Scenario A (exact R3-E2): three works with distinct locked glossaries sharing identical PNG bytes.
+    svc.save_glossary(
+        "work-a",
+        vec![GlossaryEntry {
+            source: "剣士".to_string(),
+            target: "剑圣A".to_string(),
+            note: String::new(),
+            locked: true,
+        }],
+    )
+    .unwrap();
+    svc.save_glossary(
+        "work-b",
+        vec![GlossaryEntry {
+            source: "剣士".to_string(),
+            target: "剑豪B".to_string(),
+            note: String::new(),
+            locked: true,
+        }],
+    )
+    .unwrap();
+    svc.save_glossary(
+        "work-c",
+        vec![GlossaryEntry {
+            source: "剣士".to_string(),
+            target: "剑客C".to_string(),
+            note: String::new(),
+            locked: true,
+        }],
+    )
+    .unwrap();
+
+    let res_a = svc.translate_page("work-a", &shared_png, &[], false).await.unwrap();
+    let res_b = svc.translate_page("work-b", &shared_png, &[], false).await.unwrap();
+    assert_eq!(res_a.page_hash, res_b.page_hash);
+    let shared_hash = res_a.page_hash.clone();
+
+    // Manually edit work-a's b1.
+    let edited_a = svc
+        .patch_bubble_for_work(
+            &shared_hash,
+            "b1",
+            BubblePatch {
+                translated: Some("作品A人工精校剑圣！".to_string()),
+                notes: None,
+                keep_original: None,
+                render_style: None,
+                compacted: None,
+            },
+            Some("work-a"),
+        )
+        .unwrap();
+    assert_eq!(edited_a.bubbles[0].translated, "作品A人工精校剑圣！");
+    assert!(edited_a.bubbles[0].user_edited);
+
+    // Brand-new work-c first translate (force=false) MUST NOT inherit work-a's manual edit!
+    let res_c = svc.translate_page("work-c", &shared_png, &[], false).await.unwrap();
+    assert!(!res_c.from_cache);
+    assert_eq!(res_c.bubbles[0].translated, "最强剑客C登场！");
+    assert!(!res_c.bubbles[0].user_edited);
+
+    // work-b updates glossary and re-translates (force=false) MUST NOT inherit work-a's manual edit!
+    svc.save_glossary(
+        "work-b",
+        vec![
+            GlossaryEntry {
+                source: "剣士".to_string(),
+                target: "剑豪B".to_string(),
+                note: String::new(),
+                locked: true,
+            },
+            GlossaryEntry {
+                source: "海賊".to_string(),
+                target: "海贼B2".to_string(),
+                note: String::new(),
+                locked: true,
+            },
+        ],
+    )
+    .unwrap();
+    let res_b2 = svc.translate_page("work-b", &shared_png, &[], false).await.unwrap();
+    assert!(!res_b2.from_cache);
+    assert_eq!(res_b2.bubbles[0].translated, "最强剑豪B登场！");
+    assert!(!res_b2.bubbles[0].user_edited);
+
+    // work-a updates its own glossary and re-translates (force=false) -> MUST preserve work-a's edit!
+    svc.save_glossary(
+        "work-a",
+        vec![
+            GlossaryEntry {
+                source: "剣士".to_string(),
+                target: "剑圣A".to_string(),
+                note: String::new(),
+                locked: true,
+            },
+            GlossaryEntry {
+                source: "王座".to_string(),
+                target: "王座A2".to_string(),
+                note: String::new(),
+                locked: true,
+            },
+        ],
+    )
+    .unwrap();
+    let res_a2 = svc.translate_page("work-a", &shared_png, &[], false).await.unwrap();
+    assert!(!res_a2.from_cache);
+    assert_eq!(res_a2.bubbles[0].translated, "作品A人工精校剑圣！");
+    assert!(res_a2.bubbles[0].user_edited);
+
+    // Scenario B: Two works with EMPTY glossaries (identical context_hash) sharing identical PNG bytes!
+    let res_x = svc.translate_page("work-x-empty", &shared_png, &[], false).await.unwrap();
+    assert!(!res_x.from_cache);
+    assert_eq!(res_x.bubbles[0].translated, "默认无术语译文！");
+
+    svc.patch_bubble_for_work(
+        &shared_hash,
+        "b1",
+        BubblePatch {
+            translated: Some("作品X空术语独有精校".to_string()),
+            notes: None,
+            keep_original: None,
+            render_style: None,
+            compacted: None,
+        },
+        Some("work-x-empty"),
+    )
+    .unwrap();
+
+    // Untranslated work-y-empty MUST get cache miss via get_cached_for_work.
+    assert!(
+        svc.get_cached_for_work(&shared_hash, Some("work-y-empty"))
+            .unwrap()
+            .is_none()
+    );
+
+    // Translating work-y-empty MUST NOT hit work-x-empty's edited row and MUST get clean VLM output.
+    let res_y = svc.translate_page("work-y-empty", &shared_png, &[], false).await.unwrap();
+    assert!(!res_y.from_cache);
+    assert_eq!(res_y.bubbles[0].translated, "默认无术语译文！");
+    assert!(!res_y.bubbles[0].user_edited);
+
+    // Compacting work-x-empty MUST NOT touch work-y-empty.
+    let compacted_x = svc
+        .compact_bubbles(
+            "work-x-empty",
+            &shared_hash,
+            vec![CompactBubbleRequest {
+                id: "b2".to_string(),
+                original: "これは長すぎる台詞だ".to_string(),
+                translated: "这是一句用于测试精简隔离的超长译文".to_string(),
+                direction: "horizontal".to_string(),
+                target_max_chars: 6,
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(compacted_x.bubbles[1].translated, "简短！");
+    assert!(compacted_x.bubbles[1].compacted);
+
+    let cached_y_after = svc
+        .get_cached_for_work(&shared_hash, Some("work-y-empty"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(cached_y_after.bubbles[0].translated, "默认无术语译文！");
+    assert_eq!(
+        cached_y_after.bubbles[1].translated,
+        "这是一句用于测试精简隔离的超长译文"
+    );
+    assert!(!cached_y_after.bubbles[1].compacted);
+    assert_eq!(server.hits(), 8);
+    let captured = server.captured_requests();
+    let last_body = String::from_utf8_lossy(&captured.last().unwrap().body);
+    assert!(
+        !last_body.contains("image_url") && !last_body.contains("data:image/"),
+        "compact_bubbles must stay text-only"
+    );
 }

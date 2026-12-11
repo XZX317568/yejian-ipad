@@ -161,6 +161,9 @@ export async function renderDetailView(container, actions, bookId) {
             <button type="button" class="btn btn-secondary" data-action="glossary">
               ${iconHtml('glossary', 'icon-sm')}<span>本书术语表</span>
             </button>
+            <button type="button" class="btn btn-secondary" data-action="characters">
+              ${iconHtml('users', 'icon-sm')}<span>角色人设</span>
+            </button>
             <button type="button" class="btn btn-danger" data-action="soft-delete">
               ${iconHtml('trash', 'icon-sm')}<span>移入回收站</span>
             </button>
@@ -301,6 +304,8 @@ export async function renderDetailView(container, actions, bookId) {
       renderDetailView(container, actions, bookId);
     } else if (act === 'glossary') {
       actions.openGlossaryDrawer(workId, book.title);
+    } else if (act === 'characters') {
+      actions.openCharactersDrawer(workId, book.title);
     } else if (act === 'migrate') {
       actions.openMigrationModal({
         fromSourceId: sourceId || 'local',

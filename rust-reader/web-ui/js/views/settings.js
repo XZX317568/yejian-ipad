@@ -232,6 +232,9 @@ export async function renderSettingsView(container, actions) {
     prefetch_ahead: Number(trCfgRes?.prefetch_ahead ?? 2),
     max_image_edge: Number(trCfgRes?.max_image_edge ?? 1600),
     timeout_secs: Number(trCfgRes?.timeout_secs ?? 45),
+    auto_compact_overflow: trCfgRes?.auto_compact_overflow !== false,
+    skip_readable_hanzi: trCfgRes?.skip_readable_hanzi !== false,
+    smart_sfx_style: trCfgRes?.smart_sfx_style !== false,
   };
   store.translateConfig = trCfg;
 
@@ -385,6 +388,39 @@ export async function renderSettingsView(container, actions) {
           <div class="field-group">
             <label class="field-label" for="tr-style-prompt">翻译风格与语气提示词</label>
             <textarea id="tr-style-prompt" class="textarea" style="min-height:74px;">${esc(trCfg.style_prompt)}</textarea>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-copy">
+              <div class="settings-row-title">溢出气泡自动精简重译</div>
+              <div class="settings-row-sub">译文过长导致字号被迫过小时，自动发起纯文本精简重译（绝不重传图片、不覆盖人工编辑）</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="tr-auto-compact" ${trCfg.auto_compact_overflow ? 'checked' : ''} />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-copy">
+              <div class="settings-row-title">中文可读汉字/数字自动保留原图</div>
+              <div class="settings-row-sub">如「第13話」等易读汉字/数字自动跳过遮盖以保留原画质感，并严格保护「大丈夫/手紙/勉強」等日中伪友词</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="tr-skip-hanzi" ${trCfg.skip_readable_hanzi ? 'checked' : ''} />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="settings-row" style="margin-bottom:14px;">
+            <div class="settings-row-copy">
+              <div class="settings-row-title">拟声词与招牌智能无遮挡样式</div>
+              <div class="settings-row-sub">复杂画面上的拟声词自动采用透明描边字，复杂招牌改用角落毛玻璃浮签，避免硬方块遮挡原画</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="tr-smart-sfx" ${trCfg.smart_sfx_style ? 'checked' : ''} />
+              <span class="switch-track"></span>
+            </label>
           </div>
 
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
@@ -602,11 +638,15 @@ export async function renderSettingsView(container, actions) {
     max_image_edge: Math.max(800, Math.min(3200, Number(container.querySelector('#tr-max-edge').value) || 1600)),
     strip_aspect_threshold: trCfgRes?.strip_aspect_threshold ?? 2.4,
     timeout_secs: trCfg.timeout_secs,
+    auto_compact_overflow: Boolean(container.querySelector('#tr-auto-compact')?.checked),
+    skip_readable_hanzi: Boolean(container.querySelector('#tr-skip-hanzi')?.checked),
+    smart_sfx_style: Boolean(container.querySelector('#tr-smart-sfx')?.checked),
   });
 
   container.querySelector('#tr-save-btn')?.addEventListener('click', async () => {
     const payload = collectTranslateForm();
-    await api.putTranslateConfig(payload);
+    const saved = await api.putTranslateConfig(payload);
+    if (saved && typeof saved === 'object') store.translateConfig = saved;
     bridge.haptic('success');
     showToast('多模态 AI 翻译配置已保存', 'success');
     renderSettingsView(container, actions);
@@ -646,7 +686,7 @@ export async function renderSettingsView(container, actions) {
   container.querySelector('#tr-clear-cache-btn')?.addEventListener('click', () => {
     openModal({
       title: '清空翻译缓存',
-      bodyHtml: `<p style="margin:0;">确定要清空所有已缓存的 AI 译页记录吗？你的原漫画文件与各作品「术语表（Glossary）」不会被删除。</p>`,
+      bodyHtml: `<p style="margin:0;">确定要清空所有已缓存的 AI 译页记录吗？你的原漫画文件、各作品「术语表（Glossary）」与「角色人设记忆」不会被删除。</p>`,
       footerHtml: `
         <button type="button" class="btn btn-secondary" data-modal-close>取消</button>
         <button type="button" class="btn btn-danger" id="confirm-clear-tr">确认清空</button>

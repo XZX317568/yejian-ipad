@@ -69,6 +69,14 @@ impl ProviderKind {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Persistent translator configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -85,6 +93,15 @@ pub struct TranslatorConfig {
     pub max_image_edge: u32,
     pub strip_aspect_threshold: f32,
     pub timeout_secs: u64,
+    /// Auto-trigger image-free compact retranslation when bubble text shrinks below comfort threshold.
+    #[serde(default = "default_true")]
+    pub auto_compact_overflow: bool,
+    /// Auto-skip patching short Hanzi/number-equivalent text boxes when translating into Chinese.
+    #[serde(default = "default_true")]
+    pub skip_readable_hanzi: bool,
+    /// Render non-uniform SFX/sign boxes as outlined transparent text or floating corner badges.
+    #[serde(default = "default_true")]
+    pub smart_sfx_style: bool,
 }
 
 impl Default for TranslatorConfig {
@@ -102,6 +119,9 @@ impl Default for TranslatorConfig {
             max_image_edge: 1600,
             strip_aspect_threshold: 2.4,
             timeout_secs: 45,
+            auto_compact_overflow: true,
+            skip_readable_hanzi: true,
+            smart_sfx_style: true,
         }
     }
 }
@@ -241,6 +261,44 @@ pub struct BubbleTranslation {
     pub confidence: f32,
     #[serde(default)]
     pub user_edited: bool,
+    /// Measured border background uniformity in `0.0..=1.0` (higher = cleaner solid fill).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_uniformity: Option<f32>,
+    /// Visual rendering strategy: `"soft_patch" | "outlined_text" | "floating_note" | "keep_original"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_style: Option<String>,
+    /// Soft patch geometry hint: `"ellipse" | "rounded_rect"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_shape: Option<String>,
+    /// True when the original artwork should remain uncovered in translated mode.
+    #[serde(default)]
+    pub keep_original: bool,
+    /// True after text-only compact retranslation has shortened an overflowing bubble.
+    #[serde(default)]
+    pub compacted: bool,
+    /// Previous non-`keep_original` render style remembered before switching to `keep_original`,
+    /// enabling lossless restoration of `outlined_text` / `floating_note` / `soft_patch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_render_style: Option<String>,
+    /// True when the user explicitly toggled `keep_original` or `render_style` (distinct from
+    /// manually editing translation text/notes, which sets `user_edited = true`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub keep_original_overridden: bool,
+}
+
+/// Partial update payload for editing or toggling rendering options on one bubble.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BubblePatch {
+    #[serde(default)]
+    pub translated: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub keep_original: Option<bool>,
+    #[serde(default)]
+    pub render_style: Option<String>,
+    #[serde(default)]
+    pub compacted: Option<bool>,
 }
 
 /// One work-scoped glossary term for consistent character/term translation across pages.
@@ -254,6 +312,45 @@ pub struct GlossaryEntry {
     pub locked: bool,
 }
 
+/// One work-scoped character persona and relationship entry for consistent tone & pronouns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CharacterProfile {
+    pub name: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub first_person: String,
+    #[serde(default)]
+    pub speech_style: String,
+    #[serde(default)]
+    pub relations: String,
+    #[serde(default)]
+    pub locked: bool,
+}
+
+/// One recent dialogue turn carried across adjacent pages as a rolling conversation window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DialogueTurn {
+    #[serde(default)]
+    pub speaker: String,
+    #[serde(default)]
+    pub original: String,
+    pub translated: String,
+}
+
+/// Request item for image-free text-only compact retranslation when a bubble overflows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactBubbleRequest {
+    pub id: String,
+    #[serde(default)]
+    pub original: String,
+    #[serde(default)]
+    pub translated: String,
+    pub target_max_chars: usize,
+    #[serde(default)]
+    pub direction: String,
+}
+
 /// Full translation result for a single manga page.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PageTranslationResult {
@@ -264,6 +361,10 @@ pub struct PageTranslationResult {
     pub page_summary: String,
     pub bubbles: Vec<BubbleTranslation>,
     pub suggested_glossary: Vec<GlossaryEntry>,
+    #[serde(default)]
+    pub suggested_characters: Vec<CharacterProfile>,
+    #[serde(default)]
+    pub recent_dialogues: Vec<DialogueTurn>,
     pub from_cache: bool,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
@@ -285,6 +386,31 @@ pub fn compute_page_hash(page_bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(page_bytes);
     hex::encode(hasher.finalize())
+}
+
+/// Extracts up to the `limit` most recent non-empty dialogue/thought/narration turns
+/// from a page's bubbles for cross-page sliding-window continuity.
+pub fn extract_recent_dialogues(bubbles: &[BubbleTranslation], limit: usize) -> Vec<DialogueTurn> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let turns: Vec<DialogueTurn> = bubbles
+        .iter()
+        .filter(|b| {
+            matches!(b.kind.as_str(), "dialogue" | "thought" | "narration")
+                && !b.translated.trim().is_empty()
+        })
+        .map(|b| DialogueTurn {
+            speaker: String::new(),
+            original: b.original.trim().to_string(),
+            translated: b.translated.trim().to_string(),
+        })
+        .collect();
+    if turns.len() <= limit {
+        turns
+    } else {
+        turns[turns.len() - limit..].to_vec()
+    }
 }
 
 /// Masks a secret string without leaking short keys.

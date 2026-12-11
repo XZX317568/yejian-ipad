@@ -121,8 +121,121 @@
   writing-mode: vertical-rl;
   text-orientation: mixed;
   padding: 6px 8px;
-  line-height: 1.36;
+  line-height: 1.32;
+  letter-spacing: 0.03em;
+}
+
+/* 竖排纵中横（两位数字与双标点如 13 / !?） */
+.translate-bubble .tcy {
+  text-combine-upright: all;
+  -webkit-text-combine: horizontal;
+  letter-spacing: 0;
+  font-feature-settings: "tnum" 1;
+}
+
+/* 柔边补丁形状：椭圆形对白/独白气泡 vs 圆角矩形旁白/招牌 */
+.translate-bubble.style-soft_patch.patch-ellipse {
+  border-radius: 48% / 44%;
+  padding: 7px 10px;
+}
+
+.translate-bubble.style-soft_patch.patch-ellipse.is-vertical {
+  padding: 9px 7px;
+}
+
+.translate-bubble.style-soft_patch.patch-rounded {
+  border-radius: 10px;
+}
+
+/* 复杂背景拟声词：透明底 + 强对比描边光晕，绝不盖出丑陋实色块 */
+.translate-bubble.style-outlined_text {
+  background: transparent !important;
+  box-shadow: none !important;
+  border: none !important;
+  overflow: visible;
+  padding: 2px;
+  font-weight: 800;
   letter-spacing: 0.04em;
+  text-shadow:
+    0 0 3px var(--bubble-stroke-color, rgba(255, 255, 255, 0.96)),
+    1.5px 0 0 var(--bubble-stroke-color, rgba(255, 255, 255, 0.96)),
+    -1.5px 0 0 var(--bubble-stroke-color, rgba(255, 255, 255, 0.96)),
+    0 1.5px 0 var(--bubble-stroke-color, rgba(255, 255, 255, 0.96)),
+    0 -1.5px 0 var(--bubble-stroke-color, rgba(255, 255, 255, 0.96)),
+    1.2px 1.2px 0 var(--bubble-stroke-color, rgba(255, 255, 255, 0.96)),
+    -1.2px -1.2px 0 var(--bubble-stroke-color, rgba(255, 255, 255, 0.96)),
+    1.2px -1.2px 0 var(--bubble-stroke-color, rgba(255, 255, 255, 0.96)),
+    -1.2px 1.2px 0 var(--bubble-stroke-color, rgba(255, 255, 255, 0.96));
+}
+
+.translate-bubble.style-outlined_text.kind-sfx {
+  opacity: 0.96;
+}
+
+/* 复杂背景招牌/画面文字：不遮挡原图的毛玻璃浮签 */
+.translate-bubble.style-floating_note {
+  background: transparent !important;
+  box-shadow: none !important;
+  border: none !important;
+  overflow: visible;
+  padding: 0;
+  writing-mode: horizontal-tb !important;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.translate-floating-pill {
+  display: inline-block;
+  max-width: min(240px, 180%);
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(20, 20, 24, 0.82);
+  color: #F7F7FA;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  backdrop-filter: blur(10px) saturate(160%);
+  -webkit-backdrop-filter: blur(10px) saturate(160%);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.26);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.28;
+  text-align: center;
+  white-space: normal;
+  word-break: break-word;
+  transform: translateY(3px);
+}
+
+/* 汉字可读/手动保留原图：零实色遮盖，仅在角落留一枚轻提示点以便随时点开恢复 */
+.translate-bubble.style-keep_original {
+  background: transparent !important;
+  box-shadow: none !important;
+  border: none !important;
+  overflow: visible;
+  padding: 0;
+}
+
+.translate-bubble.style-keep_original:hover,
+.translate-bubble.style-keep_original.is-selected {
+  background: rgba(0, 122, 255, 0.08) !important;
+  outline: 1.5px dashed rgba(0, 122, 255, 0.72);
+}
+
+.translate-keep-dot {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(0, 122, 255, 0.34);
+  border: 1px solid rgba(255, 255, 255, 0.75);
+  transition: transform var(--t-fast) var(--ease-apple),
+              background-color var(--t-fast) var(--ease-apple);
+}
+
+.translate-bubble.style-keep_original:hover .translate-keep-dot,
+.translate-bubble.style-keep_original.is-selected .translate-keep-dot {
+  background: var(--accent);
+  transform: scale(1.25);
 }
 
 /* 拟声词/招牌轻柔和样式 */
@@ -130,30 +243,37 @@
   border-radius: 6px;
   font-style: italic;
   font-weight: 700;
-  opacity: 0.92;
+  opacity: 0.94;
 }
 
-.translate-bubble.kind-thought {
-  border-radius: 14px;
-  border: 1px dashed rgba(0, 0, 0, 0.18);
+.translate-bubble.kind-thought.style-soft_patch {
+  border: 1px dashed rgba(0, 0, 0, 0.14);
 }
 
-.translate-bubble.kind-narration {
-  border-radius: 4px;
-  border: 1px solid rgba(0, 0, 0, 0.14);
+.translate-bubble.kind-narration.style-soft_patch {
+  border-radius: 5px;
+  border: 1px solid rgba(0, 0, 0, 0.12);
 }
 
 /* 双语模式：保留原图 100% 清晰可见，用淡色优雅框线高亮气泡并附小标签 */
 .translate-overlay-layer.mode-bilingual .translate-bubble {
   background: rgba(0, 122, 255, 0.09) !important;
   color: transparent !important;
-  border: 1.5px solid rgba(0, 122, 255, 0.65);
-  box-shadow: none;
+  border: 1.5px solid rgba(0, 122, 255, 0.65) !important;
+  border-radius: 10px !important;
+  box-shadow: none !important;
+  text-shadow: none !important;
+  overflow: hidden !important;
+}
+
+.translate-overlay-layer.mode-bilingual .translate-bubble.is-keep-original {
+  border-style: dashed !important;
+  background: rgba(0, 122, 255, 0.04) !important;
 }
 
 .translate-overlay-layer.mode-bilingual .translate-bubble.is-selected {
   background: rgba(0, 122, 255, 0.18) !important;
-  border-color: var(--accent);
+  border-color: var(--accent) !important;
 }
 
 .translate-bubble-badge {
@@ -174,7 +294,7 @@
   display: block;
   max-width: 100%;
   max-height: 100%;
-  overflow: hidden;
+  overflow: visible;
   word-break: break-word;
 }
 
@@ -280,4 +400,20 @@
   .glossary-row {
     grid-template-columns: 1fr;
   }
+}
+
+/* ── 角色人设记忆卡片 ── */
+.character-card {
+  padding: 12px;
+  border-radius: var(--r-md);
+  background: var(--bg-secondary);
+  margin-bottom: 10px;
+}
+
+.character-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
 }

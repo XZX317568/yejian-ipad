@@ -17,6 +17,17 @@ import {
   esc,
   navigate,
 } from '../state.js';
+import {
+  hexToRgba,
+  resolveBubbleVisualMeta,
+  formatVerticalTextHtml,
+  formatHorizontalTextHtml,
+  fitBubbleLayout,
+  renderStyleLabel,
+} from './translate-layout.js';
+import { openCharactersDrawer } from './translate-characters.js';
+
+export { openCharactersDrawer };
 
 const KIND_LABELS = {
   dialogue: '对白',
@@ -31,67 +42,6 @@ function normalizeGlossaryList(res) {
   if (Array.isArray(res?.entries)) return res.entries;
   if (Array.isArray(res?.glossary)) return res.glossary;
   return [];
-}
-
-function sanitizeColor(color, fallback) {
-  if (typeof color !== 'string') return fallback;
-  const trimmed = color.trim();
-  if (/^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(trimmed)) return trimmed;
-  if (/^rgba?\(\s*\d+\s*,\s*\d+\s*,\s*\d+(?:\s*,\s*[\d.]+)?\s*\)$/i.test(trimmed)) return trimmed;
-  return fallback;
-}
-
-function hexToSoftRgba(color, alpha = 0.94) {
-  const c = sanitizeColor(color, '#FFFFFF');
-  if (!c.startsWith('#')) return c;
-  let hex = c.slice(1);
-  if (hex.length === 3) {
-    hex = hex.split('').map((ch) => ch + ch).join('');
-  }
-  if (hex.length !== 6) return c;
-  const r = parseInt(hex.slice(0, 2), 16);
-  const g = parseInt(hex.slice(2, 4), 16);
-  const b = parseInt(hex.slice(4, 6), 16);
-  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
-}
-
-function computeBubbleFontSize(text, boxW, boxH, isVertical) {
-  const str = String(text || '').trim();
-  const len = Math.max(1, str.length);
-  const innerW = Math.max(14, boxW - 8);
-  const innerH = Math.max(14, boxH - 8);
-  const area = innerW * innerH;
-  // 汉字及全角标点近似方块，留 1.48 行高与字距余量
-  let size = Math.sqrt(area / (len * 1.48));
-  const shortSide = Math.min(innerW, innerH);
-  if (isVertical) {
-    size = Math.min(size, innerW * 0.72);
-  } else {
-    size = Math.min(size, innerH * 0.72);
-  }
-  size = Math.min(size, shortSide * 0.78);
-  return Math.max(9.5, Math.min(22, Math.round(size * 10) / 10));
-}
-
-function fitBubbleElement(el, text, isVertical) {
-  const rect = el.getBoundingClientRect();
-  if (rect.width < 6 || rect.height < 6) return;
-  let fontSize = computeBubbleFontSize(text, rect.width, rect.height, isVertical);
-  el.style.fontSize = `${fontSize}px`;
-
-  const textEl = el.querySelector('.translate-bubble-text');
-  if (!textEl) return;
-
-  // 微调防止极端长译文截断
-  let guard = 0;
-  while (guard < 8 && fontSize > 8.5) {
-    const overflowH = textEl.scrollHeight > el.clientHeight + 2;
-    const overflowW = textEl.scrollWidth > el.clientWidth + 2;
-    if (!overflowH && !overflowW) break;
-    fontSize = Math.max(8.5, Math.round((fontSize - 1.2) * 10) / 10);
-    el.style.fontSize = `${fontSize}px`;
-    guard += 1;
-  }
 }
 
 /**
@@ -116,9 +66,19 @@ export async function openGlossaryDrawer(workId, workTitle = '', { suggestedEntr
     const body = panel.querySelector('.modal-body');
     if (!body) return;
 
-    const pendingSuggestions = (suggestedEntries || []).filter(
-      (s) => s?.source && !entries.some((e) => e.source.trim() === String(s.source).trim()),
+    const lockedSources = new Set(
+      entries
+        .filter((e) => e.locked)
+        .map((e) => e.source.trim().toLowerCase())
+        .filter(Boolean),
     );
+    const seenSuggested = new Set();
+    const pendingSuggestions = (suggestedEntries || []).filter((s) => {
+      const src = String(s?.source || '').trim().toLowerCase();
+      if (!src || lockedSources.has(src) || seenSuggested.has(src)) return false;
+      seenSuggested.add(src);
+      return true;
+    });
 
     body.innerHTML = `
       <p class="text-muted" style="margin:0 0 12px;font-size:13px;">
@@ -190,12 +150,30 @@ export async function openGlossaryDrawer(workId, workTitle = '', { suggestedEntr
       btn.addEventListener('click', () => {
         const s = pendingSuggestions[Number(btn.dataset.adoptSuggest)];
         if (!s) return;
-        entries.unshift({
-          source: String(s.source || ''),
-          target: String(s.target || ''),
-          note: String(s.note || ''),
-          locked: true,
-        });
+        const source = String(s.source || '').trim();
+        const key = source.toLowerCase();
+        const existingIdx = entries.findIndex(
+          (e) => e.source.trim().toLowerCase() === key,
+        );
+        if (existingIdx >= 0) {
+          const prev = entries[existingIdx];
+          const upgraded = {
+            source: prev.source.trim() || source,
+            target: prev.target.trim() || String(s.target || '').trim(),
+            note: prev.note.trim() || String(s.note || '').trim(),
+            locked: true,
+          };
+          entries.splice(existingIdx, 1);
+          entries.unshift(upgraded);
+        } else {
+          entries.unshift({
+            source,
+            target: String(s.target || '').trim(),
+            note: String(s.note || '').trim(),
+            locked: true,
+          });
+        }
+        bridge.haptic('light');
         renderBody(panel, close);
       });
     });
@@ -209,7 +187,9 @@ export async function openGlossaryDrawer(workId, workTitle = '', { suggestedEntr
         showToast('请同时填写原文与译文', 'error');
         return;
       }
-      const existingIdx = entries.findIndex((e) => e.source.trim() === source);
+      const existingIdx = entries.findIndex(
+        (e) => e.source.trim().toLowerCase() === source.toLowerCase(),
+      );
       if (existingIdx >= 0) {
         entries[existingIdx] = { source, target, note, locked };
       } else {
@@ -287,14 +267,18 @@ export function createTranslateController(ctx) {
 
   const state = {
     mode: defaultMode,
-    cache: new Map(),      // pageIndex -> PageTranslationResult
-    inflight: new Map(),   // pageIndex -> Promise
-    errors: new Map(),     // pageIndex -> string
-    selected: null,        // { pageIndex, bubbleId } | null
+    cache: new Map(),           // pageIndex -> PageTranslationResult
+    inflight: new Map(),        // pageIndex -> Promise
+    lastFgAt: new Map(),        // pageIndex -> timestamp of latest foreground response
+    errors: new Map(),          // pageIndex -> string
+    selected: null,             // { pageIndex, bubbleId } | null
     editing: false,
     lastPrefetchedPage: -1,
     destroyed: false,
     resizeObservers: new Map(), // frameEl -> ResizeObserver
+    compactedPages: new Set(),  // pageHash 已自动精简
+    compactingPages: new Set(), // pageHash 正在纯文本精简中
+    compactTimers: new Map(),   // pageHash -> timeoutId
   };
 
   function getMode() {
@@ -335,8 +319,45 @@ export function createTranslateController(ctx) {
     return summaries;
   }
 
+  function collectPrevDialogues(pageIndex) {
+    const turns = [];
+    for (let i = Math.max(0, pageIndex - 2); i < pageIndex; i++) {
+      const prev = state.cache.get(i);
+      if (!prev) continue;
+      if (Array.isArray(prev.recent_dialogues) && prev.recent_dialogues.length > 0) {
+        for (const d of prev.recent_dialogues) {
+          if (d && String(d.translated || '').trim()) {
+            turns.push({
+              speaker: String(d.speaker || ''),
+              original: String(d.original || ''),
+              translated: String(d.translated || ''),
+            });
+          }
+        }
+      } else if (Array.isArray(prev.bubbles)) {
+        for (const b of prev.bubbles) {
+          if (
+            ['dialogue', 'thought', 'narration'].includes(String(b?.kind || '').toLowerCase())
+            && String(b?.translated || '').trim()
+          ) {
+            turns.push({
+              speaker: '',
+              original: String(b.original || ''),
+              translated: String(b.translated || ''),
+            });
+          }
+        }
+      }
+    }
+    return turns.slice(-8);
+  }
+
   async function translateSinglePage(pageIndex, { force = false } = {}) {
     if (state.destroyed) return null;
+    if (force) {
+      const prev = state.cache.get(pageIndex);
+      if (prev?.page_hash) state.compactedPages.delete(prev.page_hash);
+    }
     if (!force && state.cache.has(pageIndex)) {
       return state.cache.get(pageIndex);
     }
@@ -352,6 +373,7 @@ export function createTranslateController(ctx) {
     const payload = {
       work_id: workId,
       prev_summaries: collectPrevSummaries(pageIndex),
+      prev_dialogues: collectPrevDialogues(pageIndex),
       force: Boolean(force),
     };
     if (bookId) {
@@ -374,6 +396,7 @@ export function createTranslateController(ctx) {
         if (state.destroyed) return null;
         if (result && typeof result === 'object') {
           state.cache.set(pageIndex, result);
+          state.lastFgAt.set(pageIndex, Date.now());
           state.errors.delete(pageIndex);
           // 双语模式下若当前没有选中气泡，自动聚焦第 1 个气泡但不打断用户操作
           ctx.onReRenderOverlays?.();
@@ -411,7 +434,8 @@ export function createTranslateController(ctx) {
       current_page: anchorPage,
       total_pages: total,
       direction: 'forward',
-      prev_summaries: collectPrevSummaries(anchorPage),
+      prev_summaries: collectPrevSummaries(anchorPage + 1),
+      prev_dialogues: collectPrevDialogues(anchorPage + 1),
     }).catch(() => {
       // 静默预译失败不打扰阅读
     });
@@ -446,7 +470,13 @@ export function createTranslateController(ctx) {
 
     // 后端 SSE 为轻量通知（仅含 page_hash），收到后按 page_hash 秒拉缓存译文
     if (payload.page_hash) {
-      api.getTranslateCache(payload.page_hash, { silent: true }).then((cached) => {
+      const existing = state.cache.get(pageIndex);
+      const recentFg = Date.now() - (state.lastFgAt.get(pageIndex) || 0) < 3000;
+      if (!payload.prefetch && (state.inflight.has(pageIndex) || (existing?.page_hash === payload.page_hash && Array.isArray(existing.bubbles) && recentFg))) {
+        return;
+      }
+      const queryWorkId = payload.work_id || workId;
+      api.getTranslateCache(payload.page_hash, { workId: queryWorkId, silent: true }).then((cached) => {
         if (state.destroyed || !cached || !Array.isArray(cached.bubbles)) return;
         state.cache.set(pageIndex, cached);
         state.errors.delete(pageIndex);
@@ -498,6 +528,11 @@ export function createTranslateController(ctx) {
     if (idx < 0) return;
     const bubble = bubbles[idx];
     const kindText = KIND_LABELS[bubble.kind] || bubble.kind || '对白';
+    const visual = resolveBubbleVisualMeta(bubble);
+    const styleLabel = renderStyleLabel(visual.renderStyle, visual.patchShape);
+    const canManualCompact = !bubble.user_edited
+      && !visual.keepOriginal
+      && Array.from(String(bubble.translated || '').trim()).length >= 8;
 
     const card = document.createElement('div');
     card.className = 'bilingual-card';
@@ -509,6 +544,8 @@ export function createTranslateController(ctx) {
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
           <span class="badge badge-accent">#${idx + 1} / ${bubbles.length}</span>
           <span class="badge badge-neutral">${esc(kindText)}</span>
+          <span class="badge badge-neutral">${esc(styleLabel)}</span>
+          ${bubble.compacted ? '<span class="badge badge-accent">已精简</span>' : ''}
           ${bubble.user_edited ? '<span class="badge badge-green">已微调</span>' : ''}
           <span class="text-muted" style="font-size:11px;">第 ${pageIndex + 1} 页</span>
         </div>
@@ -539,6 +576,14 @@ export function createTranslateController(ctx) {
           <button type="button" class="btn btn-secondary btn-sm" data-bi="edit">
             ${iconHtml('edit', 'icon-sm')}<span>微调译文</span>
           </button>
+          <button type="button" class="btn btn-secondary btn-sm" data-bi="toggle-keep">
+            ${iconHtml(visual.keepOriginal ? 'eye' : 'eye-off', 'icon-sm')}<span>${visual.keepOriginal ? '恢复覆盖译文' : '保留原图'}</span>
+          </button>
+          ${canManualCompact ? `
+            <button type="button" class="btn btn-secondary btn-sm" data-bi="compact-one">
+              ${iconHtml('sparkles', 'icon-sm')}<span>精简此句</span>
+            </button>
+          ` : ''}
           ${bubble.original ? `
             <button type="button" class="btn btn-secondary btn-sm" data-bi="lock-term">
               ${iconHtml('lock', 'icon-sm')}<span>锁定到术语表</span>
@@ -546,6 +591,9 @@ export function createTranslateController(ctx) {
           ` : ''}
           <button type="button" class="btn btn-ghost btn-sm" data-bi="open-glossary">
             ${iconHtml('glossary', 'icon-sm')}<span>术语表</span>
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm" data-bi="open-characters">
+            ${iconHtml('users', 'icon-sm')}<span>角色人设</span>
           </button>
         </div>
       `}
@@ -588,6 +636,7 @@ export function createTranslateController(ctx) {
         return;
       }
       const updated = await api.updateBubble(result.page_hash, bubble.id, {
+        work_id: ctx.getWorkId?.() || undefined,
         translated: nextTranslated,
         notes: nextNotes,
       });
@@ -654,13 +703,121 @@ export function createTranslateController(ctx) {
       });
     });
 
+    card.querySelector('[data-bi="toggle-keep"]')?.addEventListener('click', async () => {
+      const nextKeep = !visual.keepOriginal;
+      const updated = await api.updateBubble(result.page_hash, bubble.id, {
+        work_id: ctx.getWorkId?.() || undefined,
+        keep_original: nextKeep,
+      });
+      if (updated && Array.isArray(updated.bubbles)) {
+        state.cache.set(pageIndex, updated);
+      } else {
+        if (nextKeep) {
+          if (bubble.render_style && bubble.render_style !== 'keep_original') {
+            bubble.prev_render_style = bubble.render_style;
+          }
+          bubble.keep_original = true;
+          bubble.render_style = 'keep_original';
+        } else {
+          bubble.keep_original = false;
+          bubble.render_style = bubble.prev_render_style || 'soft_patch';
+        }
+        bubble.keep_original_overridden = true;
+      }
+      bridge.haptic('light');
+      showToast(nextKeep ? '该气泡已切回保留原图' : '已恢复译文覆盖', 'info', 1600);
+      ctx.onReRenderOverlays?.();
+      renderBilingualCard();
+    });
+
+    card.querySelector('[data-bi="compact-one"]')?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      const currentChars = Array.from(String(bubble.translated || '').trim()).length;
+      const targetMax = Math.max(4, Math.floor(currentChars * 0.65));
+      btn.disabled = true;
+      try {
+        const updated = await api.compactBubbles({
+          work_id: ctx.getWorkId?.() || 'default',
+          page_hash: result.page_hash,
+          items: [{
+            id: bubble.id,
+            original: String(bubble.original || ''),
+            translated: String(bubble.translated || ''),
+            direction: bubble.direction === 'vertical' ? 'vertical' : 'horizontal',
+            target_max_chars: targetMax,
+          }],
+        }, { silent: false });
+        if (updated && Array.isArray(updated.bubbles)) {
+          state.cache.set(pageIndex, updated);
+          bridge.haptic('success');
+          showToast('已纯文本精简该气泡译文', 'success', 1800);
+          ctx.onReRenderOverlays?.();
+          renderBilingualCard();
+        }
+      } catch {
+        // 错误已由全局 api 提示
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
     card.querySelector('[data-bi="open-glossary"]')?.addEventListener('click', () => {
       openGlossaryDrawer(ctx.getWorkId?.(), ctx.getTitle?.(), {
         suggestedEntries: result?.suggested_glossary || [],
       });
     });
 
+    card.querySelector('[data-bi="open-characters"]')?.addEventListener('click', () => {
+      openCharactersDrawer(ctx.getWorkId?.(), ctx.getTitle?.(), {
+        suggestedCharacters: result?.suggested_characters || [],
+      });
+    });
+
     root.appendChild(card);
+  }
+
+  /**
+   * 溢出气泡自动纯文本精简重译（绝不重传图片、不覆盖人工编辑、每页每缓存哈希至多触发一次）
+   */
+  function scheduleAutoCompact(pageIndex, result, overflowItems) {
+    if (state.destroyed || !result?.page_hash || !overflowItems.length) return;
+    if (store.translateConfig?.auto_compact_overflow === false) return;
+    const pageHash = result.page_hash;
+    if (state.compactedPages.has(pageHash) || state.compactingPages.has(pageHash)) return;
+
+    const prevTimer = state.compactTimers.get(pageHash);
+    if (prevTimer) clearTimeout(prevTimer);
+
+    const timer = setTimeout(async () => {
+      state.compactTimers.delete(pageHash);
+      if (state.destroyed || state.compactedPages.has(pageHash) || state.compactingPages.has(pageHash)) {
+        return;
+      }
+      state.compactedPages.add(pageHash);
+      state.compactingPages.add(pageHash);
+      ctx.onStateChange?.();
+      try {
+        const updated = await api.compactBubbles({
+          work_id: ctx.getWorkId?.() || 'default',
+          page_hash: pageHash,
+          items: overflowItems,
+        });
+        if (!state.destroyed && updated && Array.isArray(updated.bubbles)) {
+          state.cache.set(pageIndex, updated);
+          ctx.onReRenderOverlays?.();
+          if (state.selected && state.selected.pageIndex === pageIndex) {
+            renderBilingualCard();
+          }
+        }
+      } catch {
+        // 自动精简失败静默保留原译文，不打扰阅读
+      } finally {
+        state.compactingPages.delete(pageHash);
+        if (!state.destroyed) ctx.onStateChange?.();
+      }
+    }, 180);
+
+    state.compactTimers.set(pageHash, timer);
   }
 
   /**
@@ -697,32 +854,68 @@ export function createTranslateController(ctx) {
       const heightPct = (ymax - ymin) / 10;
       const widthPct = (xmax - xmin) / 10;
 
-      const isVertical = b.direction === 'vertical'
-        || (b.direction !== 'horizontal' && (ymax - ymin) > (xmax - xmin) * 1.45);
+      const visual = resolveBubbleVisualMeta(b);
+      const isVertical = visual.renderStyle === 'floating_note'
+        ? false
+        : (
+          b.direction === 'vertical'
+          || (b.direction !== 'horizontal' && (ymax - ymin) > (xmax - xmin) * 1.45)
+        );
       const isSelected = state.selected
         && state.selected.pageIndex === pageIndex
         && String(state.selected.bubbleId) === String(b.id);
 
       const kindCls = b.kind ? `kind-${String(b.kind).replace(/[^a-z0-9_-]/gi, '')}` : '';
+      const styleCls = `style-${visual.renderStyle}`;
+      const shapeCls = visual.renderStyle === 'soft_patch'
+        ? (visual.patchShape === 'ellipse' ? 'patch-ellipse' : 'patch-rounded')
+        : '';
+
       const el = document.createElement('button');
       el.type = 'button';
-      el.className = `translate-bubble ${isVertical ? 'is-vertical' : ''} ${kindCls} ${isSelected ? 'is-selected' : ''}`;
+      el.className = [
+        'translate-bubble',
+        isVertical ? 'is-vertical' : '',
+        kindCls,
+        styleCls,
+        shapeCls,
+        visual.keepOriginal ? 'is-keep-original' : '',
+        isSelected ? 'is-selected' : '',
+      ].filter(Boolean).join(' ');
       el.style.top = `${topPct}%`;
       el.style.left = `${leftPct}%`;
       el.style.width = `${widthPct}%`;
       el.style.height = `${heightPct}%`;
 
       if (state.mode === 'translated') {
-        const bg = hexToSoftRgba(b.bg_color || '#FFFFFF', b.kind === 'sfx' ? 0.86 : 0.95);
-        const fg = sanitizeColor(b.text_color || '#141416', '#141416');
-        el.style.background = bg;
-        el.style.color = fg;
+        if (visual.renderStyle === 'soft_patch') {
+          el.style.background = hexToRgba(visual.bgColor, 0.96);
+          el.style.color = visual.textColor;
+          el.style.boxShadow = visual.softShadow;
+        } else if (visual.renderStyle === 'outlined_text') {
+          el.style.background = 'transparent';
+          el.style.color = visual.textColor;
+          el.style.setProperty('--bubble-stroke-color', visual.strokeColor);
+        } else if (visual.renderStyle === 'floating_note') {
+          el.style.background = 'transparent';
+        } else if (visual.renderStyle === 'keep_original') {
+          el.style.background = 'transparent';
+        }
       }
 
       el.setAttribute('aria-label', `气泡 ${idx + 1}：${b.translated || b.original || ''}`);
-      el.innerHTML = state.mode === 'bilingual'
-        ? `<span class="translate-bubble-badge">${idx + 1}</span>`
-        : `<span class="translate-bubble-text">${esc(b.translated || '')}</span>`;
+      if (state.mode === 'bilingual') {
+        el.innerHTML = `<span class="translate-bubble-badge">${idx + 1}</span>`;
+      } else if (visual.renderStyle === 'keep_original') {
+        el.innerHTML = '<span class="translate-keep-dot" aria-hidden="true"></span>';
+      } else if (visual.renderStyle === 'floating_note') {
+        el.innerHTML = `<span class="translate-floating-pill">${formatHorizontalTextHtml(b.translated || '', esc)}</span>`;
+      } else {
+        const html = isVertical
+          ? formatVerticalTextHtml(b.translated || '', esc)
+          : formatHorizontalTextHtml(b.translated || '', esc);
+        el.innerHTML = `<span class="translate-bubble-text">${html}</span>`;
+      }
 
       el.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -730,8 +923,13 @@ export function createTranslateController(ctx) {
       });
 
       layer.appendChild(el);
-      if (state.mode === 'translated') {
-        bubbleEntries.push({ el, text: b.translated || '', isVertical });
+      if (state.mode === 'translated' && visual.renderStyle !== 'keep_original') {
+        bubbleEntries.push({
+          el,
+          bubble: b,
+          isVertical,
+          renderStyle: visual.renderStyle,
+        });
       }
     });
 
@@ -739,8 +937,24 @@ export function createTranslateController(ctx) {
 
     if (bubbleEntries.length > 0) {
       const refitAll = () => {
+        const overflowItems = [];
         for (const item of bubbleEntries) {
-          fitBubbleElement(item.el, item.text, item.isVertical);
+          const fit = fitBubbleLayout(item.el, item.bubble, {
+            isVertical: item.isVertical,
+            renderStyle: item.renderStyle,
+          });
+          if (fit.needsCompact) {
+            overflowItems.push({
+              id: item.bubble.id,
+              original: String(item.bubble.original || ''),
+              translated: String(item.bubble.translated || ''),
+              direction: item.isVertical ? 'vertical' : 'horizontal',
+              target_max_chars: fit.recommendedMaxChars,
+            });
+          }
+        }
+        if (overflowItems.length > 0) {
+          scheduleAutoCompact(pageIndex, result, overflowItems);
         }
       };
       requestAnimationFrame(refitAll);
@@ -800,6 +1014,15 @@ export function createTranslateController(ctx) {
     }
 
     const cachedResults = visible.map((p) => state.cache.get(p)).filter(Boolean);
+    const compacting = cachedResults.some((r) => r.page_hash && state.compactingPages.has(r.page_hash));
+    if (compacting) {
+      return `
+        <div class="translate-status-pill" role="status">
+          <span class="spinner" style="width:14px;height:14px;border-width:2px;"></span>
+          <span>正在精简溢出气泡（纯文本低耗）…</span>
+        </div>
+      `;
+    }
     if (cachedResults.length > 0) {
       const totalBubbles = cachedResults.reduce((acc, r) => acc + (r.bubbles?.length || 0), 0);
       const fromCache = cachedResults.every((r) => r.from_cache);
@@ -822,6 +1045,10 @@ export function createTranslateController(ctx) {
     const result = state.cache.get(currentPage) || null;
     const total = ctx.getTotalPages?.() || 0;
     const suggested = Array.isArray(result?.suggested_glossary) ? result.suggested_glossary : [];
+    const suggestedChars = Array.isArray(result?.suggested_characters) ? result.suggested_characters : [];
+    const keepOrigCount = Array.isArray(result?.bubbles)
+      ? result.bubbles.filter((b) => b.keep_original || b.render_style === 'keep_original').length
+      : 0;
 
     openModal({
       title: 'AI 多模态翻译与术语',
@@ -838,7 +1065,7 @@ export function createTranslateController(ctx) {
             </div>
           </div>
           <p class="text-muted" style="margin:0;font-size:12px;">
-            译文完全以无损向量叠层覆盖在原图上方，原图文件永不被改动；切换「原图」即可瞬间复原。
+            译文采用柔边自适应补丁、透明描边拟声词与角落浮签无损叠加在原图上方，原图文件永不被改动；切换「原图」即可瞬间复原。
           </p>
         </div>
 
@@ -856,7 +1083,7 @@ export function createTranslateController(ctx) {
           </div>
           ${result ? `
             <div style="padding:10px 12px;border-radius:var(--r-md);background:var(--bg-secondary);font-size:12px;color:var(--ink-2);">
-              <div>模型：<strong>${esc(result.model || '默认模型')}</strong> · 气泡：${result.bubbles?.length || 0} 处 · ${result.from_cache ? '本地缓存秒开' : `耗时 ${result.latency_ms || 0}ms`}</div>
+              <div>模型：<strong>${esc(result.model || '默认模型')}</strong> · 气泡：${result.bubbles?.length || 0} 处${keepOrigCount ? `（含 ${keepOrigCount} 处保留原图）` : ''} · ${result.from_cache ? '本地缓存秒开' : `耗时 ${result.latency_ms || 0}ms`}</div>
               ${result.page_summary ? `<div style="margin-top:4px;">剧情语境摘要：${esc(result.page_summary)}</div>` : ''}
             </div>
           ` : `
@@ -873,15 +1100,27 @@ export function createTranslateController(ctx) {
           </div>
         ` : ''}
 
+        ${suggestedChars.length ? `
+          <div class="pop-section">
+            <div class="pop-label">AI 本页识别的新角色人设</div>
+            <div class="chip-row">
+              ${suggestedChars.map((c) => `<span class="badge badge-neutral">${esc(c.name)}${c.first_person ? `（自称：${esc(c.first_person)}）` : ''}</span>`).join('')}
+            </div>
+          </div>
+        ` : ''}
+
         <div class="pop-section">
           <div class="pop-row" style="flex-wrap:wrap;">
             <div>
-              <div class="pop-label">本书术语表（Glossary）</div>
-              <div class="text-muted" style="font-size:12px;">维护人名、地名与招式译法并锁定，确保整部漫画译名统一。</div>
+              <div class="pop-label">作品术语表与角色人设记忆</div>
+              <div class="text-muted" style="font-size:12px;">维护专词译法、角色第一人称自称与口吻风格并锁定，确保跨话跨卷一致。</div>
             </div>
-            <div style="display:flex;gap:8px;">
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
               <button type="button" class="btn btn-secondary btn-sm" id="tr-open-glossary">
-                ${iconHtml('glossary', 'icon-sm')}<span>编辑术语表</span>
+                ${iconHtml('glossary', 'icon-sm')}<span>术语表</span>
+              </button>
+              <button type="button" class="btn btn-secondary btn-sm" id="tr-open-characters">
+                ${iconHtml('users', 'icon-sm')}<span>角色人设</span>
               </button>
               <button type="button" class="btn btn-ghost btn-sm" id="tr-goto-settings">
                 ${iconHtml('settings', 'icon-sm')}<span>模型设置</span>
@@ -912,7 +1151,8 @@ export function createTranslateController(ctx) {
               current_page: currentPage,
               total_pages: total,
               direction: 'forward',
-              prev_summaries: collectPrevSummaries(currentPage),
+              prev_summaries: collectPrevSummaries(currentPage + 1),
+              prev_dialogues: collectPrevDialogues(currentPage + 1),
             });
             showToast('已启动后台静默预译队列，翻页时将零延迟呈现', 'success');
           } else {
@@ -929,6 +1169,12 @@ export function createTranslateController(ctx) {
             suggestedEntries: suggested,
           });
         });
+        panel.querySelector('#tr-open-characters')?.addEventListener('click', () => {
+          close();
+          openCharactersDrawer(ctx.getWorkId?.(), ctx.getTitle?.(), {
+            suggestedCharacters: suggestedChars,
+          });
+        });
         panel.querySelector('#tr-goto-settings')?.addEventListener('click', () => {
           close();
           ctx.onRequestCloseReader?.();
@@ -941,6 +1187,10 @@ export function createTranslateController(ctx) {
   function destroy() {
     state.destroyed = true;
     clearBilingualCard();
+    for (const timer of state.compactTimers.values()) {
+      clearTimeout(timer);
+    }
+    state.compactTimers.clear();
     for (const ro of state.resizeObservers.values()) {
       try { ro.disconnect(); } catch { /* ignore */ }
     }

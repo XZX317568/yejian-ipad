@@ -355,12 +355,21 @@ export const api = {
   prefetchTranslate(payload, opts) {
     return request('POST', '/api/translate/prefetch', { body: payload, silent: true, ...opts });
   },
-  getTranslateCache(pageHash, opts) {
-    return request('GET', `/api/translate/cache/${enc(pageHash)}`, { silent: true, ...opts });
+  getTranslateCache(pageHash, opts = {}) {
+    const { workId = '', ...reqOpts } = opts || {};
+    const qs = workId ? `?work_id=${enc(workId)}` : '';
+    return request('GET', `/api/translate/cache/${enc(pageHash)}${qs}`, { silent: true, ...reqOpts });
   },
   updateBubble(pageHash, bubbleId, payload, opts) {
     return request('PUT', `/api/translate/bubble/${enc(pageHash)}/${enc(bubbleId)}`, {
       body: payload,
+      ...opts,
+    });
+  },
+  compactBubbles(payload, opts) {
+    return request('POST', '/api/translate/compact', {
+      body: payload,
+      silent: true,
       ...opts,
     });
   },
@@ -370,6 +379,15 @@ export const api = {
   putGlossary(workId, entries, opts) {
     return request('PUT', `/api/translate/glossary/${enc(workId)}`, {
       body: { entries },
+      ...opts,
+    });
+  },
+  getCharacters(workId, opts) {
+    return request('GET', `/api/translate/characters/${enc(workId)}`, { silent: true, ...opts });
+  },
+  putCharacters(workId, characters, opts) {
+    return request('PUT', `/api/translate/characters/${enc(workId)}`, {
+      body: { characters },
       ...opts,
     });
   },

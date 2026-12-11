@@ -978,6 +978,18 @@ async fn start_mock_openai_server() -> (SocketAddr, oneshot::Sender<()>) {
                             let body_str = String::from_utf8_lossy(&body_bytes);
                             let content = if body_str.contains("Reply with OK") {
                                 "OK".to_string()
+                            } else if body_str.contains("待精简气泡清单") {
+                                assert!(
+                                    !body_str.contains("image_url"),
+                                    "compact retranslation must be text-only without image_url"
+                                );
+                                json!({
+                                    "items": [
+                                        { "id": "b1", "translated": "走！" },
+                                        { "id": "b2", "translated": "快看星空！" }
+                                    ]
+                                })
+                                .to_string()
                             } else {
                                 json!({
                                     "page_summary": "少年在天台抬头望向星空。",
@@ -992,6 +1004,17 @@ async fn start_mock_openai_server() -> (SocketAddr, oneshot::Sender<()>) {
                                             "bg_color": "#FFFFFF",
                                             "text_color": "#111111",
                                             "confidence": 0.96
+                                        },
+                                        {
+                                            "id": "b2",
+                                            "box_2d": [320, 140, 500, 460],
+                                            "kind": "dialogue",
+                                            "direction": "vertical",
+                                            "original": "あの星空を見てみろよ、すごく綺麗だ！",
+                                            "translated": "你快抬头看看那片满天繁星的夜空，真的超级无敌美丽呀！",
+                                            "bg_color": "#FFFFFF",
+                                            "text_color": "#111111",
+                                            "confidence": 0.93
                                         }
                                     ],
                                     "new_glossary": [
@@ -999,6 +1022,15 @@ async fn start_mock_openai_server() -> (SocketAddr, oneshot::Sender<()>) {
                                             "source": "アキラ",
                                             "target": "明",
                                             "note": "主角名"
+                                        }
+                                    ],
+                                    "new_characters": [
+                                        {
+                                            "name": "明",
+                                            "aliases": ["アキラ"],
+                                            "first_person": "我",
+                                            "speech_style": "直率热血",
+                                            "relations": "主人公"
                                         }
                                     ]
                                 })
@@ -1071,6 +1103,33 @@ async fn translate_routes_end_to_end_with_mock_vlm() {
     assert_eq!(cfg_saved["has_api_key"], true);
     assert_eq!(cfg_saved["api_key"], "");
     assert!(!cfg_saved["api_key_masked"].as_str().unwrap().contains("mock-secret"));
+    assert_eq!(cfg_saved["auto_compact_overflow"], true);
+    assert_eq!(cfg_saved["skip_readable_hanzi"], true);
+    assert_eq!(cfg_saved["smart_sfx_style"], true);
+
+    // Toggle smart_sfx_style off and back on via PUT /api/translate/config.
+    let (st, cfg_toggled) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/config"),
+        &server.token,
+        &json!({ "smart_sfx_style": false }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cfg_toggled["smart_sfx_style"], false);
+    assert_eq!(cfg_toggled["has_api_key"], true);
+
+    let (st, cfg_restored) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/config"),
+        &server.token,
+        &json!({ "smart_sfx_style": true }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cfg_restored["smart_sfx_style"], true);
 
     // Probe connection against mock server.
     let (st, probe) = send_json(
@@ -1084,7 +1143,7 @@ async fn translate_routes_end_to_end_with_mock_vlm() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(probe["ok"], true);
 
-    // Translate page 0 -> fresh call, then repeat -> cache hit.
+    // Translate page 0 with prev_dialogues -> fresh call, then repeat -> cache hit.
     let (st, tr1) = send_json(
         &client,
         reqwest::Method::POST,
@@ -1093,14 +1152,22 @@ async fn translate_routes_end_to_end_with_mock_vlm() {
         &json!({
             "work_id": book_id,
             "book_id": book_id,
-            "page_index": 0
+            "page_index": 0,
+            "prev_dialogues": [
+                { "speaker": "明", "original": "待ってろ", "translated": "等着瞧吧" }
+            ]
         }),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(tr1["from_cache"], false);
-    assert_eq!(tr1["bubbles"].as_array().unwrap().len(), 1);
+    assert_eq!(tr1["bubbles"].as_array().unwrap().len(), 2);
     assert_eq!(tr1["bubbles"][0]["translated"], "我们出发吧！");
+    assert_eq!(tr1["bubbles"][0]["render_style"], "soft_patch");
+    assert!(tr1["bubbles"][0]["bg_uniformity"].as_f64().unwrap() >= 0.0);
+    assert_eq!(tr1["suggested_characters"].as_array().unwrap().len(), 1);
+    assert_eq!(tr1["suggested_characters"][0]["name"], "明");
+    assert_eq!(tr1["recent_dialogues"].as_array().unwrap().len(), 2);
     let page_hash = tr1["page_hash"].as_str().expect("page_hash").to_string();
 
     let (st, tr2) = send_json(
@@ -1143,6 +1210,110 @@ async fn translate_routes_end_to_end_with_mock_vlm() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(edited["bubbles"][0]["translated"], "咱们走吧！");
     assert_eq!(edited["bubbles"][0]["user_edited"], true);
+
+    // Image-free text-only compact retranslation: updates non-edited b2, preserves user_edited b1.
+    let (st, compacted) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/compact"),
+        &server.token,
+        &json!({
+            "work_id": book_id,
+            "page_hash": page_hash,
+            "items": [
+                {
+                    "id": "b1",
+                    "original": "行こう！",
+                    "translated": "咱们走吧！",
+                    "direction": "vertical",
+                    "target_max_chars": 4
+                },
+                {
+                    "id": "b2",
+                    "original": "あの星空を見てみろよ、すごく綺麗だ！",
+                    "translated": "你快抬头看看那片满天繁星的夜空，真的超级无敌美丽呀！",
+                    "direction": "vertical",
+                    "target_max_chars": 8
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(compacted["bubbles"][0]["translated"], "咱们走吧！");
+    assert_eq!(compacted["bubbles"][0]["user_edited"], true);
+    assert_eq!(compacted["bubbles"][0]["compacted"], false);
+    assert_eq!(compacted["bubbles"][1]["translated"], "快看星空！");
+    assert_eq!(compacted["bubbles"][1]["compacted"], true);
+
+    // Partial bubble patch: toggle keep_original without providing translated text.
+    let (st, kept) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/bubble/{page_hash}/b2"),
+        &server.token,
+        &json!({ "keep_original": true }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(kept["bubbles"][1]["keep_original"], true);
+    assert_eq!(kept["bubbles"][1]["render_style"], "keep_original");
+
+    let (st, restored) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/bubble/{page_hash}/b2"),
+        &server.token,
+        &json!({ "keep_original": false, "render_style": "soft_patch" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(restored["bubbles"][1]["keep_original"], false);
+    assert_eq!(restored["bubbles"][1]["render_style"], "soft_patch");
+
+    // Characters GET (auto-merged from new_characters) & PUT round-trip.
+    let (st, chars_auto) = get_json(
+        &client,
+        &format!("{base}/api/translate/characters/{book_id}"),
+        &server.token,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(chars_auto["characters"].as_array().unwrap().len(), 1);
+    assert_eq!(chars_auto["characters"][0]["name"], "明");
+
+    let (st, chars_saved) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/characters/{book_id}"),
+        &server.token,
+        &json!({
+            "characters": [
+                {
+                    "name": "明",
+                    "aliases": ["アキラ", "阿明"],
+                    "first_person": "俺",
+                    "speech_style": "豪爽直率",
+                    "relations": "主人公",
+                    "locked": true
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(chars_saved["characters"][0]["locked"], true);
+    assert_eq!(chars_saved["characters"][0]["first_person"], "俺");
+
+    let (st, chars_got) = get_json(
+        &client,
+        &format!("{base}/api/translate/characters/{book_id}"),
+        &server.token,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(chars_got["characters"][0]["speech_style"], "豪爽直率");
+    assert_eq!(chars_got["characters"][0]["locked"], true);
 
     // Glossary GET/PUT round-trip.
     let (st, gloss_saved) = send_json(
@@ -1191,6 +1362,1768 @@ async fn translate_routes_end_to_end_with_mock_vlm() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert!(cleared["cleared_pages"].as_u64().unwrap() >= 1);
+
+    let _ = mock_stop.send(());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn translate_compact_status_codes_style_restore_and_prefetch_dialogues() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let vlm_calls = Arc::new(AtomicUsize::new(0));
+    let captured_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let mock_addr = listener.local_addr().expect("mock addr");
+    let (mock_stop, mut stop_rx) = oneshot::channel::<()>();
+
+    let calls_srv = Arc::clone(&vlm_calls);
+    let bodies_srv = Arc::clone(&captured_bodies);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
+                    let calls = Arc::clone(&calls_srv);
+                    let bodies = Arc::clone(&bodies_srv);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                            let calls = Arc::clone(&calls);
+                            let bodies = Arc::clone(&bodies);
+                            async move {
+                                let body_bytes = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map(|c| c.to_bytes())
+                                    .unwrap_or_default();
+                                let body_str = String::from_utf8_lossy(&body_bytes).to_string();
+                                calls.fetch_add(1, Ordering::SeqCst);
+                                bodies.lock().unwrap().push(body_str.clone());
+
+                                let content = if body_str.contains("待精简气泡清单") {
+                                    json!({
+                                        "items": [
+                                            { "id": "b1", "translated": "不应被调用" }
+                                        ]
+                                    })
+                                    .to_string()
+                                } else {
+                                    json!({
+                                        "page_summary": "第0页天台剧情摘要。",
+                                        "bubbles": [
+                                            {
+                                                "id": "b1",
+                                                "box_2d": [80, 80, 240, 360],
+                                                "kind": "dialogue",
+                                                "direction": "vertical",
+                                                "original": "行こう！",
+                                                "translated": "初始对白译文",
+                                                "bg_color": "#FFFFFF",
+                                                "text_color": "#111111",
+                                                "confidence": 0.96
+                                            },
+                                            {
+                                                "id": "b_sfx",
+                                                "box_2d": [520, 80, 740, 420],
+                                                "kind": "sfx",
+                                                "direction": "horizontal",
+                                                "original": "ドゴォン",
+                                                "translated": "轰隆！",
+                                                "bg_color": "#FFFFFF",
+                                                "text_color": "#111111",
+                                                "confidence": 0.92
+                                            }
+                                        ],
+                                        "new_glossary": [],
+                                        "new_characters": []
+                                    })
+                                    .to_string()
+                                };
+                                let resp_json = json!({
+                                    "id": "chatcmpl-r1-guard",
+                                    "choices": [{
+                                        "index": 0,
+                                        "message": { "role": "assistant", "content": content }
+                                    }],
+                                    "usage": { "prompt_tokens": 80, "completion_tokens": 40 }
+                                });
+                                let bytes = serde_json::to_vec(&resp_json).unwrap();
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(bytes)))
+                                        .unwrap(),
+                                )
+                            }
+                        });
+                        let _ = http1::Builder::new().serve_connection(io, svc).await;
+                    });
+                }
+            }
+        }
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    // Build a 2-page CBZ where page 0 has a busy checkerboard lower half so SFX -> outlined_text.
+    let cbz_path = tmp.path().join("r1_guard.cbz");
+    {
+        let file = File::create(&cbz_path).expect("create cbz");
+        let mut writer = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+
+        let mut p0 = RgbImage::from_pixel(640, 900, Rgb([245, 242, 236]));
+        for y in 420..860 {
+            for x in 20..620 {
+                let v = if ((x / 6) + (y / 6)) % 2 == 0 { 242 } else { 20 };
+                p0.put_pixel(x, y, Rgb([v, v, v]));
+            }
+        }
+        let mut p0_bytes = Cursor::new(Vec::new());
+        p0.write_to(&mut p0_bytes, ImageFormat::Png).unwrap();
+        writer.start_file("001.png", opts).unwrap();
+        writer.write_all(&p0_bytes.into_inner()).unwrap();
+
+        let p1_bytes = make_png_bytes(640, 900, [230, 234, 240]);
+        writer.start_file("002.png", opts).unwrap();
+        writer.write_all(&p1_bytes).unwrap();
+        writer.finish().unwrap();
+    }
+
+    let server = start_test_server(tmp.path().join("data"), tmp.path().join("ui"), false).await;
+    let client = http_client();
+    let base = server.base_url();
+
+    let (st, imported) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/library/import"),
+        &server.token,
+        &json!({ "paths": [cbz_path.to_string_lossy()] }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let book_id = imported["imported"][0]["id"]
+        .as_str()
+        .expect("book_id")
+        .to_string();
+
+    let (st, _) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/config"),
+        &server.token,
+        &json!({
+            "enabled": true,
+            "provider": "open_ai_compatible",
+            "base_url": format!("http://{mock_addr}/v1"),
+            "api_key": "sk-r1-guard-secret",
+            "model": "gpt-4o-mini",
+            "prefetch_ahead": 1
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 1. Invalid compact items -> HTTP 400 invalid_compact_items, 0 VLM calls.
+    let (st, err_400) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/compact"),
+        &server.token,
+        &json!({
+            "work_id": book_id,
+            "page_hash": "any_hash",
+            "items": [{ "id": "", "original": "a", "translated": "b", "target_max_chars": 0 }]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err_400["code"], "invalid_compact_items");
+    assert_eq!(vlm_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Nonexistent page_hash -> HTTP 404 page_cache_not_found, 0 VLM calls.
+    let (st, err_404) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/compact"),
+        &server.token,
+        &json!({
+            "work_id": book_id,
+            "page_hash": "nonexistent_page_hash_99999",
+            "items": [{ "id": "b1", "original": "a", "translated": "b", "target_max_chars": 4 }]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(err_404["code"], "page_cache_not_found");
+    assert_eq!(vlm_calls.load(Ordering::SeqCst), 0);
+
+    // 3. Translate page 0.
+    let (st, p0_res) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/page"),
+        &server.token,
+        &json!({
+            "work_id": book_id,
+            "book_id": book_id,
+            "page_index": 0
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(vlm_calls.load(Ordering::SeqCst), 1);
+    let page_hash = p0_res["page_hash"].as_str().unwrap().to_string();
+    assert_eq!(p0_res["bubbles"][1]["render_style"], "outlined_text");
+
+    // 4. Toggle keep_original true -> false WITHOUT render_style restores outlined_text
+    //    and does NOT mark user_edited = true.
+    let (st, kept) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/bubble/{page_hash}/b_sfx"),
+        &server.token,
+        &json!({ "keep_original": true }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(kept["bubbles"][1]["render_style"], "keep_original");
+    assert_eq!(kept["bubbles"][1]["user_edited"], false);
+
+    let (st, restored) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/bubble/{page_hash}/b_sfx"),
+        &server.token,
+        &json!({ "keep_original": false }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(restored["bubbles"][1]["keep_original"], false);
+    assert_eq!(restored["bubbles"][1]["render_style"], "outlined_text");
+    assert_eq!(restored["bubbles"][1]["user_edited"], false);
+
+    // 5. Manually edit b1 -> recent_dialogues updates immediately, and compact on b1 burns 0 VLM calls.
+    let (st, edited) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/bubble/{page_hash}/b1"),
+        &server.token,
+        &json!({ "translated": "人工精校首句" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(edited["recent_dialogues"][0]["translated"], "人工精校首句");
+
+    let (st, compact_noop) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/compact"),
+        &server.token,
+        &json!({
+            "work_id": book_id,
+            "page_hash": page_hash,
+            "items": [{ "id": "b1", "original": "行こう！", "translated": "人工精校首句", "target_max_chars": 4 }]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(compact_noop["bubbles"][0]["translated"], "人工精校首句");
+    assert_eq!(vlm_calls.load(Ordering::SeqCst), 1, "compact on user_edited must burn 0 VLM calls");
+
+    // 6. POST /api/translate/prefetch without explicit prev_dialogues auto-hydrates from Page 0
+    //    and sends the freshly edited dialogue ("人工精校首句") + summary to Page 1 VLM call!
+    let (st, pf) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/prefetch"),
+        &server.token,
+        &json!({
+            "work_id": book_id,
+            "book_id": book_id,
+            "current_page": 0,
+            "total_pages": 2,
+            "direction": "forward"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pf["scheduled_pages"], json!([1]));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while vlm_calls.load(Ordering::SeqCst) < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(vlm_calls.load(Ordering::SeqCst), 2);
+    let last_body = captured_bodies.lock().unwrap().last().cloned().unwrap_or_default();
+    assert!(
+        last_body.contains("第0页天台剧情摘要"),
+        "prefetched page 1 must receive page 0 summary, got: {last_body}"
+    );
+    assert!(
+        last_body.contains("近期对话滑动窗口") && last_body.contains("人工精校首句"),
+        "prefetched page 1 must receive hydrated updated recent_dialogues, got: {last_body}"
+    );
+
+    let _ = mock_stop.send(());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn translate_r2_multi_context_cache_edit_and_prefetch_hydration() {
+    use http::Request;
+    use hyper::body::Incoming;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let vlm_calls = Arc::new(AtomicUsize::new(0));
+    let vlm_calls_srv = Arc::clone(&vlm_calls);
+    let captured_bodies: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured_bodies);
+
+    let mock_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock OpenAI server");
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let (mock_stop, mut mock_rx) = tokio::sync::oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut mock_rx => break,
+                accepted = mock_listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
+                    let calls = Arc::clone(&vlm_calls_srv);
+                    let bodies = Arc::clone(&captured_srv);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |req: Request<Incoming>| {
+                            let calls = Arc::clone(&calls);
+                            let bodies = Arc::clone(&bodies);
+                            async move {
+                                let body_bytes = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map(|c| c.to_bytes())
+                                    .unwrap_or_default();
+                                let body_str = String::from_utf8_lossy(&body_bytes).to_string();
+                                calls.fetch_add(1, Ordering::SeqCst);
+                                bodies.lock().unwrap().push(body_str);
+
+                                let content = json!({
+                                    "page_summary": "第0页多上下文摘要。",
+                                    "bubbles": [
+                                        {
+                                            "id": "b1",
+                                            "box_2d": [80, 80, 220, 320],
+                                            "kind": "dialogue",
+                                            "direction": "vertical",
+                                            "original": "行こう！",
+                                            "translated": "初始对白",
+                                            "bg_color": "#FFFFFF",
+                                            "text_color": "#111111",
+                                            "confidence": 0.96
+                                        },
+                                        {
+                                            "id": "b_hanzi",
+                                            "box_2d": [80, 360, 200, 600],
+                                            "kind": "sign",
+                                            "direction": "horizontal",
+                                            "original": "第13話",
+                                            "translated": "第13话",
+                                            "bg_color": "#FFFFFF",
+                                            "text_color": "#111111",
+                                            "confidence": 0.96
+                                        },
+                                        {
+                                            "id": "b_furo",
+                                            "box_2d": [240, 80, 360, 320],
+                                            "kind": "sign",
+                                            "direction": "horizontal",
+                                            "original": "風呂",
+                                            "translated": "風呂",
+                                            "bg_color": "#FFFFFF",
+                                            "text_color": "#111111",
+                                            "confidence": 0.92
+                                        },
+                                        {
+                                            "id": "b_sfx",
+                                            "box_2d": [520, 80, 740, 420],
+                                            "kind": "sfx",
+                                            "direction": "horizontal",
+                                            "original": "ドゴォン",
+                                            "translated": "轰隆！",
+                                            "bg_color": "#FFFFFF",
+                                            "text_color": "#111111",
+                                            "confidence": 0.92
+                                        }
+                                    ],
+                                    "new_glossary": [],
+                                    "new_characters": []
+                                })
+                                .to_string();
+                                let resp_json = json!({
+                                    "id": "chatcmpl-r2-guard",
+                                    "choices": [{
+                                        "index": 0,
+                                        "message": { "role": "assistant", "content": content }
+                                    }],
+                                    "usage": { "prompt_tokens": 80, "completion_tokens": 40 }
+                                });
+                                let bytes = serde_json::to_vec(&resp_json).unwrap();
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(bytes)))
+                                        .unwrap(),
+                                )
+                            }
+                        });
+                        let _ = http1::Builder::new().serve_connection(io, svc).await;
+                    });
+                }
+            }
+        }
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let cbz_path = tmp.path().join("r2_guard.cbz");
+    {
+        let file = File::create(&cbz_path).expect("create cbz");
+        let mut writer = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+
+        let mut p0 = RgbImage::from_pixel(640, 900, Rgb([245, 242, 236]));
+        for y in 420..860 {
+            for x in 20..620 {
+                let v = if ((x / 6) + (y / 6)) % 2 == 0 { 242 } else { 20 };
+                p0.put_pixel(x, y, Rgb([v, v, v]));
+            }
+        }
+        let mut p0_bytes = Cursor::new(Vec::new());
+        p0.write_to(&mut p0_bytes, ImageFormat::Png).unwrap();
+        writer.start_file("001.png", opts).unwrap();
+        writer.write_all(&p0_bytes.into_inner()).unwrap();
+
+        let p1_bytes = make_png_bytes(640, 900, [225, 232, 240]);
+        writer.start_file("002.png", opts).unwrap();
+        writer.write_all(&p1_bytes).unwrap();
+        writer.finish().unwrap();
+    }
+
+    let server = start_test_server(tmp.path().join("data"), tmp.path().join("ui"), false).await;
+    let client = http_client();
+    let base = server.base_url();
+
+    let (st, imported) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/library/import"),
+        &server.token,
+        &json!({ "paths": [cbz_path.to_string_lossy()] }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let book_id = imported["imported"][0]["id"].as_str().unwrap().to_string();
+
+    // 1. Configure (true, true) and translate Page 0 -> H1.
+    let (st, _) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/config"),
+        &server.token,
+        &json!({
+            "enabled": true,
+            "provider": "open_ai_compatible",
+            "base_url": format!("http://{mock_addr}/v1"),
+            "api_key": "{{SECRET_r2api111}}",
+            "model": "gpt-4o-mini",
+            "prefetch_ahead": 1,
+            "skip_readable_hanzi": true,
+            "smart_sfx_style": true
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, p0_on) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/page"),
+        &server.token,
+        &json!({ "work_id": book_id, "book_id": book_id, "page_index": 0 }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let page_hash = p0_on["page_hash"].as_str().unwrap().to_string();
+    assert_eq!(p0_on["bubbles"][1]["keep_original"], true);
+    assert_eq!(p0_on["bubbles"][2]["keep_original"], false, "風呂 must not auto-skip");
+    assert_eq!(p0_on["bubbles"][3]["render_style"], "outlined_text");
+
+    // 2. Toggle to (false, false) and translate Page 0 -> H2 (newer row, soft_patch).
+    let (st, _) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/config"),
+        &server.token,
+        &json!({ "skip_readable_hanzi": false, "smart_sfx_style": false }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, p0_off) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/page"),
+        &server.token,
+        &json!({ "work_id": book_id, "book_id": book_id, "page_index": 0 }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(p0_off["from_cache"], false);
+    assert_eq!(p0_off["bubbles"][1]["keep_original"], false);
+    assert_eq!(p0_off["bubbles"][3]["render_style"], "soft_patch");
+
+    // 3. Toggle BACK to (true, true) -> active context hash is H1!
+    let (st, _) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/config"),
+        &server.token,
+        &json!({ "skip_readable_hanzi": true, "smart_sfx_style": true }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Check 5.3: GET /api/translate/cache/:hash (WITHOUT and WITH ?work_id=) must return H1!
+    let (st, cache_raw) = get_json(
+        &client,
+        &format!("{base}/api/translate/cache/{page_hash}"),
+        &server.token,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cache_raw["bubbles"][1]["keep_original"], true);
+    assert_eq!(cache_raw["bubbles"][3]["render_style"], "outlined_text");
+
+    let (st, cache_scoped) = get_json(
+        &client,
+        &format!("{base}/api/translate/cache/{page_hash}?work_id={book_id}"),
+        &server.token,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cache_scoped["bubbles"][1]["keep_original"], true);
+    assert_eq!(cache_scoped["bubbles"][3]["render_style"], "outlined_text");
+
+    // Check 5.4: PUT /api/translate/bubble/:hash/b1 (without work_id) edits H1 and persists!
+    let (st, put_resp) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/bubble/{page_hash}/b1"),
+        &server.token,
+        &json!({ "translated": "切回智能模式后二次人工精校" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(put_resp["bubbles"][3]["render_style"], "outlined_text");
+    assert_eq!(put_resp["bubbles"][0]["translated"], "切回智能模式后二次人工精校");
+
+    let (st, reload_resp) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/page"),
+        &server.token,
+        &json!({ "work_id": book_id, "book_id": book_id, "page_index": 0, "force": false }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(reload_resp["from_cache"], true);
+    assert_eq!(reload_resp["bubbles"][0]["translated"], "切回智能模式后二次人工精校");
+    assert_eq!(reload_resp["bubbles"][0]["user_edited"], true);
+    assert_eq!(reload_resp["bubbles"][3]["render_style"], "outlined_text");
+
+    // Prefetch auto-hydration MUST read active H1 (carrying the newly edited line) into Page 1!
+    let calls_before_pf = vlm_calls.load(Ordering::SeqCst);
+    let (st, pf) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/prefetch"),
+        &server.token,
+        &json!({
+            "work_id": book_id,
+            "book_id": book_id,
+            "current_page": 0,
+            "total_pages": 2,
+            "direction": "forward"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pf["scheduled_pages"], json!([1]));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while vlm_calls.load(Ordering::SeqCst) <= calls_before_pf
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(vlm_calls.load(Ordering::SeqCst), calls_before_pf + 1);
+    let last_body = captured_bodies.lock().unwrap().last().cloned().unwrap_or_default();
+    assert!(
+        last_body.contains("切回智能模式后二次人工精校"),
+        "prefetch hydration must read active H1 row, got: {last_body}"
+    );
+
+    let _ = mock_stop.send(());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn translate_r3_cross_work_shared_hash_isolation_over_http() {
+    use http::Request;
+    use hyper::body::Incoming;
+
+    let mock_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock OpenAI server");
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let (mock_stop, mut mock_rx) = tokio::sync::oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut mock_rx => break,
+                accepted = mock_listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |req: Request<Incoming>| async move {
+                            let body_bytes = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(|c| c.to_bytes())
+                                .unwrap_or_default();
+                            let body_str = String::from_utf8_lossy(&body_bytes).to_string();
+                            let line = if body_str.contains("剑圣A") {
+                                "最强剑圣A登场！"
+                            } else if body_str.contains("剑豪B") {
+                                "最强剑豪B登场！"
+                            } else if body_str.contains("剑客C") {
+                                "最强剑客C登场！"
+                            } else {
+                                "默认无术语译文！"
+                            };
+                            let content = json!({
+                                "page_summary": format!("摘要：{line}"),
+                                "bubbles": [{
+                                    "id": "pe_b1",
+                                    "box_2d": [100, 100, 260, 420],
+                                    "kind": "dialogue",
+                                    "direction": "vertical",
+                                    "original": "最強の剣士",
+                                    "translated": line,
+                                    "bg_color": "#FFFFFF",
+                                    "text_color": "#111111",
+                                    "confidence": 0.96
+                                }],
+                                "new_glossary": [],
+                                "new_characters": []
+                            })
+                            .to_string();
+                            let resp_json = json!({
+                                "id": "chatcmpl-r3-isolation",
+                                "choices": [{
+                                    "index": 0,
+                                    "message": { "role": "assistant", "content": content }
+                                }],
+                                "usage": { "prompt_tokens": 60, "completion_tokens": 30 }
+                            });
+                            let bytes = serde_json::to_vec(&resp_json).unwrap();
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from(bytes)))
+                                    .unwrap(),
+                            )
+                        });
+                        let _ = http1::Builder::new().serve_connection(io, svc).await;
+                    });
+                }
+            }
+        }
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let shared_png = make_png_bytes(640, 900, [244, 240, 232]);
+
+    // Build 5 distinct CBZ archives (distinct archive hashes -> distinct book_ids) sharing identical 001.png bytes.
+    let mut cbz_paths = Vec::new();
+    for (idx, tag) in ["workA", "workB", "workC", "workX", "workY"].iter().enumerate() {
+        let p = tmp.path().join(format!("{tag}.cbz"));
+        let file = File::create(&p).unwrap();
+        let mut writer = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        writer.start_file("001.png", opts).unwrap();
+        writer.write_all(&shared_png).unwrap();
+        // Distinct second page so each CBZ gets a distinct archive hash / book_id.
+        let p2 = make_png_bytes(320, 400, [100 + idx as u8 * 25, 140, 200]);
+        writer.start_file("002.png", opts).unwrap();
+        writer.write_all(&p2).unwrap();
+        writer.finish().unwrap();
+        cbz_paths.push(p.to_string_lossy().to_string());
+    }
+
+    let server = start_test_server(tmp.path().join("data"), tmp.path().join("ui"), false).await;
+    let client = http_client();
+    let base = server.base_url();
+
+    let (st, imported) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/library/import"),
+        &server.token,
+        &json!({ "paths": cbz_paths }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ids: Vec<String> = imported["imported"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids.len(), 5);
+    let (work_a, work_b, work_c, work_x, work_y) = (
+        ids[0].clone(),
+        ids[1].clone(),
+        ids[2].clone(),
+        ids[3].clone(),
+        ids[4].clone(),
+    );
+
+    let (st, _) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/config"),
+        &server.token,
+        &json!({
+            "enabled": true,
+            "provider": "open_ai_compatible",
+            "base_url": format!("http://{mock_addr}/v1"),
+            "api_key": "{{SECRET_r3http11}}",
+            "model": "gpt-4o-mini"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Configure distinct locked glossaries for workA / workB / workC.
+    for (wid, tgt) in [(&work_a, "剑圣A"), (&work_b, "剑豪B"), (&work_c, "剑客C")] {
+        let (st, _) = send_json(
+            &client,
+            reqwest::Method::PUT,
+            &format!("{base}/api/translate/glossary/{wid}"),
+            &server.token,
+            &json!({ "entries": [{ "source": "剣士", "target": tgt, "note": "", "locked": true }] }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    let (st, res_a) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/page"),
+        &server.token,
+        &json!({ "work_id": work_a, "book_id": work_a, "page_index": 0 }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let shared_hash = res_a["page_hash"].as_str().unwrap().to_string();
+
+    let (st, res_b) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/page"),
+        &server.token,
+        &json!({ "work_id": work_b, "book_id": work_b, "page_index": 0 }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res_b["page_hash"].as_str().unwrap(), shared_hash);
+
+    // Edit workA bubble.
+    let (st, _) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/bubble/{shared_hash}/pe_b1"),
+        &server.token,
+        &json!({ "work_id": work_a, "translated": "作品A人工精校剑圣！" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Untranslated workC cache lookup must return 404 (not workA's row).
+    let (st, _) = get_json(
+        &client,
+        &format!("{base}/api/translate/cache/{shared_hash}?work_id={work_c}"),
+        &server.token,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // R3-E2 Check 1: workC first translate must NOT inherit workA's manual edit.
+    let (st, res_c) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/page"),
+        &server.token,
+        &json!({ "work_id": work_c, "book_id": work_c, "page_index": 0, "force": false }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res_c["bubbles"][0]["translated"], "最强剑客C登场！");
+    assert_eq!(res_c["bubbles"][0]["user_edited"], false);
+
+    // R3-E2 Check 2: workB updates glossary & re-translates -> must NOT inherit workA's manual edit.
+    let (st, _) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/glossary/{work_b}"),
+        &server.token,
+        &json!({
+            "entries": [
+                { "source": "剣士", "target": "剑豪B", "note": "", "locked": true },
+                { "source": "海賊", "target": "海贼B2", "note": "", "locked": true }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, res_b2) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/page"),
+        &server.token,
+        &json!({ "work_id": work_b, "book_id": work_b, "page_index": 0, "force": false }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res_b2["from_cache"], false);
+    assert_eq!(res_b2["bubbles"][0]["translated"], "最强剑豪B登场！");
+    assert_eq!(res_b2["bubbles"][0]["user_edited"], false);
+
+    // Empty-glossary pair workX vs workY sharing exact same page_hash and glossary_hash.
+    let (st, _) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/page"),
+        &server.token,
+        &json!({ "work_id": work_x, "book_id": work_x, "page_index": 0 }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/bubble/{shared_hash}/pe_b1"),
+        &server.token,
+        &json!({ "work_id": work_x, "translated": "作品X空术语精校" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, res_y) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/page"),
+        &server.token,
+        &json!({ "work_id": work_y, "book_id": work_y, "page_index": 0, "force": false }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res_y["from_cache"], false);
+    assert_eq!(res_y["bubbles"][0]["translated"], "默认无术语译文！");
+    assert_eq!(res_y["bubbles"][0]["user_edited"], false);
+
+    let (st, cache_x) = get_json(
+        &client,
+        &format!("{base}/api/translate/cache/{shared_hash}?work_id={work_x}"),
+        &server.token,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cache_x["bubbles"][0]["translated"], "作品X空术语精校");
+
+    let (st, cache_y) = get_json(
+        &client,
+        &format!("{base}/api/translate/cache/{shared_hash}?work_id={work_y}"),
+        &server.token,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cache_y["bubbles"][0]["translated"], "默认无术语译文！");
+
+    let _ = mock_stop.send(());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn translate_r4_legacy_cow_and_compact_monotonic_ordering_over_http() {
+    use http::Request;
+    use hyper::body::Incoming;
+    use rusqlite::{Connection, params};
+    use yejian_translator::{
+        DEFAULT_SOURCE_LANG, DEFAULT_STYLE_PROMPT, TRANSLATIONS_DB_FILENAME, compute_context_hash_with_options,
+        compute_page_hash,
+    };
+
+    let mock_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock OpenAI server");
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let (mock_stop, mut mock_rx) = tokio::sync::oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut mock_rx => break,
+                accepted = mock_listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |req: Request<Incoming>| async move {
+                            let body_bytes = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(|c| c.to_bytes())
+                                .unwrap_or_default();
+                            let body_str = String::from_utf8_lossy(&body_bytes);
+
+                            let content = if body_str.contains("target_max_chars") {
+                                if body_str.contains("I2b-H1初始长句") {
+                                    json!({
+                                        "items": [{ "id": "b1", "translated": "I2b-H1精简定稿！" }]
+                                    })
+                                    .to_string()
+                                } else {
+                                    json!({
+                                        "items": [{ "id": "lb1", "translated": "旧库精简结果A！" }]
+                                    })
+                                    .to_string()
+                                }
+                            } else if body_str.contains("独立秘技B") {
+                                json!({
+                                    "page_summary": "diffB全新译文摘要",
+                                    "bubbles": [{
+                                        "id": "lb1",
+                                        "box_2d": [80, 80, 260, 400],
+                                        "kind": "dialogue",
+                                        "direction": "vertical",
+                                        "original": "おはよう",
+                                        "translated": "diffB干净新鲜译文！",
+                                        "bg_color": "#FFFFFF",
+                                        "text_color": "#111111",
+                                        "confidence": 0.96
+                                    }],
+                                    "new_glossary": [],
+                                    "new_characters": []
+                                })
+                                .to_string()
+                            } else if body_str.contains("I2bH2Style") {
+                                json!({
+                                    "page_summary": "H2摘要",
+                                    "bubbles": [{
+                                        "id": "b1",
+                                        "box_2d": [80, 80, 260, 400],
+                                        "kind": "dialogue",
+                                        "direction": "vertical",
+                                        "original": "長いセリフ",
+                                        "translated": "I2b-H2陈旧模式译文",
+                                        "bg_color": "#FFFFFF",
+                                        "text_color": "#111111",
+                                        "confidence": 0.95
+                                    }],
+                                    "new_glossary": [],
+                                    "new_characters": []
+                                })
+                                .to_string()
+                            } else {
+                                json!({
+                                    "page_summary": "H1摘要",
+                                    "bubbles": [{
+                                        "id": "b1",
+                                        "box_2d": [80, 80, 260, 400],
+                                        "kind": "dialogue",
+                                        "direction": "vertical",
+                                        "original": "長いセリフ",
+                                        "translated": "I2b-H1初始长句等待精简",
+                                        "bg_color": "#FFFFFF",
+                                        "text_color": "#111111",
+                                        "confidence": 0.95
+                                    }],
+                                    "new_glossary": [],
+                                    "new_characters": []
+                                })
+                                .to_string()
+                            };
+
+                            let resp_json = json!({
+                                "choices": [{ "message": { "content": content } }],
+                                "usage": { "prompt_tokens": 50, "completion_tokens": 20 }
+                            });
+                            let bytes = serde_json::to_vec(&resp_json).unwrap();
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from(bytes)))
+                                    .unwrap(),
+                            )
+                        });
+                        let _ = http1::Builder::new().serve_connection(io, svc).await;
+                    });
+                }
+            }
+        }
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    // Shared PNGs for each scenario.
+    let same_png = make_png_bytes(640, 900, [242, 238, 230]);
+    let diff_png = make_png_bytes(640, 900, [230, 242, 236]);
+    let compact_png = make_png_bytes(640, 900, [232, 234, 244]);
+    let order_png = make_png_bytes(640, 900, [244, 232, 240]);
+
+    let same_hash = compute_page_hash(&same_png);
+    let diff_hash = compute_page_hash(&diff_png);
+    let compact_hash = compute_page_hash(&compact_png);
+    let default_ctx_hash = compute_context_hash_with_options(
+        &[],
+        &[],
+        DEFAULT_STYLE_PROMPT,
+        DEFAULT_SOURCE_LANG,
+        true,
+        true,
+    );
+
+    // Pre-seed a pre-R2 legacy DB (5-col UNIQUE, no `work_id` column).
+    {
+        let db_path = data_dir.join(TRANSLATIONS_DB_FILENAME);
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE translator_config (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 config_json TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE page_translations (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 page_hash TEXT NOT NULL,
+                 provider TEXT NOT NULL,
+                 model TEXT NOT NULL,
+                 target_lang TEXT NOT NULL,
+                 glossary_hash TEXT NOT NULL,
+                 result_json TEXT NOT NULL,
+                 prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                 completion_tokens INTEGER NOT NULL DEFAULT 0,
+                 edited_count INTEGER NOT NULL DEFAULT 0,
+                 created_at INTEGER NOT NULL,
+                 UNIQUE(page_hash, provider, model, target_lang, glossary_hash)
+             );",
+        )
+        .unwrap();
+
+        let make_legacy_json = |ph: &str, text: &str, ts: i64| {
+            json!({
+                "page_hash": ph,
+                "provider": "open_ai_compatible",
+                "model": "gpt-4o-mini",
+                "target_lang": "zh-CN",
+                "page_summary": format!("旧库摘要:{text}"),
+                "bubbles": [{
+                    "id": "lb1",
+                    "box_2d": [80, 80, 260, 400],
+                    "kind": "dialogue",
+                    "direction": "vertical",
+                    "original": "おはよう",
+                    "translated": text,
+                    "bg_color": "#FFFFFF",
+                    "text_color": "#111111",
+                    "confidence": 0.95,
+                    "notes": "",
+                    "user_edited": false
+                }],
+                "suggested_glossary": [],
+                "suggested_characters": [],
+                "recent_dialogues": [],
+                "from_cache": false,
+                "prompt_tokens": 100,
+                "completion_tokens": 30,
+                "latency_ms": 10,
+                "created_at": ts
+            })
+            .to_string()
+        };
+
+        for (ph, ghash, text, ts) in [
+            ("legacy_hash_v6_001", "legacy_h", "早安（旧库迁移保留）", 1_730_000_000_001_i64),
+            (same_hash.as_str(), default_ctx_hash.as_str(), "同上下文旧库原始译文", 1_730_000_000_005_i64),
+            (diff_hash.as_str(), "old_v5_diff_ctx_hash", "异上下文v5旧缓存译文", 1_730_000_000_010_i64),
+            (compact_hash.as_str(), default_ctx_hash.as_str(), "旧库超长未精简原始台词", 1_730_000_000_020_i64),
+        ] {
+            conn.execute(
+                "INSERT INTO page_translations (
+                     page_hash, provider, model, target_lang, glossary_hash,
+                     result_json, prompt_tokens, completion_tokens, edited_count, created_at
+                 ) VALUES (?1, 'open_ai_compatible', 'gpt-4o-mini', 'zh-CN', ?2, ?3, 100, 30, 0, ?4)",
+                params![ph, ghash, make_legacy_json(ph, text, ts), ts],
+            )
+            .unwrap();
+        }
+    }
+
+    let make_cbz = |name: &str, p1: &[u8], salt: u8| -> String {
+        let p = tmp.path().join(format!("{name}.cbz"));
+        let file = File::create(&p).unwrap();
+        let mut writer = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        writer.start_file("001.png", opts).unwrap();
+        writer.write_all(p1).unwrap();
+        let p2 = make_png_bytes(200, 240, [salt, 120, 180]);
+        writer.start_file("002.png", opts).unwrap();
+        writer.write_all(&p2).unwrap();
+        writer.finish().unwrap();
+        p.to_string_lossy().to_string()
+    };
+
+    let cbz_paths = vec![
+        make_cbz("sameA", &same_png, 10),
+        make_cbz("sameB", &same_png, 20),
+        make_cbz("diffA", &diff_png, 30),
+        make_cbz("diffB", &diff_png, 40),
+        make_cbz("compactA", &compact_png, 50),
+        make_cbz("compactB", &compact_png, 60),
+        make_cbz("orderW", &order_png, 70),
+    ];
+
+    let server = start_test_server(data_dir, tmp.path().join("ui"), false).await;
+    let client = http_client();
+    let base = server.base_url();
+
+    let (st, imported) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/library/import"),
+        &server.token,
+        &json!({ "paths": cbz_paths }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ids: Vec<String> = imported["imported"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["id"].as_str().unwrap().to_string())
+        .collect();
+    let (same_a, same_b, diff_a, diff_b, compact_a, compact_b, order_w) = (
+        ids[0].clone(),
+        ids[1].clone(),
+        ids[2].clone(),
+        ids[3].clone(),
+        ids[4].clone(),
+        ids[5].clone(),
+        ids[6].clone(),
+    );
+
+    let (st, _) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/config"),
+        &server.token,
+        &json!({
+            "enabled": true,
+            "provider": "open_ai_compatible",
+            "base_url": format!("http://{mock_addr}/v1"),
+            "api_key": "{{SECRET_r4http11}}",
+            "model": "gpt-4o-mini",
+            "skip_readable_hanzi": true,
+            "smart_sfx_style": true
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // R4-H3a: workA edits legacy_hash_v6_001 -> workB still reads untouched legacy baseline.
+    let (st, _) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/bubble/legacy_hash_v6_001/lb1"),
+        &server.token,
+        &json!({ "work_id": same_a, "translated": "作品A人工精校legacy_hash_v6_001！" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, leg_a) = get_json(
+        &client,
+        &format!("{base}/api/translate/cache/legacy_hash_v6_001?work_id={same_a}"),
+        &server.token,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(leg_a["bubbles"][0]["translated"], "作品A人工精校legacy_hash_v6_001！");
+    let (st, leg_b) = get_json(
+        &client,
+        &format!("{base}/api/translate/cache/legacy_hash_v6_001?work_id={same_b}"),
+        &server.token,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(leg_b["bubbles"][0]["translated"], "早安（旧库迁移保留）");
+    assert_eq!(leg_b["bubbles"][0]["user_edited"], false);
+
+    // R4-H3b: sameA edits same-context legacy row -> sameB gets untouched baseline & clones own row;
+    // sameA NEVER loses its edit (still HTTP 200 with sameA's edit).
+    let (st, _) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/bubble/{same_hash}/lb1"),
+        &server.token,
+        &json!({ "work_id": same_a, "translated": "sameA人工精校旧空workId行！" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, same_b_page) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/page"),
+        &server.token,
+        &json!({ "work_id": same_b, "book_id": same_b, "page_index": 0, "force": false }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(same_b_page["from_cache"], true);
+    assert_eq!(same_b_page["bubbles"][0]["translated"], "同上下文旧库原始译文");
+    assert_eq!(same_b_page["bubbles"][0]["user_edited"], false);
+    let (st, same_a_after) = get_json(
+        &client,
+        &format!("{base}/api/translate/cache/{same_hash}?work_id={same_a}"),
+        &server.token,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(same_a_after["bubbles"][0]["translated"], "sameA人工精校旧空workId行！");
+    assert_eq!(same_a_after["bubbles"][0]["user_edited"], true);
+
+    // R4-H3c: diffA edits diff-context legacy row -> diffB (locked glossary) runs fresh VLM
+    // with ZERO bleed from diffA's edit.
+    let (st, _) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/bubble/{diff_hash}/lb1"),
+        &server.token,
+        &json!({ "work_id": diff_a, "translated": "diffA精校v5旧缓存绝不应泄漏给diffB！" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/glossary/{diff_b}"),
+        &server.token,
+        &json!({ "entries": [{ "source": "秘技", "target": "独立秘技B", "note": "", "locked": true }] }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, diff_b_res) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/page"),
+        &server.token,
+        &json!({ "work_id": diff_b, "book_id": diff_b, "page_index": 0, "force": false }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(diff_b_res["from_cache"], false);
+    assert_eq!(diff_b_res["bubbles"][0]["translated"], "diffB干净新鲜译文！");
+    assert_eq!(diff_b_res["bubbles"][0]["user_edited"], false);
+
+    // R4-H3d: compactA compacts legacy row -> compactB still sees uncompacted baseline.
+    let (st, cmp_a_res) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/compact"),
+        &server.token,
+        &json!({
+            "work_id": compact_a,
+            "page_hash": compact_hash,
+            "items": [{
+                "id": "lb1",
+                "original": "おはよう",
+                "translated": "旧库超长未精简原始台词",
+                "direction": "vertical",
+                "target_max_chars": 6
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cmp_a_res["bubbles"][0]["translated"], "旧库精简结果A！");
+    assert_eq!(cmp_a_res["bubbles"][0]["compacted"], true);
+    let (st, cmp_b_cache) = get_json(
+        &client,
+        &format!("{base}/api/translate/cache/{compact_hash}?work_id={compact_b}"),
+        &server.token,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cmp_b_cache["bubbles"][0]["translated"], "旧库超长未精简原始台词");
+    assert_eq!(cmp_b_cache["bubbles"][0]["compacted"], false);
+
+    // R4-I2b: H1 -> H2 -> switch back to H1 & compact -> uncached H3 GET /cache must return compacted H1!
+    let (st, ord_h1) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/page"),
+        &server.token,
+        &json!({ "work_id": order_w, "book_id": order_w, "page_index": 0, "force": false }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let order_hash = ord_h1["page_hash"].as_str().unwrap().to_string();
+    assert_eq!(ord_h1["bubbles"][0]["translated"], "I2b-H1初始长句等待精简");
+
+    // Switch to H2 (different style_prompt + switches off).
+    let (st, _) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/config"),
+        &server.token,
+        &json!({
+            "enabled": true,
+            "provider": "open_ai_compatible",
+            "base_url": format!("http://{mock_addr}/v1"),
+            "api_key": "{{SECRET_r4http11}}",
+            "model": "gpt-4o-mini",
+            "style_prompt": "I2bH2Style",
+            "skip_readable_hanzi": false,
+            "smart_sfx_style": false
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, ord_h2) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/page"),
+        &server.token,
+        &json!({ "work_id": order_w, "book_id": order_w, "page_index": 0, "force": false }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ord_h2["bubbles"][0]["translated"], "I2b-H2陈旧模式译文");
+
+    // Switch back to H1 and compact H1.
+    let (st, _) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/config"),
+        &server.token,
+        &json!({
+            "enabled": true,
+            "provider": "open_ai_compatible",
+            "base_url": format!("http://{mock_addr}/v1"),
+            "api_key": "{{SECRET_r4http11}}",
+            "model": "gpt-4o-mini",
+            "style_prompt": DEFAULT_STYLE_PROMPT,
+            "skip_readable_hanzi": true,
+            "smart_sfx_style": true
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, ord_h1_cmp) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/compact"),
+        &server.token,
+        &json!({
+            "work_id": order_w,
+            "page_hash": order_hash,
+            "items": [{
+                "id": "b1",
+                "original": "長いセリフ",
+                "translated": "I2b-H1初始长句等待精简",
+                "direction": "vertical",
+                "target_max_chars": 8
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ord_h1_cmp["bubbles"][0]["translated"], "I2b-H1精简定稿！");
+
+    // Switch to uncached H3 via locked glossary; GET /cache tier-2 fallback MUST pick compacted H1!
+    let (st, _) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/glossary/{order_w}"),
+        &server.token,
+        &json!({ "entries": [{ "source": "セリフ", "target": "台词H3", "note": "", "locked": true }] }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, ord_h3_fallback) = get_json(
+        &client,
+        &format!("{base}/api/translate/cache/{order_hash}?work_id={order_w}"),
+        &server.token,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ord_h3_fallback["bubbles"][0]["translated"], "I2b-H1精简定稿！");
+    assert_eq!(ord_h3_fallback["bubbles"][0]["compacted"], true);
+
+    let _ = mock_stop.send(());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn translate_r5_compact_token_accounting_and_legacy_stats_dedup_over_http() {
+    use rusqlite::{Connection, params};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use yejian_translator::{
+        DEFAULT_SOURCE_LANG, DEFAULT_STYLE_PROMPT, TRANSLATIONS_DB_FILENAME,
+        compute_context_hash_with_options, compute_page_hash,
+    };
+
+    let vlm_calls = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let mock_addr = listener.local_addr().expect("mock addr");
+    let (mock_stop, mut stop_rx) = oneshot::channel::<()>();
+
+    let calls_srv = Arc::clone(&vlm_calls);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
+                    let calls = Arc::clone(&calls_srv);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                            let calls = Arc::clone(&calls);
+                            async move {
+                                let body_bytes = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .unwrap()
+                                    .to_bytes();
+                                let body_str = String::from_utf8_lossy(&body_bytes).into_owned();
+                                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+
+                                let (content, p_tok, c_tok) = if body_str.contains("target_max_chars") {
+                                    (
+                                        json!({
+                                            "items": [{ "id": "lb1", "translated": format!("HTTP精简#{n}") }]
+                                        })
+                                        .to_string(),
+                                        20u64,
+                                        10u64,
+                                    )
+                                } else {
+                                    (
+                                        json!({
+                                            "page_summary": format!("VLM页#{n}"),
+                                            "bubbles": [{
+                                                "id": "lb1",
+                                                "box_2d": [80, 80, 260, 400],
+                                                "kind": "dialogue",
+                                                "direction": "vertical",
+                                                "original": "おはよう",
+                                                "translated": format!("VLM新译#{n}"),
+                                                "bg_color": "#FFFFFF",
+                                                "text_color": "#111111",
+                                                "confidence": 0.95
+                                            }],
+                                            "new_glossary": [],
+                                            "new_characters": []
+                                        })
+                                        .to_string(),
+                                        150u64,
+                                        50u64,
+                                    )
+                                };
+
+                                let resp_json = json!({
+                                    "choices": [{ "message": { "content": content } }],
+                                    "usage": { "prompt_tokens": p_tok, "completion_tokens": c_tok }
+                                });
+                                let bytes = serde_json::to_vec(&resp_json).unwrap();
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(bytes)))
+                                        .unwrap(),
+                                )
+                            }
+                        });
+                        let _ = http1::Builder::new().serve_connection(io, svc).await;
+                    });
+                }
+            }
+        }
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let png_j1 = make_png_bytes(640, 900, [241, 237, 229]);
+    let png_j2 = make_png_bytes(640, 900, [229, 241, 235]);
+    let hash_j1 = compute_page_hash(&png_j1);
+    let hash_j2 = compute_page_hash(&png_j2);
+    let default_ctx_hash = compute_context_hash_with_options(
+        &[],
+        &[],
+        DEFAULT_STYLE_PROMPT,
+        DEFAULT_SOURCE_LANG,
+        true,
+        true,
+    );
+
+    // Pre-seed pre-R2 legacy DB with 1 unedited row (j1) and 1 manually edited row (j2).
+    {
+        let db_path = data_dir.join(TRANSLATIONS_DB_FILENAME);
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE translator_config (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 config_json TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE page_translations (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 page_hash TEXT NOT NULL,
+                 provider TEXT NOT NULL,
+                 model TEXT NOT NULL,
+                 target_lang TEXT NOT NULL,
+                 glossary_hash TEXT NOT NULL,
+                 result_json TEXT NOT NULL,
+                 prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                 completion_tokens INTEGER NOT NULL DEFAULT 0,
+                 edited_count INTEGER NOT NULL DEFAULT 0,
+                 created_at INTEGER NOT NULL,
+                 UNIQUE(page_hash, provider, model, target_lang, glossary_hash)
+             );",
+        )
+        .unwrap();
+
+        let seed_row = |ph: &str, text: &str, edited: bool, ts: i64| {
+            let j = json!({
+                "page_hash": ph,
+                "provider": "open_ai_compatible",
+                "model": "gpt-4o-mini",
+                "target_lang": "zh-CN",
+                "page_summary": format!("旧库:{text}"),
+                "bubbles": [{
+                    "id": "lb1",
+                    "box_2d": [80, 80, 260, 400],
+                    "kind": "dialogue",
+                    "direction": "vertical",
+                    "original": "おはよう",
+                    "translated": text,
+                    "bg_color": "#FFFFFF",
+                    "text_color": "#111111",
+                    "confidence": 0.95,
+                    "notes": "",
+                    "user_edited": edited
+                }],
+                "suggested_glossary": [],
+                "suggested_characters": [],
+                "recent_dialogues": [],
+                "from_cache": false,
+                "prompt_tokens": 100,
+                "completion_tokens": 30,
+                "latency_ms": 10,
+                "created_at": ts
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO page_translations (
+                     page_hash, provider, model, target_lang, glossary_hash,
+                     result_json, prompt_tokens, completion_tokens, edited_count, created_at
+                 ) VALUES (?1, 'open_ai_compatible', 'gpt-4o-mini', 'zh-CN', ?2, ?3, 100, 30, ?4, ?5)",
+                params![ph, default_ctx_hash, j, if edited { 1i64 } else { 0i64 }, ts],
+            )
+            .unwrap();
+        };
+
+        seed_row(&hash_j1, "待精简旧库超长原句", false, 1_730_000_000_101);
+        seed_row(&hash_j2, "v5旧人工精校", true, 1_730_000_000_102);
+    }
+
+    let make_cbz = |name: &str, p1: &[u8], salt: u8| -> String {
+        let p = tmp.path().join(format!("{name}.cbz"));
+        let file = File::create(&p).unwrap();
+        let mut writer = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        writer.start_file("001.png", opts).unwrap();
+        writer.write_all(p1).unwrap();
+        let p2 = make_png_bytes(200, 240, [salt, 110, 170]);
+        writer.start_file("002.png", opts).unwrap();
+        writer.write_all(&p2).unwrap();
+        writer.finish().unwrap();
+        p.to_string_lossy().to_string()
+    };
+
+    let cbz_paths = vec![
+        make_cbz("r5WorkC", &png_j1, 11),
+        make_cbz("r5WorkY", &png_j2, 22),
+    ];
+
+    let server = start_test_server(data_dir, tmp.path().join("ui"), false).await;
+    let client = http_client();
+    let base = server.base_url();
+
+    let (st, imported) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/library/import"),
+        &server.token,
+        &json!({ "paths": cbz_paths }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let work_c = imported["imported"][0]["id"].as_str().unwrap().to_string();
+    let work_y = imported["imported"][1]["id"].as_str().unwrap().to_string();
+
+    let (st, _) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/config"),
+        &server.token,
+        &json!({
+            "enabled": true,
+            "provider": "open_ai_compatible",
+            "base_url": format!("http://{mock_addr}/v1"),
+            "api_key": "{{SECRET_r5http11}}",
+            "model": "gpt-4o-mini",
+            "skip_readable_hanzi": true,
+            "smart_sfx_style": true
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Baseline stats before any read/compact: 2 pages, 200/60 tokens, 1 edited bubble.
+    let (st, s0) = get_json(&client, &format!("{base}/api/translate/stats"), &server.token).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(s0["cached_pages"], 2);
+    assert_eq!(s0["total_prompt_tokens"], 200);
+    assert_eq!(s0["total_completion_tokens"], 60);
+    assert_eq!(s0["edited_bubbles"], 1);
+
+    // R5-P2-2: work_y reads legacy edited page (`from_cache=true`, 0 VLM calls, triggers backfill).
+    let (st, hit_y) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/page"),
+        &server.token,
+        &json!({ "work_id": work_y, "book_id": work_y, "page_index": 0, "force": false }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hit_y["from_cache"], true);
+    assert_eq!(hit_y["bubbles"][0]["translated"], "v5旧人工精校");
+    assert_eq!(vlm_calls.load(Ordering::SeqCst), 0);
+
+    let (st, s1) = get_json(&client, &format!("{base}/api/translate/stats"), &server.token).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(s1["cached_pages"], 2, "backfill must not double cached_pages");
+    assert_eq!(s1["edited_bubbles"], 1, "backfill must not double edited_bubbles");
+    assert_eq!(s1["total_prompt_tokens"], 200);
+    assert_eq!(s1["total_completion_tokens"], 60);
+
+    // R5-P2-1: work_c runs text-only compact on legacy j1 (CoW) -> +20 / +10 tokens recorded.
+    let (st, cmp1) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/compact"),
+        &server.token,
+        &json!({
+            "work_id": work_c,
+            "page_hash": hash_j1,
+            "items": [{
+                "id": "lb1",
+                "original": "おはよう",
+                "translated": "待精简旧库超长原句",
+                "direction": "vertical",
+                "target_max_chars": 6
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cmp1["bubbles"][0]["translated"], "HTTP精简#1");
+    assert_eq!(vlm_calls.load(Ordering::SeqCst), 1);
+
+    let (st, s2) = get_json(&client, &format!("{base}/api/translate/stats"), &server.token).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(s2["cached_pages"], 2);
+    assert_eq!(s2["edited_bubbles"], 1);
+    assert_eq!(s2["total_prompt_tokens"], 220);
+    assert_eq!(s2["total_completion_tokens"], 70);
+
+    // Second compact on work_c's now-owned row -> accumulates another +20 / +10 -> 240 / 80.
+    let (st, cmp2) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/compact"),
+        &server.token,
+        &json!({
+            "work_id": work_c,
+            "page_hash": hash_j1,
+            "items": [{
+                "id": "lb1",
+                "original": "おはよう",
+                "translated": "HTTP精简#1",
+                "direction": "vertical",
+                "target_max_chars": 4
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cmp2["bubbles"][0]["translated"], "HTTP精简#2");
+
+    let (st, s3) = get_json(&client, &format!("{base}/api/translate/stats"), &server.token).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(s3["cached_pages"], 2);
+    assert_eq!(s3["edited_bubbles"], 1);
+    assert_eq!(s3["total_prompt_tokens"], 240);
+    assert_eq!(s3["total_completion_tokens"], 80);
 
     let _ = mock_stop.send(());
     server.shutdown().await;

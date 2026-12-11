@@ -30,7 +30,7 @@ import {
   openMigrationModal,
 } from './views/discover.js';
 import { openReader, isReaderOpen } from './views/reader.js';
-import { openGlossaryDrawer } from './views/translate-overlay.js';
+import { openGlossaryDrawer, openCharactersDrawer } from './views/translate-overlay.js';
 import { renderSettingsView, updateDownloadsInSettings } from './views/settings.js';
 
 const NAV_ITEMS = [
@@ -213,6 +213,9 @@ const actions = {
   openGlossaryDrawer(workId, workTitle, extra) {
     return openGlossaryDrawer(workId, workTitle, extra);
   },
+  openCharactersDrawer(workId, workTitle, extra) {
+    return openCharactersDrawer(workId, workTitle, extra);
+  },
   openMigrationModal(opts) {
     return openMigrationModal(opts);
   },
@@ -349,10 +352,14 @@ function bindSseEvents() {
 
 async function hydrateAppSettings() {
   try {
-    const [appCfg, health] = await Promise.all([
+    const [appCfg, health, trCfg] = await Promise.all([
       api.getAppSettings().catch(() => null),
       api.getHealth().catch(() => null),
+      api.getTranslateConfig().catch(() => null),
     ]);
+    if (trCfg && typeof trCfg === 'object') {
+      store.translateConfig = trCfg;
+    }
     if (health) {
       store.health = health;
       const sub = document.getElementById('sidebar-sub');

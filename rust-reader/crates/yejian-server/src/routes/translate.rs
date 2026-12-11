@@ -7,11 +7,13 @@ use http::{Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
 use serde::Deserialize;
 use yejian_translator::{
+    BubblePatch, CharacterProfile, CompactBubbleRequest, CompactError, DialogueTurn,
     GlossaryEntry, PrefetchEvent, PrefetchPageItem, ProviderKind, TranslatorConfig,
+    compute_page_hash, extract_recent_dialogues,
 };
 
 use crate::http_util::{
-    ServerBody, error_response, ok_json, read_json_body, read_optional_json_body,
+    ServerBody, error_response, ok_json, parse_query, read_json_body, read_optional_json_body,
 };
 use crate::state::AppState;
 
@@ -99,6 +101,8 @@ struct TranslatePageRequest {
     #[serde(default)]
     prev_summaries: Vec<String>,
     #[serde(default)]
+    prev_dialogues: Vec<DialogueTurn>,
+    #[serde(default)]
     force: bool,
 }
 
@@ -130,7 +134,13 @@ pub async fn handle_translate_page(
 
     match state
         .translator
-        .translate_page(&work_id, &page_bytes, &body.prev_summaries, body.force)
+        .translate_page_with_context(
+            &work_id,
+            &page_bytes,
+            &body.prev_summaries,
+            &body.prev_dialogues,
+            body.force,
+        )
         .await
     {
         Ok(result) => {
@@ -143,6 +153,7 @@ pub async fn handle_translate_page(
                     "page_hash": result.page_hash,
                     "bubble_count": result.bubbles.len(),
                     "from_cache": result.from_cache,
+                    "prefetch": false,
                 }),
             );
             ok_json(&result)
@@ -175,6 +186,8 @@ struct PrefetchRequest {
     direction: Option<String>,
     #[serde(default)]
     prev_summaries: Vec<String>,
+    #[serde(default)]
+    prev_dialogues: Vec<DialogueTurn>,
     #[serde(default)]
     cancel_only: bool,
 }
@@ -251,28 +264,75 @@ pub async fn handle_prefetch(state: Arc<AppState>, req: Request<Incoming>) -> Re
     let lib = Arc::clone(&state.library);
     let bid = book_id.to_string();
     let indices_for_load = target_indices.clone();
-    let loaded = tokio::task::spawn_blocking(move || {
-        let mut items = Vec::new();
-        for idx in indices_for_load {
-            if let Ok(bytes) = lib.page_bytes(&bid, idx) {
-                items.push(PrefetchPageItem {
-                    page_index: idx,
-                    page_bytes: bytes,
-                });
+    let mut initial_summaries = body.prev_summaries;
+    let mut initial_dialogues = body.prev_dialogues;
+    let need_summaries = !backward && initial_summaries.is_empty();
+    let need_dialogues = !backward && initial_dialogues.is_empty();
+    let context_indices: Vec<usize> = if need_summaries || need_dialogues {
+        let start = body.current_page.saturating_sub(1);
+        (start..=body.current_page).filter(|&i| i < total).collect()
+    } else {
+        Vec::new()
+    };
+    let translator_for_ctx = state.translator.clone();
+    let work_id_for_ctx = work_id.clone();
+    let (loaded, hydrated_summaries, hydrated_dialogues) =
+        tokio::task::spawn_blocking(move || {
+            let mut items = Vec::new();
+            for idx in indices_for_load {
+                if let Ok(bytes) = lib.page_bytes(&bid, idx) {
+                    items.push(PrefetchPageItem {
+                        page_index: idx,
+                        page_bytes: bytes,
+                    });
+                }
             }
-        }
-        items
-    })
-    .await
-    .unwrap_or_default();
+            let mut summaries = Vec::new();
+            let mut dialogues = Vec::new();
+            for idx in context_indices {
+                if let Ok(bytes) = lib.page_bytes(&bid, idx) {
+                    let hash = compute_page_hash(&bytes);
+                    if let Ok(Some(cached)) =
+                        translator_for_ctx.get_cached_for_work(&hash, Some(&work_id_for_ctx))
+                    {
+                        if need_summaries && !cached.page_summary.trim().is_empty() {
+                            summaries.push(cached.page_summary.clone());
+                        }
+                        if need_dialogues {
+                            let turns: Vec<DialogueTurn> = if !cached.recent_dialogues.is_empty() {
+                                cached
+                                    .recent_dialogues
+                                    .into_iter()
+                                    .filter(|d| !d.translated.trim().is_empty())
+                                    .collect()
+                            } else {
+                                extract_recent_dialogues(&cached.bubbles, 8)
+                            };
+                            dialogues.extend(turns);
+                        }
+                    }
+                }
+            }
+            (items, summaries, dialogues)
+        })
+        .await
+        .unwrap_or_default();
+
+    if initial_summaries.is_empty() {
+        initial_summaries = hydrated_summaries;
+    }
+    if initial_dialogues.is_empty() {
+        initial_dialogues = hydrated_dialogues;
+    }
 
     let scheduled_pages: Vec<usize> = loaded.iter().map(|i| i.page_index).collect();
     let sse = state.sse.clone();
     let book_id_owned = book_id.to_string();
-    let generation = state.translator.schedule_prefetch(
+    let generation = state.translator.schedule_prefetch_with_context(
         work_id.clone(),
         loaded,
-        body.prev_summaries,
+        initial_summaries,
+        initial_dialogues,
         move |event| match event {
             PrefetchEvent::Done {
                 work_id,
@@ -318,9 +378,19 @@ pub async fn handle_prefetch(state: Arc<AppState>, req: Request<Incoming>) -> Re
     }))
 }
 
-/// `GET /api/translate/cache/:page_hash`
-pub async fn handle_get_cached(state: Arc<AppState>, page_hash: &str) -> Response<ServerBody> {
-    match state.translator.get_cached(page_hash) {
+/// `GET /api/translate/cache/:page_hash?work_id=...`
+pub async fn handle_get_cached(
+    state: Arc<AppState>,
+    page_hash: &str,
+    query: Option<&str>,
+) -> Response<ServerBody> {
+    let q = parse_query(query);
+    let work_id = q
+        .get("work_id")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match state.translator.get_cached_for_work(page_hash, work_id) {
         Ok(Some(res)) => ok_json(&res),
         Ok(None) => error_response(
             StatusCode::NOT_FOUND,
@@ -337,28 +407,64 @@ pub async fn handle_get_cached(state: Arc<AppState>, page_hash: &str) -> Respons
 
 #[derive(Debug, Deserialize)]
 struct UpdateBubbleRequest {
-    translated: String,
+    #[serde(default)]
+    work_id: Option<String>,
+    #[serde(default)]
+    translated: Option<String>,
     #[serde(default)]
     notes: Option<String>,
+    #[serde(default)]
+    keep_original: Option<bool>,
+    #[serde(default)]
+    render_style: Option<String>,
 }
 
-/// `PUT /api/translate/bubble/:page_hash/:bubble_id`
+/// `PUT / PATCH /api/translate/bubble/:page_hash/:bubble_id`
 pub async fn handle_update_bubble(
     state: Arc<AppState>,
     page_hash: &str,
     bubble_id: &str,
+    query: Option<&str>,
     req: Request<Incoming>,
 ) -> Response<ServerBody> {
     let body: UpdateBubbleRequest = match read_json_body(req).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    match state.translator.update_bubble(
-        page_hash,
-        bubble_id,
-        &body.translated,
-        body.notes.as_deref(),
-    ) {
+    if body.translated.is_none()
+        && body.notes.is_none()
+        && body.keep_original.is_none()
+        && body.render_style.is_none()
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "empty_bubble_patch",
+            "provide at least one of translated, notes, keep_original, or render_style",
+        );
+    }
+    let q = parse_query(query);
+    let work_id = body
+        .work_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            q.get("work_id")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let patch = BubblePatch {
+        translated: body.translated,
+        notes: body.notes,
+        keep_original: body.keep_original,
+        render_style: body.render_style,
+        compacted: None,
+    };
+    match state
+        .translator
+        .patch_bubble_for_work(page_hash, bubble_id, patch, work_id)
+    {
         Ok(updated) => ok_json(&updated),
         Err(err) => error_response(
             StatusCode::BAD_REQUEST,
@@ -366,6 +472,151 @@ pub async fn handle_update_bubble(
             format!("{err:#}"),
         ),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct CompactBubblesRequest {
+    #[serde(default)]
+    work_id: String,
+    page_hash: String,
+    #[serde(default)]
+    items: Vec<CompactBubbleRequest>,
+}
+
+/// `POST /api/translate/compact`
+///
+/// Runs image-free, text-only compact retranslation for overflowing bubbles on a cached page.
+pub async fn handle_compact_bubbles(
+    state: Arc<AppState>,
+    req: Request<Incoming>,
+) -> Response<ServerBody> {
+    let body: CompactBubblesRequest = match read_json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let page_hash = body.page_hash.trim();
+    if page_hash.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "missing_page_hash",
+            "page_hash is required",
+        );
+    }
+    if body.items.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "empty_compact_items",
+            "items must be a non-empty array",
+        );
+    }
+    let valid_items: Vec<CompactBubbleRequest> = body
+        .items
+        .into_iter()
+        .filter(|it| !it.id.trim().is_empty() && it.target_max_chars > 0)
+        .collect();
+    if valid_items.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_compact_items",
+            "items must contain at least one entry with non-empty id and target_max_chars > 0",
+        );
+    }
+
+    match state
+        .translator
+        .compact_bubbles(body.work_id.trim(), page_hash, valid_items)
+        .await
+    {
+        Ok(updated) => ok_json(&updated),
+        Err(err) => match err.downcast_ref::<CompactError>() {
+            Some(CompactError::BadRequest(msg)) => {
+                error_response(StatusCode::BAD_REQUEST, "invalid_compact_items", msg.clone())
+            }
+            Some(CompactError::NotFound(msg)) => {
+                error_response(StatusCode::NOT_FOUND, "page_cache_not_found", msg.clone())
+            }
+            None => error_response(
+                StatusCode::BAD_GATEWAY,
+                "compact_translate_failed",
+                format!("{err:#}"),
+            ),
+        },
+    }
+}
+
+/// `GET / PUT / POST /api/translate/characters/:work_id`
+pub async fn handle_characters(
+    state: Arc<AppState>,
+    method: &Method,
+    work_id: &str,
+    req: Request<Incoming>,
+) -> Response<ServerBody> {
+    if *method == Method::GET {
+        return match state.translator.get_characters(work_id) {
+            Ok(characters) => ok_json(&serde_json::json!({
+                "work_id": work_id,
+                "characters": characters,
+            })),
+            Err(err) => error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "characters_read_error",
+                format!("{err:#}"),
+            ),
+        };
+    }
+
+    if *method != Method::PUT && *method != Method::POST {
+        return error_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "expected GET or PUT",
+        );
+    }
+
+    let raw: serde_json::Value = match read_json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let entries_val = if raw.is_array() {
+        raw
+    } else if let Some(arr) = raw.get("characters").or_else(|| raw.get("entries")) {
+        arr.clone()
+    } else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_characters",
+            "expected array or { characters: [...] }",
+        );
+    };
+
+    let characters: Vec<CharacterProfile> = match serde_json::from_value(entries_val) {
+        Ok(c) => c,
+        Err(err) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_characters",
+                format!("invalid character profiles: {err}"),
+            );
+        }
+    };
+
+    if let Err(err) = state.translator.save_characters(work_id, characters.clone()) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "characters_save_error",
+            format!("{err:#}"),
+        );
+    }
+
+    let saved = state
+        .translator
+        .get_characters(work_id)
+        .unwrap_or(characters);
+    ok_json(&serde_json::json!({
+        "ok": true,
+        "work_id": work_id,
+        "characters": saved,
+    }))
 }
 
 /// `GET / PUT /api/translate/glossary/:work_id`
@@ -542,6 +793,9 @@ fn config_to_sanitized_json(cfg: &TranslatorConfig, ready: bool) -> serde_json::
         "max_image_edge": cfg.max_image_edge,
         "strip_aspect_threshold": cfg.strip_aspect_threshold,
         "timeout_secs": cfg.timeout_secs,
+        "auto_compact_overflow": cfg.auto_compact_overflow,
+        "skip_readable_hanzi": cfg.skip_readable_hanzi,
+        "smart_sfx_style": cfg.smart_sfx_style,
         "ready": ready,
     })
 }
@@ -606,6 +860,15 @@ fn apply_config_patch(
     }
     if let Some(v) = obj.get("timeout_secs").and_then(|v| v.as_u64()) {
         cfg.timeout_secs = v.clamp(5, 300);
+    }
+    if let Some(v) = obj.get("auto_compact_overflow").and_then(|v| v.as_bool()) {
+        cfg.auto_compact_overflow = v;
+    }
+    if let Some(v) = obj.get("skip_readable_hanzi").and_then(|v| v.as_bool()) {
+        cfg.skip_readable_hanzi = v;
+    }
+    if let Some(v) = obj.get("smart_sfx_style").and_then(|v| v.as_bool()) {
+        cfg.smart_sfx_style = v;
     }
     Ok(())
 }

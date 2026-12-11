@@ -56,6 +56,8 @@ pub struct PreparedPage {
     pub orig_height: u32,
     pub is_strip: bool,
     pub slices: Vec<ImageSlice>,
+    /// Working RGB image in the exact full-page coordinate space used for pixel border sampling.
+    pub sampling_rgb: Option<RgbImage>,
 }
 
 /// A bubble mapped to full-page `0..=1000` coordinates together with slice metadata
@@ -125,7 +127,8 @@ pub fn prepare_page_images(
             decoded
         };
         let (enc_w, enc_h) = resized.dimensions();
-        let jpeg_bytes = encode_jpeg(&resized, JPEG_QUALITY)?;
+        let sampling_rgb = to_rgb8_on_white(&resized);
+        let jpeg_bytes = encode_rgb_jpeg(&sampling_rgb, JPEG_QUALITY)?;
         let slice = ImageSlice {
             index: 0,
             total_slices: 1,
@@ -143,6 +146,7 @@ pub fn prepare_page_images(
             orig_height: orig_h,
             is_strip: false,
             slices: vec![slice],
+            sampling_rgb: Some(sampling_rgb),
         });
     }
 
@@ -154,9 +158,14 @@ pub fn prepare_page_images(
     } else {
         decoded
     };
-    let (full_w, full_h) = working.dimensions();
+    let sampling_rgb = to_rgb8_on_white(&working);
+    let (full_w, full_h) = sampling_rgb.dimensions();
 
-    let windows = compute_strip_windows(full_h, DEFAULT_STRIP_WINDOW_HEIGHT, DEFAULT_STRIP_OVERLAP);
+    let windows = compute_smart_strip_windows(
+        &sampling_rgb,
+        DEFAULT_STRIP_WINDOW_HEIGHT,
+        DEFAULT_STRIP_OVERLAP,
+    );
     let total_slices = windows.len();
     let mut slices = Vec::with_capacity(total_slices);
 
@@ -188,6 +197,7 @@ pub fn prepare_page_images(
         orig_height: orig_h,
         is_strip: true,
         slices,
+        sampling_rgb: Some(sampling_rgb),
     })
 }
 
@@ -246,6 +256,187 @@ pub fn compute_strip_windows(
     }
 
     windows
+}
+
+/// Computes content-aware `(y_offset, slice_height)` windows for long webtoon strips by
+/// locating the lowest-energy horizontal gutter band near each target cut boundary.
+///
+/// On uniform canvases where all candidate rows tie at zero energy, tie-breaking prefers
+/// the exact nominal target boundary so behavior remains deterministic.
+pub fn compute_smart_strip_windows(
+    img: &RgbImage,
+    window_height: u32,
+    overlap: u32,
+) -> Vec<(u32, u32)> {
+    let (full_w, full_h) = img.dimensions();
+    if full_w == 0 || full_h == 0 {
+        return Vec::new();
+    }
+
+    let mut win_h = window_height.max(256);
+    let ov = overlap.min(win_h / 2);
+    if full_h <= win_h {
+        return vec![(0, full_h)];
+    }
+
+    // Ensure extreme canvases respect MAX_STRIP_SLICES.
+    let mut step = win_h.saturating_sub(ov).max(1);
+    let est_slices = (full_h.saturating_sub(ov) + step - 1) / step;
+    if est_slices as usize > MAX_STRIP_SLICES {
+        let needed_step =
+            ((full_h.saturating_sub(ov)) as usize + MAX_STRIP_SLICES - 1) / MAX_STRIP_SLICES;
+        step = (needed_step as u32).max(1);
+        win_h = step.saturating_add(ov);
+    }
+
+    let energy = compute_row_energy_profile(img);
+    let band_energy = smooth_energy_bands(&energy, 6);
+
+    let min_tail = (ov.saturating_mul(2)).min(win_h);
+    let search_back = 260u32.min(win_h / 3);
+    let search_fwd = 160u32.min(win_h / 4);
+    let min_advance = (ov + 128).min(win_h.saturating_sub(ov).max(128));
+
+    let mut windows: Vec<(u32, u32)> = Vec::new();
+    let mut y: u32 = 0;
+
+    while y < full_h {
+        if windows.len() + 1 >= MAX_STRIP_SLICES {
+            windows.push((y, full_h - y));
+            break;
+        }
+
+        let nominal_end = y.saturating_add(win_h);
+        if nominal_end >= full_h {
+            let remaining = full_h - y;
+            let (start_y, slice_h) = if remaining < min_tail && full_h > min_tail {
+                let pulled = full_h - min_tail;
+                (pulled, full_h - pulled)
+            } else {
+                (y, remaining)
+            };
+            if windows
+                .last()
+                .map(|&(prev_y, prev_h)| prev_y == start_y && prev_h == slice_h)
+                .unwrap_or(false)
+            {
+                break;
+            }
+            windows.push((start_y, slice_h));
+            break;
+        }
+
+        // Keep enough budget for remaining slices so we never run out of MAX_STRIP_SLICES.
+        let remaining_budget = MAX_STRIP_SLICES.saturating_sub(windows.len() + 1).max(1) as u32;
+        let max_remaining_after_cut = remaining_budget.saturating_mul(step);
+        let min_cut_for_budget = full_h.saturating_sub(max_remaining_after_cut);
+
+        let search_lo = nominal_end
+            .saturating_sub(search_back)
+            .max(y.saturating_add(min_advance))
+            .max(min_cut_for_budget);
+        let search_hi = nominal_end
+            .saturating_add(search_fwd)
+            .min(full_h.saturating_sub(1));
+
+        let cut_y = if search_lo < search_hi {
+            let mut best_y = nominal_end.clamp(search_lo, search_hi);
+            let mut best_cost = f32::INFINITY;
+            for cand_y in search_lo..=search_hi {
+                let dist = (cand_y as i64 - nominal_end as i64).abs() as f32;
+                let cost = band_energy[cand_y as usize] + dist * 0.002;
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_y = cand_y;
+                }
+            }
+            best_y
+        } else {
+            nominal_end
+        };
+
+        let slice_h = cut_y.saturating_sub(y).max(1);
+        windows.push((y, slice_h));
+
+        let next_y = cut_y.saturating_sub(ov);
+        if next_y <= y {
+            y = cut_y;
+        } else {
+            y = next_y;
+        }
+    }
+
+    windows
+}
+
+fn compute_row_energy_profile(img: &RgbImage) -> Vec<f32> {
+    let (w, h) = img.dimensions();
+    let step_x = (w / 160).max(1);
+    let mut energy = vec![0.0f32; h as usize];
+    let mut prev_row_luma: Vec<f32> = Vec::new();
+
+    for y in 0..h {
+        let mut lumas = Vec::with_capacity(((w + step_x - 1) / step_x) as usize);
+        let mut x = 0;
+        while x < w {
+            let [r, g, b] = img.get_pixel(x, y).0;
+            let luma = 0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b);
+            lumas.push(luma);
+            x += step_x;
+        }
+
+        let n = lumas.len();
+        if n == 0 {
+            continue;
+        }
+        let mean = lumas.iter().sum::<f32>() / n as f32;
+        let mad = lumas.iter().map(|&v| (v - mean).abs()).sum::<f32>() / n as f32;
+
+        let h_grad = if n > 1 {
+            lumas
+                .windows(2)
+                .map(|pair| (pair[1] - pair[0]).abs())
+                .sum::<f32>()
+                / (n - 1) as f32
+        } else {
+            0.0
+        };
+
+        let v_grad = if prev_row_luma.len() == n {
+            lumas
+                .iter()
+                .zip(prev_row_luma.iter())
+                .map(|(a, b)| (a - b).abs())
+                .sum::<f32>()
+                / n as f32
+        } else {
+            0.0
+        };
+
+        energy[y as usize] = h_grad * 1.4 + mad * 0.9 + v_grad * 0.4;
+        prev_row_luma = lumas;
+    }
+
+    energy
+}
+
+fn smooth_energy_bands(energy: &[f32], half_window: usize) -> Vec<f32> {
+    let n = energy.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut prefix = vec![0.0f64; n + 1];
+    for (i, &val) in energy.iter().enumerate() {
+        prefix[i + 1] = prefix[i] + f64::from(val);
+    }
+    let mut out = vec![0.0f32; n];
+    for i in 0..n {
+        let lo = i.saturating_sub(half_window);
+        let hi = (i + half_window + 1).min(n);
+        let sum = prefix[hi] - prefix[lo];
+        out[i] = (sum / (hi - lo) as f64) as f32;
+    }
+    out
 }
 
 /// Maps a slice-local normalized `box_2d = [ymin, xmin, ymax, xmax]` (`0..=1000`)
@@ -498,9 +689,13 @@ fn normalize_unique_bubble_ids(bubbles: &mut [BubbleTranslation], force_sequenti
 
 fn encode_jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>> {
     let rgb = to_rgb8_on_white(img);
+    encode_rgb_jpeg(&rgb, quality)
+}
+
+fn encode_rgb_jpeg(rgb: &RgbImage, quality: u8) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     JpegEncoder::new_with_quality(&mut out, quality)
-        .encode_image(&DynamicImage::ImageRgb8(rgb))
+        .encode_image(&DynamicImage::ImageRgb8(rgb.clone()))
         .context("encode preprocessed manga slice to JPEG")?;
     Ok(out)
 }
@@ -558,6 +753,13 @@ mod tests {
             text_color: "#111111".to_string(),
             confidence,
             user_edited: false,
+            bg_uniformity: None,
+            render_style: None,
+            patch_shape: None,
+            keep_original: false,
+            compacted: false,
+            prev_render_style: None,
+            keep_original_overridden: false,
         }
     }
 
@@ -633,5 +835,37 @@ mod tests {
         assert_eq!(merged[0].id, "b1");
         assert_eq!(merged[1].translated, "下半页对话");
         assert_eq!(merged[1].id, "b2");
+    }
+
+    #[test]
+    fn smart_strip_windows_shifts_cut_into_clean_gutter_avoiding_bubble() {
+        // 400x3000 strip with dense high-contrast "speech bubble text" across y=1320..1490
+        // and a clean white gutter across y=1210..1290.
+        let mut img = RgbImage::from_pixel(400, 3000, Rgb([250, 250, 250]));
+        for y in 0..3000u32 {
+            // Draw panel art everywhere EXCEPT the clean white gutter [1210..1290] and [2500..2580].
+            let in_clean_gutter = (1210..=1290).contains(&y) || (2500..=2580).contains(&y);
+            if !in_clean_gutter {
+                for x in 30..370u32 {
+                    let ink = ((x / 6) + (y / 8)) % 2 == 0;
+                    img.put_pixel(
+                        x,
+                        y,
+                        if ink { Rgb([20, 20, 20]) } else { Rgb([242, 242, 242]) },
+                    );
+                }
+            }
+        }
+
+        let windows = compute_smart_strip_windows(&img, 1400, 180);
+        assert!(windows.len() >= 2);
+        let first_cut = windows[0].0 + windows[0].1;
+        assert!(
+            (1210..=1290).contains(&first_cut),
+            "expected first cut inside clean gutter [1210..=1290], got {first_cut}"
+        );
+        // Full strip coverage check
+        let last = windows.last().unwrap();
+        assert_eq!(last.0 + last.1, 3000);
     }
 }

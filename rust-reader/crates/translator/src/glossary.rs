@@ -5,12 +5,18 @@ use std::collections::HashSet;
 
 use sha2::{Digest, Sha256};
 
-use crate::models::{GlossaryEntry, TranslatorConfig};
+use crate::models::{
+    CharacterProfile, CompactBubbleRequest, DialogueTurn, GlossaryEntry, TranslatorConfig,
+};
 
 /// Maximum number of glossary entries injected into a single VLM prompt.
 const MAX_PROMPT_GLOSSARY_TERMS: usize = 80;
+/// Maximum number of character profiles injected into a single VLM prompt.
+const MAX_PROMPT_CHARACTERS: usize = 24;
 /// Maximum number of preceding page summaries injected for cross-page continuity.
 const MAX_PREV_SUMMARIES: usize = 2;
+/// Maximum number of recent dialogue turns injected as a sliding conversation window.
+const MAX_PREV_DIALOGUES: usize = 8;
 
 /// System and user prompts prepared for a single VLM translation request.
 #[derive(Debug, Clone)]
@@ -65,6 +71,139 @@ pub fn compute_glossary_hash(
     hex::encode(hasher.finalize())
 }
 
+/// Computes a deterministic SHA-256 cache key component combining locked glossary terms,
+/// locked character persona profiles, style prompt, and source language (assuming default
+/// post-processing switches `skip_readable_hanzi = true` and `smart_sfx_style = true`).
+///
+/// When no locked character profiles exist, delegates to `compute_glossary_hash` so
+/// existing caches remain 100% valid.
+pub fn compute_context_hash(
+    glossary: &[GlossaryEntry],
+    characters: &[CharacterProfile],
+    style_prompt: &str,
+    source_lang: &str,
+) -> String {
+    compute_context_hash_with_options(glossary, characters, style_prompt, source_lang, true, true)
+}
+
+/// Computes a deterministic SHA-256 cache key component combining locked glossary terms,
+/// locked character persona profiles, style prompt, source language, and post-processing
+/// style flags (`skip_readable_hanzi`, `smart_sfx_style`).
+///
+/// When both flags are `true` (default), preserves exact backward compatibility with
+/// `compute_context_hash` so existing caches remain valid; toggling either switch off
+/// produces a distinct hash and naturally invalidates stale cached styles.
+pub fn compute_context_hash_with_options(
+    glossary: &[GlossaryEntry],
+    characters: &[CharacterProfile],
+    style_prompt: &str,
+    source_lang: &str,
+    skip_readable_hanzi: bool,
+    smart_sfx_style: bool,
+) -> String {
+    let mut locked_chars: Vec<(String, Vec<String>, String, String, String)> = characters
+        .iter()
+        .filter(|c| c.locked && !c.name.trim().is_empty())
+        .map(|c| {
+            let mut aliases: Vec<String> = c
+                .aliases
+                .iter()
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty())
+                .collect();
+            aliases.sort_unstable();
+            aliases.dedup();
+            (
+                c.name.trim().to_string(),
+                aliases,
+                c.first_person.trim().to_string(),
+                c.speech_style.trim().to_string(),
+                c.relations.trim().to_string(),
+            )
+        })
+        .collect();
+
+    let base_context_hash = if locked_chars.is_empty() {
+        compute_glossary_hash(glossary, style_prompt, source_lang)
+    } else {
+        locked_chars.sort_unstable();
+        locked_chars.dedup();
+
+        let base_hash = compute_glossary_hash(glossary, style_prompt, source_lang);
+        let mut hasher = Sha256::new();
+        hasher.update(b"yejian-context-v2\0");
+        hasher.update(base_hash.as_bytes());
+        hasher.update(b"\0");
+        for (name, aliases, fp, style, rel) in locked_chars {
+            hasher.update(name.as_bytes());
+            hasher.update(b"\x1f");
+            hasher.update(aliases.join(",").as_bytes());
+            hasher.update(b"\x1f");
+            hasher.update(fp.as_bytes());
+            hasher.update(b"\x1f");
+            hasher.update(style.as_bytes());
+            hasher.update(b"\x1f");
+            hasher.update(rel.as_bytes());
+            hasher.update(b"\n");
+        }
+        hex::encode(hasher.finalize())
+    };
+
+    if skip_readable_hanzi && smart_sfx_style {
+        return base_context_hash;
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"yejian-context-v3\0");
+    hasher.update(base_context_hash.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(if skip_readable_hanzi { b"1" } else { b"0" });
+    hasher.update(b":");
+    hasher.update(if smart_sfx_style { b"1" } else { b"0" });
+    hex::encode(hasher.finalize())
+}
+
+/// Merges newly discovered unlocked character personas into existing profiles without
+/// overwriting any existing character (especially locked profiles).
+pub fn merge_suggested_characters(
+    existing: &[CharacterProfile],
+    suggested: &[CharacterProfile],
+) -> Vec<CharacterProfile> {
+    let mut merged = existing.to_vec();
+    let mut seen: HashSet<String> = existing
+        .iter()
+        .map(|c| normalize_term_key(&c.name))
+        .collect();
+
+    for ch in suggested {
+        let name = ch.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let key = normalize_term_key(name);
+        if seen.insert(key) {
+            let mut aliases: Vec<String> = ch
+                .aliases
+                .iter()
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case(name))
+                .collect();
+            aliases.sort();
+            aliases.dedup();
+            merged.push(CharacterProfile {
+                name: name.to_string(),
+                aliases,
+                first_person: ch.first_person.trim().to_string(),
+                speech_style: ch.speech_style.trim().to_string(),
+                relations: ch.relations.trim().to_string(),
+                locked: false,
+            });
+        }
+    }
+
+    merged
+}
+
 /// Merges newly suggested glossary terms into an existing work glossary without
 /// overwriting any existing term (especially locked terms).
 pub fn merge_suggested_glossary(
@@ -108,6 +247,18 @@ pub fn build_translation_prompts(
     prev_summaries: &[String],
     slice_hint: Option<SlicePromptHint>,
 ) -> PromptBundle {
+    build_translation_prompts_with_context(cfg, glossary, &[], prev_summaries, &[], slice_hint)
+}
+
+/// Builds manga-tuned prompts enriched with work character personas and recent dialogue turns.
+pub fn build_translation_prompts_with_context(
+    cfg: &TranslatorConfig,
+    glossary: &[GlossaryEntry],
+    characters: &[CharacterProfile],
+    prev_summaries: &[String],
+    prev_dialogues: &[DialogueTurn],
+    slice_hint: Option<SlicePromptHint>,
+) -> PromptBundle {
     let target_lang = cfg.effective_target_lang();
     let source_lang = cfg.effective_source_lang();
     let style = cfg.style_prompt.trim();
@@ -121,13 +272,14 @@ pub fn build_translation_prompts(
          3. `kind` 仅允许取值：`\"dialogue\"`（对话）、`\"thought\"`（心理独白）、`\"narration\"`（旁白/说明框）、`\"sfx\"`（拟声词/效果音）、`\"sign\"`（招牌/界面/书信文字）。\n\
          4. `direction` 仅允许取值：`\"vertical\"`（传统日漫竖排）或 `\"horizontal\"`（横排对话、条漫、美漫或横向招牌）。\n\
          5. `bg_color` 与 `text_color` 必须为 `#RRGGBB` 十六进制颜色，准确匹配气泡底色与高对比度字色（白底气泡通常 `#FFFFFF` + `#111111`，黑底反白气泡 `#111111` + `#FFFFFF`）。\n\
-         6. 译文质量：保持角色口吻、年龄感、敬语/粗口层次与情绪爆发力；句子简洁利落以适配气泡排版；仅在存在双关、文化梗或专有名词说明时填写 `notes`，普通对话留空字符串 `\"\"`。\n\
+         6. 译文质量：保持角色人设口吻、第一人称自称、年龄感、敬语/粗口层次与情绪爆发力；句子简洁利落以适配气泡排版；仅在存在双关、文化梗或专有名词说明时填写 `notes`，普通对话留空字符串 `\"\"`。\n\
          7. 阅读顺序：日漫按从右到左、从上到下排序气泡；韩漫条漫与美漫按从上到下、从左到右排序。\n\
          8. `page_summary`：用 1~2 句简练的 {target_lang} 概括本页关键对话与人物动作，供下一页翻译保持语境连贯。\n\
-         9. `new_glossary`：若本页新出现重要人名、地名、招式或组织名且未在下方术语表中列出，请提取为 `[{{\"source\":\"原文\",\"target\":\"译名\",\"note\":\"性别/身份/语气\"}}]`；无新专词则返回空数组 `[]`。"
+         9. `new_glossary`：若本页新出现重要人名、地名、招式或组织名且未在下方术语表中列出，请提取为 `[{{\"source\":\"原文\",\"target\":\"译名\",\"note\":\"性别/身份/语气\"}}]`；无新专词则返回空数组 `[]`。\n\
+         10. `new_characters`（可选）：若本页新出现明确名字且有鲜明口吻/自称/人物关系的角色，且未在下方角色人设表中列出，可补充为 `[{{\"name\":\"角色中文译名\",\"aliases\":[\"原文名\"],\"first_person\":\"我/老子/在下等\",\"speech_style\":\"口吻特点\",\"relations\":\"与其他角色关系\"}}]`；无新角色则返回空数组 `[]`。"
     );
 
-    let mut user = String::with_capacity(1536);
+    let mut user = String::with_capacity(2048);
     user.push_str(&format!(
         "请翻译这张漫画图片。\n- 源语言：{source_lang}\n- 目标语言：{target_lang}\n"
     ));
@@ -161,6 +313,90 @@ pub fn build_translation_prompts(
         for (idx, summary) in recent_summaries.iter().enumerate() {
             let pages_ago = total - idx;
             user.push_str(&format!("- 前第 {pages_ago} 页：{summary}\n"));
+        }
+    }
+
+    // Inject up to the 8 most recent dialogue turns from adjacent pages for smooth continuity.
+    let recent_turns: Vec<&DialogueTurn> = prev_dialogues
+        .iter()
+        .filter(|d| !d.translated.trim().is_empty())
+        .rev()
+        .take(MAX_PREV_DIALOGUES)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+
+    if !recent_turns.is_empty() {
+        user.push_str("\n【近期对话滑动窗口（保持相邻页台词接续与口吻一致）】\n");
+        for turn in recent_turns {
+            let speaker = turn.speaker.trim();
+            let orig = turn.original.trim();
+            let trans = turn.translated.trim();
+            if !speaker.is_empty() && !orig.is_empty() {
+                user.push_str(&format!("- {speaker}：{trans}（原：{orig}）\n"));
+            } else if !speaker.is_empty() {
+                user.push_str(&format!("- {speaker}：{trans}\n"));
+            } else if !orig.is_empty() {
+                user.push_str(&format!("- {trans}（原：{orig}）\n"));
+            } else {
+                user.push_str(&format!("- {trans}\n"));
+            }
+        }
+    }
+
+    // Inject character persona memory: locked profiles first, then unlocked reference entries.
+    let mut locked_chars: Vec<&CharacterProfile> = Vec::new();
+    let mut unlocked_chars: Vec<&CharacterProfile> = Vec::new();
+    for ch in characters {
+        if ch.name.trim().is_empty() {
+            continue;
+        }
+        if ch.locked {
+            locked_chars.push(ch);
+        } else {
+            unlocked_chars.push(ch);
+        }
+    }
+
+    if !locked_chars.is_empty() || !unlocked_chars.is_empty() {
+        user.push_str("\n【角色人设与称谓】\n");
+        let mut emitted = 0usize;
+        for (tag, list) in [("[锁定人设]", locked_chars), ("[参考人设]", unlocked_chars)] {
+            for ch in list {
+                if emitted >= MAX_PROMPT_CHARACTERS {
+                    break;
+                }
+                let mut details = Vec::new();
+                let aliases: Vec<&str> = ch
+                    .aliases
+                    .iter()
+                    .map(|a| a.trim())
+                    .filter(|a| !a.is_empty())
+                    .collect();
+                if !aliases.is_empty() {
+                    details.push(format!("别名/原名：{}", aliases.join("/")));
+                }
+                if !ch.first_person.trim().is_empty() {
+                    details.push(format!("自称：{}", ch.first_person.trim()));
+                }
+                if !ch.speech_style.trim().is_empty() {
+                    details.push(format!("口吻：{}", ch.speech_style.trim()));
+                }
+                if !ch.relations.trim().is_empty() {
+                    details.push(format!("关系：{}", ch.relations.trim()));
+                }
+                if details.is_empty() {
+                    user.push_str(&format!("- {tag} {}\n", ch.name.trim()));
+                } else {
+                    user.push_str(&format!(
+                        "- {tag} {}（{}）\n",
+                        ch.name.trim(),
+                        details.join("；")
+                    ));
+                }
+                emitted += 1;
+            }
         }
     }
 
@@ -243,9 +479,92 @@ pub fn build_translation_prompts(
            ],\n\
            \"new_glossary\": [\n\
              { \"source\": \"原文专词\", \"target\": \"标准译名\", \"note\": \"简要备注\" }\n\
+           ],\n\
+           \"new_characters\": [\n\
+             { \"name\": \"角色名\", \"aliases\": [\"原名\"], \"first_person\": \"自称\", \"speech_style\": \"口吻\", \"relations\": \"关系\" }\n\
            ]\n\
          }",
     );
+
+    PromptBundle {
+        system_prompt,
+        user_prompt: user,
+    }
+}
+
+/// Builds a lightweight text-only prompt to condense overflowing manga bubble translations
+/// without re-uploading any image bytes.
+pub fn build_compact_retranslate_prompts(
+    cfg: &TranslatorConfig,
+    items: &[CompactBubbleRequest],
+    glossary: &[GlossaryEntry],
+    characters: &[CharacterProfile],
+) -> PromptBundle {
+    let target_lang = cfg.effective_target_lang();
+    let style = cfg.style_prompt.trim();
+
+    let system_prompt = format!(
+        "你是专业漫画嵌字润色与台词精炼编辑。\n\
+         当前有若干漫画气泡的译文偏长，导致排入原气泡后字号被迫缩得太小影响阅读。\n\
+         请将每条译文精炼为更紧致、利落、口语化的 {target_lang}，严格遵守以下原则：\n\
+         1. 每条精简后的译文字数尽量不超过各自的 `target_max_chars` 建议上限，同时保持句子自然通顺、不生硬截断。\n\
+         2. 绝对保留核心语义、人名、数字、专有名词与角色情绪语气，不可篡改事实。\n\
+         3. 仅输出合法 JSON 对象：`{{\"items\":[{{\"id\":\"b1\",\"translated\":\"精简译文\"}}]}}`，不要附加任何 Markdown 代码块或解释。"
+    );
+
+    let mut user = String::with_capacity(1024);
+    if !style.is_empty() {
+        user.push_str(&format!("【风格参考】{style}\n"));
+    }
+
+    let locked_terms: Vec<&GlossaryEntry> = glossary
+        .iter()
+        .filter(|g| g.locked && !g.source.trim().is_empty() && !g.target.trim().is_empty())
+        .take(30)
+        .collect();
+    if !locked_terms.is_empty() {
+        user.push_str("【锁定专词（必须保留译名）】\n");
+        for g in locked_terms {
+            user.push_str(&format!("- {} => {}\n", g.source.trim(), g.target.trim()));
+        }
+    }
+
+    let locked_chars: Vec<&CharacterProfile> = characters
+        .iter()
+        .filter(|c| c.locked && !c.name.trim().is_empty())
+        .take(12)
+        .collect();
+    if !locked_chars.is_empty() {
+        user.push_str("【锁定角色口吻】\n");
+        for c in locked_chars {
+            user.push_str(&format!(
+                "- {}（自称：{}；口吻：{}）\n",
+                c.name.trim(),
+                c.first_person.trim(),
+                c.speech_style.trim()
+            ));
+        }
+    }
+
+    user.push_str("\n【待精简气泡清单】\n");
+    for item in items {
+        let dir_label = if item.direction.eq_ignore_ascii_case("vertical") {
+            "竖排"
+        } else {
+            "横排"
+        };
+        let target_max = item.target_max_chars.clamp(4, 120);
+        user.push_str(&format!(
+            "- id=\"{}\" | 方向={} | 建议上限={}字 | 原文=\"{}\" | 当前译文=\"{}\"\n",
+            item.id.trim(),
+            dir_label,
+            target_max,
+            item.original.trim(),
+            item.translated.trim()
+        ));
+    }
+
+    user.push_str("\n请按 JSON 格式返回 `{\"items\":[{\"id\":\"...\",\"translated\":\"...\"}]}`。");
 
     PromptBundle {
         system_prompt,
@@ -322,5 +641,82 @@ mod tests {
         assert!(bundle.user_prompt.contains("第2页进城找线索"));
         assert!(bundle.user_prompt.contains("第3页发现异常气息"));
         assert!(bundle.user_prompt.contains("第 2/3 个纵向连续分片"));
+    }
+
+    #[test]
+    fn context_hash_and_prompt_include_characters_and_recent_dialogues() {
+        let cfg = TranslatorConfig::default();
+        let chars = vec![CharacterProfile {
+            name: "索隆".to_string(),
+            aliases: vec!["ゾロ".to_string()],
+            first_person: "老子".to_string(),
+            speech_style: "豪爽强硬、简短直接".to_string(),
+            relations: "路飞的副手".to_string(),
+            locked: true,
+        }];
+        let dialogues = vec![DialogueTurn {
+            speaker: "路飞".to_string(),
+            original: "行くぞ！".to_string(),
+            translated: "出发吧！".to_string(),
+        }];
+
+        let h_base = compute_context_hash(&[], &[], &cfg.style_prompt, "auto");
+        let h_with_char = compute_context_hash(&[], &chars, &cfg.style_prompt, "auto");
+        assert_ne!(h_base, h_with_char);
+
+        // Toggling skip_readable_hanzi or smart_sfx_style must invalidate cache hash,
+        // while (true, true) remains backward-compatible with compute_context_hash.
+        let h_default = compute_context_hash_with_options(
+            &[],
+            &[],
+            &cfg.style_prompt,
+            "auto",
+            true,
+            true,
+        );
+        let h_no_hanzi = compute_context_hash_with_options(
+            &[],
+            &[],
+            &cfg.style_prompt,
+            "auto",
+            false,
+            true,
+        );
+        let h_no_sfx = compute_context_hash_with_options(
+            &[],
+            &[],
+            &cfg.style_prompt,
+            "auto",
+            true,
+            false,
+        );
+        let h_neither = compute_context_hash_with_options(
+            &[],
+            &[],
+            &cfg.style_prompt,
+            "auto",
+            false,
+            false,
+        );
+        assert_eq!(h_base, h_default);
+        assert_ne!(h_default, h_no_hanzi);
+        assert_ne!(h_default, h_no_sfx);
+        assert_ne!(h_default, h_neither);
+        assert_ne!(h_no_hanzi, h_no_sfx);
+        assert_ne!(h_no_hanzi, h_neither);
+        assert_ne!(h_no_sfx, h_neither);
+
+        let bundle = build_translation_prompts_with_context(
+            &cfg,
+            &[],
+            &chars,
+            &["上一页整备船只。".to_string()],
+            &dialogues,
+            None,
+        );
+        assert!(bundle.user_prompt.contains("【角色人设与称谓】"));
+        assert!(bundle.user_prompt.contains("[锁定人设] 索隆"));
+        assert!(bundle.user_prompt.contains("【近期对话滑动窗口"));
+        assert!(bundle.user_prompt.contains("路飞：出发吧！"));
     }
 }

@@ -65,6 +65,9 @@ export const ICONS = {
   'info': '<circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><circle cx="12" cy="8" r="0.9" fill="currentColor" stroke="none"/>',
   'share': '<path d="M12 15V4.5M8.5 8 12 4.5 15.5 8"/><path d="M5 12.5v5.5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5.5"/>',
   'glossary': '<path d="M5 4.5h11a2 2 0 0 1 2 2v13H7a2 2 0 0 0-2 2v-17Z"/><path d="M5 19.5a2 2 0 0 1 2-2h11M9 9h5M9 12.5h4"/>',
+  'users': '<circle cx="9.2" cy="8.5" r="3.2"/><path d="M3.5 19c.4-3.1 2.7-4.8 5.7-4.8s5.3 1.7 5.7 4.8"/><circle cx="16.5" cy="9.5" r="2.4"/><path d="M16.5 14.3c2.1.2 3.7 1.6 4 4.2"/>',
+  'eye': '<path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6Z"/><circle cx="12" cy="12" r="2.8"/>',
+  'eye-off': '<path d="M3 3l18 18"/><path d="M10.6 6.2A9.7 9.7 0 0 1 12 6c6 0 9.5 6 9.5 6a16.5 16.5 0 0 1-3.3 3.9"/><path d="M14.2 14.2a2.8 2.8 0 0 1-4.4-3.4"/><path d="M6.3 7.6A16.5 16.5 0 0 0 2.5 12s3.5 6 9.5 6a9.6 9.6 0 0 0 3.7-.7"/>',
 };
 
 export function iconHtml(name, cls = '') {

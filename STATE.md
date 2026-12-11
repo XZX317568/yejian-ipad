@@ -34,6 +34,19 @@
     - 首轮独立证伪（基线 `43616f9`，报告 `C:\Users\28198\.gemini\antigravity\brain\0b3f3659-33f4-486d-998e-ff783ad18d7b\scratch\falsifier-v6\REPORT.md`）：检出 0 P0 / 2 P1 / 6 P2。
     - 定向修复提交 `b4fe47b` 清零全部 2 P1 + 6 P2；协调者串行复跑 `cargo test --offline -p yejian-core -p yejian-sources -p yejian-translator -p yejian-server -j 1 -- --test-threads=1`（EXIT=0，**157 passed / 0 failed / 3 ignored**）+ `cargo build --offline -p yejian-server --bin yejian-desktop -j 1`（EXIT=0），日志 `C:\Users\28198\.gemini\antigravity\brain\0b3f3659-33f4-486d-998e-ff783ad18d7b\scratch\cargo-verify-r2.log`。
     - **第二轮独立证伪（基线 `b4fe47b`，报告 `C:\Users\28198\.gemini\antigravity\brain\0b3f3659-33f4-486d-998e-ff783ad18d7b\scratch\falsifier-v6\REPORT-R2.md`）**：**裁决 `PASS`**（0 P0 / 0 P1 / 0 遗留 P2；独立复跑 4 crate 单测 **157 passed / 0 failed / 3 ignored**，D 盘可用 47.79 GB；真实 `yejian-desktop.exe` + Mock 生态/VLM + Chrome CDP 端到端 **42 / 42 全绿**；11 张 `@2x` Retina 截图全部落地于 `scratch\falsifier-v6\screenshots-r2\`，客观像素/几何探针全绿，但 01/03/06/11 重点截图主观视觉复核仍待核实（此前协调者声称目视达标不成立：工具仅返回图像占位，未提供可见像素））。
+- ✅ **方案 B · 漫画翻译 6 项质量升级（2026-12-09，工作树待提交，6 轮独立证伪闭环 `PASS`）**
+  - 按用户选定「方案 B」（吸收 Prism-T 的视觉采样、排版适配与记忆思路，保持零 Python/ONNX 轻量化纯 Rust + WebView 架构），已完成全部 6 项质量升级：
+    1. **气泡视觉采样与智能渲染风格**（`visual.rs` + `translate-overlay.js`）：自动采样 `bg_color` / `text_color` / `bg_uniformity` / `patch_shape` 与 `render_style`（`soft_patch` / `outlined_text` / `floating_note` / `keep_original`），内置 WCAG 对比度守卫与单气泡无损切换 `keep_original`（通过 `prev_render_style` 备份/还原且不污染 `user_edited`）。
+    2. **日漫竖排排版与溢出检测**（`translate-overlay.js`）：`writing-mode: vertical-rl`、准确 `.tcy` 纵中横（2 位数字 / `!?`）、竖排标点归一化，以及缩放无关的溢出测量。
+    3. **纯文本（零图片）精简重译**（`POST /api/translate/compact`）：前置校验（`400 invalid_compact_items`、`404 page_cache_not_found`、全为 `user_edited` 时 0 次上游调用）、溢出自动精简与双语卡手工精简按钮，并真实累加 OpenAI/Gemini 上游 Token 消耗（含空变更计费不丢费）。
+    4. **可读汉字等价自动跳过**（`hanzi_skip.rs`）：支持配置开关 `skip_readable_hanzi`，内置覆盖异体/原生字形（`風呂`/`风吕`/`眞面目`/`手紙`/`大丈夫`/`勉強` 等）的日语假朋友黑名单。
+    5. **角色人设记忆、跨页对话窗口与条漫避气泡切条**（`work_characters` 表、`/api/translate/characters/:work_id`、`recent_dialogues` / `prev_dialogues`、`preprocess.rs`）：AI 建议术语/人设一键采纳且全路径防 XSS；智能切条优先避开对话框落入空白沟槽。
+    6. **按作品严格隔离的 SQLite 缓存与无损旧库迁移**（`cache.rs`）：6 列唯一索引 `UNIQUE(page_hash, work_id, provider, model, target_lang, glossary_hash)`，自动兼容 pre-R2 与 R2 两代旧库迁移；遗留 `work_id = ''` 行严格只读并通过写时复制（CoW）隔离归属，单调推进 `created_at`；`GET /api/translate/stats` 全表累计真实 Token 并在 `cached_pages`/`edited_bubbles` 中排除已接管的只读旧基线行，杜绝升级只读命中翻倍。
+  - **构建与测试证据**：
+    - 全量 v6 4-crate 离线测试 `cargo test --offline -j 1 -p yejian-core -p yejian-sources -p yejian-translator -p yejian-server -- --test-threads=1`：EXIT=`0`，**183 passed / 0 failed / 3 ignored**（`yejian-core` 56 + `yejian-server` 14 + `yejian-sources` 73 + `yejian-translator` 40），日志 `C:\Users\28198\.gemini\antigravity\brain\0b3f3659-33f4-486d-998e-ff783ad18d7b\scratch\r5-fix-logs\cargo-test-v6.log`。
+    - 桌面端重建 `cargo build --offline -j 1 -p yejian-server --bin yejian-desktop`：EXIT=`0`，产物 `rust-reader/target/debug/yejian-desktop.exe`（`41,469,952` bytes，`2026-12-09 06:11:30.460`），日志 `C:\Users\28198\.gemini\antigravity\brain\0b3f3659-33f4-486d-998e-ff783ad18d7b\scratch\r5-fix-logs\cargo-build.log`。
+    - **第 6 轮独立证伪（R6）最终裁决 `PASS`**：**159 / 159 PASS，0 P0 / 0 P1 / 0 P2 缺陷**（仅 1 条非阻塞 P3 信息观察 `R6-OBS-1`）——含主 Chrome `1180×820` E2E 59/59（0 `console.error` / 0 `pageerror` / 0 失败 HTTP / 0 XSS）、Probe H 旧库迁移 7/7、Probe J CoW/统计/10 路并发 12/12、Probe K1/K2/K3 多次及空变更 compact + Gemini 原生协议精简计费 + 设置页 UI 统计端到端 12/12、独立离线 Rust 回归 54/54、全量前端 JS `node --check` 15/15；报告 `C:\Users\28198\.gemini\antigravity\brain\0b3f3659-33f4-486d-998e-ff783ad18d7b\scratch\falsifier-translation-v2-round6\REPORT.md`。
+    - **待核实边界**：本环境工具无法直接呈现 PNG 像素，截图主观排版观感仍标「待核实」（客观 DOM 几何/文本与 PNG RGBA 像素探针全绿）；本次方案 B 改动尚未提交/推送云端重新构建新版本 iPad IPA（需用户确认后再触发）。
 - ⏳ **待核实 / 待用户授权项**
   - **待核实**：GitHub Actions `ipad-sim.yml` iPad 模拟器真跑 `YejianUITests/IPadRotationTests.swift`，以及 **iPad Air 5 真机**安装/触控手势/原生分享与文件选择面板实测。macOS 真机目标编译链接已由下述 IPA 构建验证。
   - **已获打包授权（2026-12-08 09:02 +08:00）**：用户确认推送 `work/v6-books-reader` 至公开仓库并触发云端 macOS IPA 构建；不推主线、不改写历史。
@@ -50,6 +63,7 @@
 | 目标运行平台（A2） | **仅 iPad 为主**（Windows 仅作开发调试与可选本地翻译算力端） | 2026-12-08 01:06:11 +08:00 |
 | 整合漫画源生态（A3） | **Aidoku `.aix` + Mihon/Tachiyomi（Suwayomi）+ JS 扩展源（QuickJS 沙盒）** + 本地全格式 | 2026-12-08 01:06:11 +08:00 |
 | 内置翻译方案（A4） | **多模态大模型直译（Gemini / OpenAI 兼容 API）** | 2026-12-08 01:06:11 +08:00 |
+| 翻译质量升级路线（Prism-T 借鉴） | **方案 B（纯 Rust + WebView 内置 6 项质量升级，零 Python/ONNX 外部依赖）** | 2026-12-09 |
 
 ---
 

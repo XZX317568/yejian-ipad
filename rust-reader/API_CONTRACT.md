@@ -217,30 +217,59 @@ pub struct TranslatorConfig {
     pub enabled: bool,
     pub provider: ProviderKind,
     pub base_url: String,
-    pub api_key: String,           // 返回给 UI 时可脱敏，保存时支持保留旧值
+    pub api_key: String,              // 返回给 UI 时可脱敏，保存时支持保留旧值
     pub model: String,
-    pub target_lang: String,       // 默认 "zh-CN"
-    pub source_lang: String,       // 默认 "auto"
-    pub style_prompt: String,      // 翻译风格说明（自然口语、保留漫画张力等）
-    pub prefetch_ahead: usize,     // 默认 2
-    pub max_image_edge: u32,       // 默认 1600
-    pub strip_aspect_threshold: f32, // 默认 2.4
-    pub timeout_secs: u64,         // 默认 45
+    pub target_lang: String,          // 默认 "zh-CN"
+    pub source_lang: String,          // 默认 "auto"
+    pub style_prompt: String,         // 翻译风格说明（自然口语、保留漫画张力等）
+    pub prefetch_ahead: usize,        // 默认 2
+    pub max_image_edge: u32,          // 默认 1600
+    pub strip_aspect_threshold: f32,  // 默认 2.4
+    pub timeout_secs: u64,            // 默认 45
+    #[serde(default = "default_true")]
+    pub auto_compact_overflow: bool,  // 溢出气泡自动纯文本精简重译（默认 true）
+    #[serde(default = "default_true")]
+    pub skip_readable_hanzi: bool,    // 中日可读汉字免遮盖（默认 true；参与缓存键）
+    #[serde(default = "default_true")]
+    pub smart_sfx_style: bool,        // 拟声词描边 / 复杂招牌浮签智能样式（默认 true；参与缓存键）
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BubbleTranslation {
     pub id: String,
-    pub box_2d: [u16; 4],          // [ymin, xmin, ymax, xmax] 归一化 0..=1000
-    pub kind: String,              // "dialogue" | "thought" | "narration" | "sfx" | "sign"
-    pub direction: String,         // "vertical" | "horizontal"
+    pub box_2d: [u16; 4],             // [ymin, xmin, ymax, xmax] 归一化 0..=1000
+    pub kind: String,                 // "dialogue" | "thought" | "narration" | "sfx" | "sign"
+    pub direction: String,            // "vertical" | "horizontal"
     pub original: String,
     pub translated: String,
     pub notes: String,
-    pub bg_color: String,          // "#FFFFFF"
-    pub text_color: String,        // "#111111"
+    pub bg_color: String,             // "#FFFFFF"（原图内边界采样中位底色）
+    pub text_color: String,           // "#111111"（WCAG 高对比度字色）
     pub confidence: f32,
-    pub user_edited: bool,
+    pub user_edited: bool,            // 仅译文/注释人工微调置 true；纯显示态切换不修改此字段
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_style: Option<String>, // "soft_patch" | "outlined_text" | "floating_note" | "keep_original"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_render_style: Option<String>, // 切回 keep_original 前备份的原智能样式，恢复覆盖时无损还原
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_shape: Option<String>,  // "ellipse" | "rounded_rect"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_uniformity: Option<f32>,   // 原图背景均匀度 0.0..=1.0
+    #[serde(default)]
+    pub keep_original: bool,          // true 时透明不遮盖原画（自动可读汉字或手动保留原图）
+    #[serde(default)]
+    pub keep_original_overridden: bool, // true 表示用户显式切换过保留原图/渲染样式（重译时保留偏好）
+    #[serde(default)]
+    pub compacted: bool,              // true 表示已执行过纯文本精简重译
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BubblePatch {
+    pub translated: Option<String>,
+    pub notes: Option<String>,
+    pub keep_original: Option<bool>,
+    pub render_style: Option<String>,
+    pub compacted: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -252,6 +281,48 @@ pub struct GlossaryEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CharacterProfile {
+    pub name: String,                 // 规范角色译名
+    #[serde(default)]
+    pub aliases: Vec<String>,         // 原名/昵称/假名别名
+    #[serde(default)]
+    pub first_person: String,         // 第一人称自称（如 "俺"/"我"/"在下"）
+    #[serde(default)]
+    pub speech_style: String,         // 口吻风格/口癖
+    #[serde(default)]
+    pub relations: String,            // 称谓与人物关系
+    #[serde(default)]
+    pub locked: bool,                 // true 时参与缓存键哈希并强制注入后续页 Prompt
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DialogueTurn {
+    #[serde(default)]
+    pub speaker: String,
+    #[serde(default)]
+    pub original: String,
+    pub translated: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactBubbleRequest {
+    pub id: String,
+    #[serde(default)]
+    pub original: String,
+    #[serde(default)]
+    pub translated: String,
+    #[serde(default)]
+    pub direction: String,            // "vertical" | "horizontal"
+    pub target_max_chars: usize,      // 须 > 0
+}
+
+#[derive(Debug, Clone)]
+pub enum CompactError {
+    BadRequest(String),               // 映射为 HTTP 400 invalid_compact_items
+    NotFound(String),                 // 映射为 HTTP 404 page_cache_not_found（0 次上游 VLM 调用）
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PageTranslationResult {
     pub page_hash: String,
     pub provider: ProviderKind,
@@ -260,6 +331,10 @@ pub struct PageTranslationResult {
     pub page_summary: String,
     pub bubbles: Vec<BubbleTranslation>,
     pub suggested_glossary: Vec<GlossaryEntry>,
+    #[serde(default)]
+    pub suggested_characters: Vec<CharacterProfile>,
+    #[serde(default)]
+    pub recent_dialogues: Vec<DialogueTurn>, // 最近至多 8 条对白/独白/旁白，随微调与精简实时同步
     pub from_cache: bool,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
@@ -281,13 +356,16 @@ pub struct TranslationStats {
 - `get_config(&self) -> TranslatorConfig` / `save_config(&self, cfg: TranslatorConfig) -> Result<()>`
 - `test_connection(&self, cfg: Option<TranslatorConfig>) -> Result<serde_json::Value>`
 - `translate_page(&self, work_id: &str, page_bytes: &[u8], prev_summaries: &[String], force: bool) -> Result<PageTranslationResult>`
-- `get_cached(&self, page_hash: &str) -> Result<Option<PageTranslationResult>>`
+- `translate_page_with_context(&self, work_id: &str, page_bytes: &[u8], prev_summaries: &[String], prev_dialogues: &[DialogueTurn], force: bool) -> Result<PageTranslationResult>`
+- `get_cached(&self, page_hash: &str) -> Result<Option<PageTranslationResult>>` / `get_cached_for_work(&self, page_hash: &str, work_id: Option<&str>) -> Result<Option<PageTranslationResult>>`（按 `work_id` 隔离并优先精确匹配当前激活的 `context_hash`）
 - `update_bubble(&self, page_hash: &str, bubble_id: &str, translated: &str, notes: Option<&str>) -> Result<PageTranslationResult>`
-- `get_glossary(&self, work_id: &str) -> Result<Vec<GlossaryEntry>>`
-- `save_glossary(&self, work_id: &str, entries: Vec<GlossaryEntry>) -> Result<()>`
+- `patch_bubble(&self, page_hash: &str, bubble_id: &str, patch: BubblePatch) -> Result<PageTranslationResult>` / `patch_bubble_for_work(&self, page_hash: &str, bubble_id: &str, patch: BubblePatch, work_id: Option<&str>) -> Result<PageTranslationResult>`（按 `work_id` 隔离并优先写入当前激活的 `context_hash` 缓存行；命中迁移遗留的 `work_id = ''` 旧行时写时复制为目标 `work_id` 独立行且保持旧行只读；单调推进 `created_at` 防同毫秒并列抢占）
+- `compact_bubbles(&self, work_id: &str, page_hash: &str, items: Vec<CompactBubbleRequest>) -> Result<PageTranslationResult>`（先校验参数与缓存并剔除 `user_edited` 气泡，再执行无图片纯文本精简；写回时同样对遗留 `work_id = ''` 行做写时复制并单调推进 `created_at`）
+- `get_glossary(&self, work_id: &str) -> Result<Vec<GlossaryEntry>>` / `save_glossary(&self, work_id: &str, entries: Vec<GlossaryEntry>) -> Result<()>`
+- `get_characters(&self, work_id: &str) -> Result<Vec<CharacterProfile>>` / `save_characters(&self, work_id: &str, entries: Vec<CharacterProfile>) -> Result<()>`
 - `clear_cache(&self) -> Result<u64>`
 - `stats(&self) -> Result<TranslationStats>`
-- `cancel_work_prefetch(&self, work_id: &str)` / `schedule_prefetch(...)`
+- `cancel_work_prefetch(&self, work_id: &str)` / `schedule_prefetch(...)` / `schedule_prefetch_with_context(...)`
 
 ---
 
@@ -337,13 +415,16 @@ pub struct TranslationStats {
    - `POST /api/downloads/enqueue` → `{ source_id, manga_key, manga_title, chapter_key, chapter_title, chapter_number?, volume_number?, priority_read? }`
    - `POST /api/downloads/:id/action` → `{ action: "pause"|"resume"|"retry"|"prioritize"|"cancel" }`
 6. **多模态大模型翻译**
-   - `GET /api/translate/config`（API Key 脱敏返 `api_key_masked` + `has_api_key`）/ `PUT /api/translate/config`
+   - `GET /api/translate/config`（API Key 脱敏返 `api_key_masked` + `has_api_key`，含 `auto_compact_overflow` / `skip_readable_hanzi` / `smart_sfx_style`）/ `PUT / PATCH /api/translate/config`
    - `POST /api/translate/test`
-   - `POST /api/translate/page` → `{ work_id, book_id?, page_index?, source_id?, image_url?, prev_summaries?, force? }` → `PageTranslationResult`
-   - `POST /api/translate/prefetch` → `{ work_id, book_id, current_page, total_pages, direction }`
-   - `PUT /api/translate/bubble/:page_hash/:bubble_id` → `{ translated, notes? }`
-   - `GET /api/translate/glossary/:work_id` / `PUT /api/translate/glossary/:work_id`
-   - `GET /api/translate/stats` / `POST /api/translate/cache/clear`
+   - `POST /api/translate/page` → `{ work_id, book_id?, page_index?, source_id?, image_url?, headers?, prev_summaries?, prev_dialogues?, force? }` → `PageTranslationResult`
+   - `POST /api/translate/prefetch` → `{ work_id, book_id?, current_page, total_pages?, direction?, prev_summaries?, prev_dialogues?, cancel_only? }`（正向前置预译缺省时自动从当前/上一页 SQLite 缓存补齐 `prev_summaries` 与 `prev_dialogues`）
+   - `GET /api/translate/cache/:page_hash?work_id=` → `PageTranslationResult`（按 `work_id` 严格隔离不同作品的同图哈希缓存，优先精确匹配当前激活 `context_hash`；省略 `work_id` 时自动回溯该页关联的 `work_id`；未命中返 `404 cache_miss`）
+   - `PUT / PATCH /api/translate/bubble/:page_hash/:bubble_id` → `{ work_id?, translated?, notes?, keep_original?, render_style? }` → `PageTranslationResult`（按 `work_id` 隔离并优先命中当前激活 `context_hash` 缓存行；携带非空 `work_id` 或可从同页具名行回溯归属且命中迁移遗留 `work_id = ''` 行时执行写时复制（CoW）隔离归属并保持旧行只读，若仅存在旧库 `work_id = ''` 行且外部旧客户端省略 `work_id` 则走兼容原地更新，官方前端均携带 `work_id`；人工精校跨上下文继承同样严格按 `work_id` 隔离；纯 `keep_original` 切换无损备份/还原原智能样式且不改 `user_edited`；实时同步 `recent_dialogues` 并单调推进 `created_at`）
+   - `POST /api/translate/compact` → `{ work_id?, page_hash, items: CompactBubbleRequest[] }` → `PageTranslationResult`（纯文本无图片精简；非法条目返 `400 invalid_compact_items`，无缓存页返 `404 page_cache_not_found`，全为 `user_edited` 时 0 次上游调用直接返原缓存；写回时对遗留 `work_id = ''` 行做写时复制、单调推进 `created_at`，并真实累加本次纯文本 VLM 消耗的 `prompt_tokens` / `completion_tokens`）
+   - `GET / PUT / POST /api/translate/glossary/:work_id` → `{ work_id, entries: GlossaryEntry[] }`
+   - `GET / PUT / POST /api/translate/characters/:work_id` → `{ work_id, characters: CharacterProfile[] }`
+   - `GET /api/translate/stats` / `POST /api/translate/cache/clear`（`stats` 全表累计真实 `total_prompt_tokens` / `total_completion_tokens`，并在 `cached_pages` / `edited_bubbles` 中排除已被具名 `work_id != ''` 行接管的只读旧基线行，杜绝升级只读命中翻倍）
 7. **备份、UI 主题与追踪**
    - `GET/PUT /api/settings/app`（主题：`pure_white` | `warm_paper` | `soft_gray` | `oled_black`；临时夜读开关不覆盖日间选择；自动追更间隔；翻译默认显示模式等）
    - `POST /api/backup/export` / `POST /api/backup/preview` / `POST /api/backup/restore`

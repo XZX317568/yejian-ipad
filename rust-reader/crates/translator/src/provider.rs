@@ -11,7 +11,10 @@ use reqwest::header::CONTENT_TYPE;
 use serde_json::{Value, json};
 
 use crate::glossary::PromptBundle;
-use crate::models::{BubbleTranslation, GlossaryEntry, ProviderKind, TranslatorConfig, is_loopback_url};
+use crate::models::{
+    BubbleTranslation, CharacterProfile, GlossaryEntry, ProviderKind, TranslatorConfig,
+    is_loopback_url,
+};
 
 /// Minimum box width/height (in `0..=1000` normalized units) accepted as a real bubble.
 const MIN_BOX_DIM: u16 = 5;
@@ -24,6 +27,15 @@ pub struct ProviderInferenceOutput {
     pub page_summary: String,
     pub bubbles: Vec<BubbleTranslation>,
     pub new_glossary: Vec<GlossaryEntry>,
+    pub new_characters: Vec<CharacterProfile>,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+}
+
+/// Text-only compact retranslation output returned by any provider (no image upload).
+#[derive(Debug, Clone)]
+pub struct CompactInferenceOutput {
+    pub items: Vec<(String, String)>,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
 }
@@ -80,6 +92,19 @@ pub async fn call_provider_test_connection(cfg: &TranslatorConfig) -> Result<Val
     match cfg.provider {
         ProviderKind::GeminiNative => GeminiNativeProvider.test_connection(cfg).await,
         ProviderKind::OpenAiCompatible => OpenAiCompatibleProvider.test_connection(cfg).await,
+    }
+}
+
+/// Dispatches an image-free, text-only compact retranslation request to shorten
+/// overflowing manga bubbles cleanly without re-uploading any page image.
+pub async fn call_provider_compact_bubbles(
+    cfg: &TranslatorConfig,
+    prompts: &PromptBundle,
+) -> Result<CompactInferenceOutput> {
+    validate_provider_config(cfg)?;
+    match cfg.provider {
+        ProviderKind::GeminiNative => gemini_compact_bubbles(cfg, prompts).await,
+        ProviderKind::OpenAiCompatible => openai_compact_bubbles(cfg, prompts).await,
     }
 }
 
@@ -180,9 +205,46 @@ fn gemini_response_schema() -> Value {
                     },
                     "required": ["source", "target"]
                 }
+            },
+            "new_characters": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "name": { "type": "STRING" },
+                        "aliases": {
+                            "type": "ARRAY",
+                            "items": { "type": "STRING" }
+                        },
+                        "first_person": { "type": "STRING" },
+                        "speech_style": { "type": "STRING" },
+                        "relations": { "type": "STRING" }
+                    },
+                    "required": ["name"]
+                }
             }
         },
         "required": ["page_summary", "bubbles"]
+    })
+}
+
+fn gemini_compact_response_schema() -> Value {
+    json!({
+        "type": "OBJECT",
+        "properties": {
+            "items": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "id": { "type": "STRING" },
+                        "translated": { "type": "STRING" }
+                    },
+                    "required": ["id", "translated"]
+                }
+            }
+        },
+        "required": ["items"]
     })
 }
 
@@ -458,6 +520,127 @@ impl TranslationProvider for OpenAiCompatibleProvider {
     }
 }
 
+async fn gemini_compact_bubbles(
+    cfg: &TranslatorConfig,
+    prompts: &PromptBundle,
+) -> Result<CompactInferenceOutput> {
+    let base_url = cfg.normalized_base_url();
+    let model = cfg.effective_model();
+    let url = gemini_generate_content_url(&base_url, &model);
+    let client = build_http_client(&base_url, cfg.effective_timeout_secs())?;
+
+    let payload = json!({
+        "system_instruction": {
+            "parts": [
+                { "text": prompts.system_prompt }
+            ]
+        },
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    { "text": prompts.user_prompt }
+                ]
+            }
+        ],
+        "generationConfig": {
+            "temperature": 0.2,
+            "responseMimeType": "application/json",
+            "responseSchema": gemini_compact_response_schema()
+        }
+    });
+
+    let body_bytes =
+        serde_json::to_vec(&payload).context("serialize Gemini compact retranslate request")?;
+    let resp = client
+        .post(&url)
+        .header(CONTENT_TYPE, "application/json")
+        .header("x-goog-api-key", cfg.api_key.trim())
+        .body(body_bytes)
+        .send()
+        .await
+        .map_err(|err| {
+            anyhow!(
+                "Gemini 精简重译请求失败 ({}): {}",
+                cfg.redacted_summary(),
+                redact_secret(&err.to_string(), &cfg.api_key)
+            )
+        })?;
+
+    let status = resp.status();
+    let raw_body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format_http_error(
+            "Gemini",
+            status.as_u16(),
+            &raw_body,
+            &cfg.api_key,
+        ));
+    }
+
+    let root: Value = serde_json::from_str(&raw_body)
+        .context("parse Gemini compact HTTP response envelope as JSON")?;
+    let (prompt_tokens, completion_tokens) = extract_gemini_usage(&root);
+    let content_text = extract_gemini_text(&root)?;
+    let mut parsed = parse_compact_retranslate_output(&content_text)?;
+    parsed.prompt_tokens = prompt_tokens;
+    parsed.completion_tokens = completion_tokens;
+    Ok(parsed)
+}
+
+async fn openai_compact_bubbles(
+    cfg: &TranslatorConfig,
+    prompts: &PromptBundle,
+) -> Result<CompactInferenceOutput> {
+    let base_url = cfg.normalized_base_url();
+    let model = cfg.effective_model();
+    let url = openai_chat_completions_url(&base_url);
+    let client = build_http_client(&base_url, cfg.effective_timeout_secs())?;
+
+    let build_payload = |with_response_format: bool| -> Value {
+        let mut obj = json!({
+            "model": model,
+            "temperature": 0.2,
+            "messages": [
+                { "role": "system", "content": prompts.system_prompt },
+                { "role": "user", "content": prompts.user_prompt }
+            ]
+        });
+        if with_response_format {
+            obj["response_format"] = json!({ "type": "json_object" });
+        }
+        obj
+    };
+
+    let (status, raw_body) =
+        send_openai_post(&client, &url, cfg, &build_payload(true)).await?;
+    let (final_status, final_body) = if status == 400
+        && raw_body.to_ascii_lowercase().contains("response_format")
+    {
+        send_openai_post(&client, &url, cfg, &build_payload(false)).await?
+    } else {
+        (status, raw_body)
+    };
+
+    if !(200..300).contains(&final_status) {
+        return Err(format_http_error(
+            "OpenAI-compatible",
+            final_status,
+            &final_body,
+            &cfg.api_key,
+        ));
+    }
+
+    let root: Value = serde_json::from_str(&final_body)
+        .context("parse OpenAI-compatible compact HTTP response envelope as JSON")?;
+    let (prompt_tokens, completion_tokens) = extract_openai_usage(&root);
+    let content_text = extract_openai_text(&root)?;
+    let mut parsed = parse_compact_retranslate_output(&content_text)?;
+    parsed.prompt_tokens = prompt_tokens;
+    parsed.completion_tokens = completion_tokens;
+    Ok(parsed)
+}
+
 async fn send_openai_post(
     client: &Client,
     url: &str,
@@ -673,10 +856,128 @@ pub fn parse_model_translation_output(raw_text: &str) -> Result<ProviderInferenc
         }
     }
 
+    let mut new_characters = Vec::new();
+    let chars_arr = root
+        .get("new_characters")
+        .or_else(|| root.get("suggested_characters"))
+        .and_then(Value::as_array);
+    if let Some(arr) = chars_arr {
+        let mut seen = std::collections::HashSet::new();
+        for item in arr {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if name.is_empty() || !seen.insert(name.to_lowercase()) {
+                continue;
+            }
+            let mut aliases: Vec<String> = obj
+                .get("aliases")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(name))
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            aliases.sort();
+            aliases.dedup();
+            let first_person = obj
+                .get("first_person")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let speech_style = obj
+                .get("speech_style")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let relations = obj
+                .get("relations")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+
+            new_characters.push(CharacterProfile {
+                name: name.to_string(),
+                aliases,
+                first_person,
+                speech_style,
+                relations,
+                locked: false,
+            });
+        }
+    }
+
     Ok(ProviderInferenceOutput {
         page_summary,
         bubbles,
         new_glossary,
+        new_characters,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+    })
+}
+
+/// Fault-tolerant parser for text-only compact retranslation JSON output.
+pub fn parse_compact_retranslate_output(raw_text: &str) -> Result<CompactInferenceOutput> {
+    let root = extract_json_object_value(raw_text)
+        .context("精简重译模型返回内容不包含合法的 JSON 对象")?;
+
+    let mut items: Vec<(String, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    if let Some(arr) = root
+        .get("items")
+        .or_else(|| root.get("bubbles"))
+        .and_then(Value::as_array)
+    {
+        for entry in arr {
+            let Some(obj) = entry.as_object() else {
+                continue;
+            };
+            let id = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let translated = obj
+                .get("translated")
+                .or_else(|| obj.get("text"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if id.is_empty() || translated.is_empty() {
+                continue;
+            }
+            if seen.insert(id.to_string()) {
+                items.push((id.to_string(), translated.to_string()));
+            }
+        }
+    } else if let Some(map) = root.as_object() {
+        for (k, v) in map {
+            if let Some(translated) = v.as_str() {
+                let id = k.trim();
+                let t = translated.trim();
+                if !id.is_empty() && !t.is_empty() && seen.insert(id.to_string()) {
+                    items.push((id.to_string(), t.to_string()));
+                }
+            }
+        }
+    }
+
+    Ok(CompactInferenceOutput {
+        items,
         prompt_tokens: 0,
         completion_tokens: 0,
     })
@@ -747,6 +1048,13 @@ fn sanitize_bubble(item: &Value, index: usize) -> Option<BubbleTranslation> {
         text_color,
         confidence,
         user_edited: false,
+        bg_uniformity: None,
+        render_style: None,
+        patch_shape: None,
+        keep_original: false,
+        compacted: false,
+        prev_render_style: None,
+        keep_original_overridden: false,
     })
 }
 
@@ -1097,5 +1405,50 @@ mod tests {
 
         assert_eq!(parsed.new_glossary.len(), 1);
         assert_eq!(parsed.new_glossary[0].target, "路飞");
+    }
+
+    #[test]
+    fn parser_extracts_new_characters_and_compact_retranslation_output() {
+        let with_chars = r##"{
+          "page_summary": "测试角色提取。",
+          "bubbles": [],
+          "new_characters": [
+            {
+              "name": "艾莉丝",
+              "aliases": ["アリス", "艾莉丝", "Alice"],
+              "first_person": "本小姐",
+              "speech_style": "傲娇直率",
+              "relations": "男主的青梅竹马"
+            },
+            {
+              "name": "艾莉丝",
+              "aliases": ["重复应忽略"]
+            }
+          ]
+        }"##;
+        let parsed = parse_model_translation_output(with_chars).unwrap();
+        assert_eq!(parsed.new_characters.len(), 1);
+        assert_eq!(parsed.new_characters[0].name, "艾莉丝");
+        assert_eq!(parsed.new_characters[0].aliases, vec!["Alice", "アリス"]);
+        assert_eq!(parsed.new_characters[0].first_person, "本小姐");
+        assert!(!parsed.new_characters[0].locked);
+
+        let compact_raw = r##"```json
+        {
+          "items": [
+            { "id": "b1", "translated": "快停下！" },
+            { "id": "b2", "translated": "别碰那个！" },
+            { "id": "b1", "translated": "重复忽略" }
+          ]
+        }
+        ```"##;
+        let compact = parse_compact_retranslate_output(compact_raw).unwrap();
+        assert_eq!(
+            compact.items,
+            vec![
+                ("b1".to_string(), "快停下！".to_string()),
+                ("b2".to_string(), "别碰那个！".to_string())
+            ]
+        );
     }
 }
