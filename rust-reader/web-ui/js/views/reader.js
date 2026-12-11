@@ -33,6 +33,7 @@ const DEFAULT_PREFS = {
 };
 
 const VIRTUAL_RADIUS = 3;
+const ZOOM_ACTIVE_THRESHOLD = 1.05;
 
 let activeSession = null;
 
@@ -241,9 +242,11 @@ export async function openReader(opts = {}, actions = {}) {
     zoom: 1,
     panX: 0,
     panY: 0,
+    zoomAnimTimer: null,
     lastTapAt: 0,
     lastTapX: 0,
     lastTapY: 0,
+    nextChapterPromptKey: '',
 
     // 条漫虚拟窗口状态（E03 / E05）
     pageHeights: new Map(),
@@ -397,6 +400,10 @@ export async function closeReader({ silent = false } = {}) {
     clearTimeout(session.resizeTimer);
     session.resizeTimer = null;
   }
+  if (session.zoomAnimTimer) {
+    clearTimeout(session.zoomAnimTimer);
+    session.zoomAnimTimer = null;
+  }
   if (session.scrollRaf) {
     cancelAnimationFrame(session.scrollRaf);
     session.scrollRaf = 0;
@@ -462,6 +469,7 @@ function mountReaderShell(session, root) {
     <div class="reader-corner-pill" id="reader-corner-pill"></div>
     <div id="reader-status-slot"></div>
     <div id="reader-jumpback-slot"></div>
+    <div id="reader-next-chapter-slot"></div>
 
     <header class="reader-topbar" id="reader-topbar">
       <div class="reader-top-left">
@@ -624,6 +632,62 @@ function updateHud(session) {
       });
     }
   }
+
+  // 章节末页「下一话无缝续读」轻提示
+  updateNextChapterPrompt(session, root);
+}
+
+function getNextChapter(session) {
+  if (!Array.isArray(session.chapters) || session.chapters.length <= 1) return null;
+  if (session.chapterIndex < 0 || session.chapterIndex >= session.chapters.length - 1) return null;
+  return session.chapters[session.chapterIndex + 1] || null;
+}
+
+function isOnLastPage(session) {
+  if (!session.pages.length) return false;
+  const visible = getVisiblePages(session);
+  if (!visible.length) return false;
+  return Math.max(...visible) >= session.pages.length - 1;
+}
+
+function updateNextChapterPrompt(session, root) {
+  const slot = root.querySelector('#reader-next-chapter-slot');
+  if (!slot) return;
+  const nextCh = getNextChapter(session);
+  const shouldShow = !session.destroyed
+    && Boolean(nextCh)
+    && isOnLastPage(session)
+    && session.jumpBackPage === null;
+
+  const key = shouldShow ? `${session.chapterIndex + 1}:${nextCh.key || nextCh.id || nextCh.book_id || ''}` : '';
+  if (key === session.nextChapterPromptKey) return;
+  session.nextChapterPromptKey = key;
+
+  if (!shouldShow) {
+    slot.innerHTML = '';
+    return;
+  }
+
+  const nextLabel = nextCh.title || `第 ${nextCh.chapter_number ?? (session.chapterIndex + 2)} 话`;
+  slot.innerHTML = `
+    <button type="button" class="reader-next-chapter-pill" id="reader-next-chapter-btn" aria-label="继续阅读下一话：${esc(nextLabel)}">
+      <div class="reader-next-chapter-meta">
+        <span class="reader-next-chapter-eyebrow">本话已读完 · 下一话</span>
+        <span class="reader-next-chapter-title">${esc(nextLabel)}</span>
+      </div>
+      <span class="reader-next-chapter-cta">
+        <span>续读</span>
+        ${iconHtml('chevron-right', 'icon-sm')}
+      </span>
+    </button>
+  `;
+  const btn = slot.querySelector('#reader-next-chapter-btn');
+  btn?.addEventListener('pointerdown', (e) => e.stopPropagation());
+  btn?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    bridge.haptic('light');
+    switchChapter(session, 1);
+  });
 }
 
 function showJumpBack(session, root, fromPage, targetPage = session.currentPage) {
@@ -653,6 +717,7 @@ function showJumpBack(session, root, fromPage, targetPage = session.currentPage)
   });
 
   session.jumpBackTimer = setTimeout(() => clearJumpBack(session, root), 10000);
+  updateNextChapterPrompt(session, root);
 }
 
 function clearJumpBack(session, root) {
@@ -663,6 +728,7 @@ function clearJumpBack(session, root) {
   }
   const slot = root.querySelector('#reader-jumpback-slot');
   if (slot) slot.innerHTML = '';
+  updateNextChapterPrompt(session, root);
 }
 
 function setHudVisible(session, root, visible) {
@@ -675,21 +741,54 @@ function setHudVisible(session, root, visible) {
   bridge.setStatusBarHidden(!session.hudVisible);
 }
 
-function resetZoom(session, root) {
+function resetZoom(session, root, { animate = false } = {}) {
   session.zoom = 1;
   session.panX = 0;
   session.panY = 0;
-  applyCanvasTransform(session, root);
+  applyCanvasTransform(session, root, { animate });
 }
 
-function applyCanvasTransform(session, root) {
+function applyCanvasTransform(session, root, { animate = false, dragOffsetX = 0 } = {}) {
+  const stage = root.querySelector('#reader-stage');
   const canvas = root.querySelector('.reader-paged-canvas');
+  if (stage) {
+    stage.classList.toggle('is-zoomed', session.zoom > ZOOM_ACTIVE_THRESHOLD);
+  }
   if (!canvas) return;
+
+  if (session.zoomAnimTimer) {
+    clearTimeout(session.zoomAnimTimer);
+    session.zoomAnimTimer = null;
+  }
+  if (animate) {
+    canvas.classList.add('is-zoom-animating');
+    session.zoomAnimTimer = setTimeout(() => {
+      session.zoomAnimTimer = null;
+      canvas.classList.remove('is-zoom-animating');
+    }, 260);
+  } else {
+    canvas.classList.remove('is-zoom-animating');
+  }
+
   if (session.zoom <= 1.01) {
-    canvas.style.transform = 'translate3d(0, 0, 0) scale(1)';
+    const ox = Math.abs(dragOffsetX) > 0.5 ? dragOffsetX.toFixed(1) : '0';
+    canvas.style.transform = `translate3d(${ox}px, 0, 0) scale(1)`;
   } else {
     canvas.style.transform = `translate3d(${session.panX.toFixed(1)}px, ${session.panY.toFixed(1)}px, 0) scale(${session.zoom.toFixed(3)})`;
   }
+}
+
+function triggerEdgeBump(root, delta, isRtl) {
+  const canvas = root.querySelector('.reader-paged-canvas');
+  if (!canvas) return;
+  // 边缘轻弹方向与翻页意图保持直觉一致
+  const bumpLeft = isRtl ? (delta < 0) : (delta > 0);
+  const cls = bumpLeft ? 'is-edge-bump-left' : 'is-edge-bump-right';
+  canvas.classList.remove('is-edge-bump-left', 'is-edge-bump-right');
+  // 强制重排以重新触发轻弹动画
+  void canvas.offsetWidth;
+  canvas.classList.add(cls);
+  setTimeout(() => canvas.classList.remove(cls), 280);
 }
 
 function renderStage(session, root, { restoreAnchor = false } = {}) {
@@ -713,17 +812,23 @@ function renderStage(session, root, { restoreAnchor = false } = {}) {
 /**
  * 单/双页分页模式渲染（支持日漫 RTL / 美漫 LTR + 智能跨页检测 + 缩放平移）
  */
-function renderPagedStage(session, root, stage) {
+function renderPagedStage(session, root, stage, { transitionDir = 'none' } = {}) {
   const spreads = buildSpreads(session.pages, session.prefs);
   const spreadIdx = findSpreadIndexForPage(spreads, session.currentPage);
   const visiblePages = spreads[spreadIdx] || [session.currentPage];
   const isDouble = visiblePages.length > 1;
   const isRtl = session.prefs.direction === 'rtl';
   const filterCss = getImageFilterCss(session.prefs);
+  let enterClass = '';
+  if (transitionDir === 'next') {
+    enterClass = isRtl ? 'is-enter-from-left' : 'is-enter-from-right';
+  } else if (transitionDir === 'prev') {
+    enterClass = isRtl ? 'is-enter-from-right' : 'is-enter-from-left';
+  }
 
   stage.innerHTML = `
     <div class="reader-paged-canvas" id="reader-paged-canvas">
-      <div class="reader-spread ${isRtl ? 'is-rtl' : ''} ${isDouble ? 'is-double' : ''}">
+      <div class="reader-spread ${isRtl ? 'is-rtl' : ''} ${isDouble ? 'is-double' : ''} ${enterClass}">
         ${visiblePages.map((pgIdx) => {
           const page = session.pages[pgIdx];
           return `
@@ -806,14 +911,21 @@ function bindPagedGestures(session, root, stage) {
   const pointers = new Map();
   let pinchStartDist = 0;
   let pinchStartZoom = 1;
+  let pinchStartMidX = 0;
+  let pinchStartMidY = 0;
+  let pinchStartPanX = 0;
+  let pinchStartPanY = 0;
   let dragStartX = 0;
   let dragStartY = 0;
   let panStartX = 0;
   let panStartY = 0;
   let moved = false;
+  let gestureHadMultiTouch = false;
+  let isHorizontalSwipe = false;
   let singleTapTimer = null;
 
   const dist2 = (a, b) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+  const mid2 = (a, b) => ({ x: (a.clientX + b.clientX) / 2, y: (a.clientY + b.clientY) / 2 });
 
   const clampPan = () => {
     const maxX = Math.max(0, (stage.clientWidth * (session.zoom - 1)) / 2 + 40);
@@ -822,19 +934,43 @@ function bindPagedGestures(session, root, stage) {
     session.panY = clamp(session.panY, -maxY, maxY);
   };
 
+  const isBoundaryDelta = (delta) => {
+    const spreads = buildSpreads(session.pages, session.prefs);
+    const curSpreadIdx = findSpreadIndexForPage(spreads, session.currentPage);
+    const nextSpreadIdx = curSpreadIdx + delta;
+    if (nextSpreadIdx < 0) {
+      return !(session.chapters.length > 1 && session.chapterIndex > 0);
+    }
+    if (nextSpreadIdx >= spreads.length) {
+      return !(session.chapters.length > 1 && session.chapterIndex >= 0 && session.chapterIndex < session.chapters.length - 1);
+    }
+    return false;
+  };
+
   stage.onpointerdown = (e) => {
     if (e.target.closest('.translate-bubble')) return;
     pointers.set(e.pointerId, e);
-    moved = false;
     if (pointers.size === 1) {
+      moved = false;
+      gestureHadMultiTouch = false;
+      isHorizontalSwipe = false;
       dragStartX = e.clientX;
       dragStartY = e.clientY;
       panStartX = session.panX;
       panStartY = session.panY;
+      stage.classList.toggle('is-dragging', session.zoom > ZOOM_ACTIVE_THRESHOLD);
     } else if (pointers.size === 2) {
+      gestureHadMultiTouch = true;
+      isHorizontalSwipe = false;
+      moved = true;
       const [a, b] = Array.from(pointers.values());
+      const m = mid2(a, b);
       pinchStartDist = Math.max(10, dist2(a, b));
       pinchStartZoom = session.zoom;
+      pinchStartMidX = m.x;
+      pinchStartMidY = m.y;
+      pinchStartPanX = session.panX;
+      pinchStartPanY = session.panY;
     }
   };
 
@@ -845,16 +981,19 @@ function bindPagedGestures(session, root, stage) {
     if (pointers.size === 2) {
       const [a, b] = Array.from(pointers.values());
       const ratio = dist2(a, b) / pinchStartDist;
+      const m = mid2(a, b);
       session.zoom = clamp(pinchStartZoom * ratio, 1, 4);
       if (session.zoom <= 1.02) {
         session.zoom = 1;
         session.panX = 0;
         session.panY = 0;
       } else {
+        session.panX = pinchStartPanX + (m.x - pinchStartMidX);
+        session.panY = pinchStartPanY + (m.y - pinchStartMidY);
         clampPan();
       }
       moved = true;
-      applyCanvasTransform(session, root);
+      applyCanvasTransform(session, root, { animate: false });
       return;
     }
 
@@ -862,11 +1001,26 @@ function bindPagedGestures(session, root, stage) {
       const dx = e.clientX - dragStartX;
       const dy = e.clientY - dragStartY;
       if (Math.hypot(dx, dy) > 8) moved = true;
-      if (session.zoom > 1.02) {
+
+      // 放大态（scale > 1.05）优先平移画面，防止边缘拖拽误触发翻页
+      if (session.zoom > ZOOM_ACTIVE_THRESHOLD) {
         session.panX = panStartX + dx;
         session.panY = panStartY + dy;
         clampPan();
-        applyCanvasTransform(session, root);
+        applyCanvasTransform(session, root, { animate: false });
+        return;
+      }
+
+      // 未放大态水平拖拽：提供轻盈跟手与边缘阻尼反馈
+      if (!gestureHadMultiTouch && Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+        isHorizontalSwipe = true;
+        const isRtl = session.prefs.direction === 'rtl';
+        const delta = dx < 0 ? (isRtl ? -1 : 1) : (isRtl ? 1 : -1);
+        const atBoundary = isBoundaryDelta(delta);
+        const damped = atBoundary
+          ? Math.sign(dx) * Math.min(28, Math.pow(Math.abs(dx), 0.72))
+          : clamp(dx * 0.28, -56, 56);
+        applyCanvasTransform(session, root, { animate: false, dragOffsetX: damped });
       }
     }
   };
@@ -878,13 +1032,41 @@ function bindPagedGestures(session, root, stage) {
     const wasSingle = pointers.size === 1;
     pointers.delete(e.pointerId);
 
-    if (!wasSingle) return;
+    // 双指松开其中一指时，将剩余一指平滑重锚为平移起点，避免画面跳变
+    if (!wasSingle) {
+      if (pointers.size === 1) {
+        const remaining = Array.from(pointers.values())[0];
+        dragStartX = remaining.clientX;
+        dragStartY = remaining.clientY;
+        panStartX = session.panX;
+        panStartY = session.panY;
+      }
+      return;
+    }
 
-    // 未放大时支持水平轻扫翻页
-    if (session.zoom <= 1.02 && Math.abs(dx) > 54 && Math.abs(dx) > Math.abs(dy) * 1.4) {
-      const isRtl = session.prefs.direction === 'rtl';
-      const delta = dx < 0 ? (isRtl ? -1 : 1) : (isRtl ? 1 : -1);
-      stepPage(session, root, delta);
+    stage.classList.remove('is-dragging');
+
+    // 双指捏合结束时，若缩放接近 1x 则平滑复位
+    if (gestureHadMultiTouch) {
+      if (session.zoom <= ZOOM_ACTIVE_THRESHOLD) {
+        resetZoom(session, root, { animate: true });
+      }
+      return;
+    }
+
+    // 未放大时支持水平轻扫翻页；未达阈值则平滑回弹
+    if (session.zoom <= ZOOM_ACTIVE_THRESHOLD && (isHorizontalSwipe || (Math.abs(dx) > 54 && Math.abs(dx) > Math.abs(dy) * 1.4))) {
+      isHorizontalSwipe = false;
+      if (Math.abs(dx) > 54 && Math.abs(dx) > Math.abs(dy) * 1.3) {
+        const isRtl = session.prefs.direction === 'rtl';
+        const delta = dx < 0 ? (isRtl ? -1 : 1) : (isRtl ? 1 : -1);
+        if (isBoundaryDelta(delta)) {
+          applyCanvasTransform(session, root, { animate: true, dragOffsetX: 0 });
+        }
+        stepPage(session, root, delta);
+      } else {
+        applyCanvasTransform(session, root, { animate: true, dragOffsetX: 0 });
+      }
       return;
     }
 
@@ -903,15 +1085,15 @@ function bindPagedGestures(session, root, stage) {
         clearTimeout(singleTapTimer);
         singleTapTimer = null;
       }
-      if (session.zoom > 1.15) {
-        resetZoom(session, root);
+      if (session.zoom > ZOOM_ACTIVE_THRESHOLD) {
+        resetZoom(session, root, { animate: true });
       } else {
         const rect = stage.getBoundingClientRect();
         session.zoom = 2.2;
         session.panX = (rect.width / 2 - (e.clientX - rect.left)) * 0.9;
         session.panY = (rect.height / 2 - (e.clientY - rect.top)) * 0.9;
         clampPan();
-        applyCanvasTransform(session, root);
+        applyCanvasTransform(session, root, { animate: true });
       }
       bridge.haptic('light');
       return;
@@ -930,7 +1112,8 @@ function bindPagedGestures(session, root, stage) {
         renderAaPopover(session, root);
         return;
       }
-      if (session.zoom > 1.02) {
+      // 放大态点击任意区域仅切换静谧 HUD，不误翻页
+      if (session.zoom > ZOOM_ACTIVE_THRESHOLD) {
         setHudVisible(session, root, !session.hudVisible);
         return;
       }
@@ -945,7 +1128,14 @@ function bindPagedGestures(session, root, stage) {
   };
 
   stage.onpointerup = endPointer;
-  stage.onpointercancel = (e) => pointers.delete(e.pointerId);
+  stage.onpointercancel = (e) => {
+    pointers.delete(e.pointerId);
+    stage.classList.remove('is-dragging');
+    if (isHorizontalSwipe && session.zoom <= ZOOM_ACTIVE_THRESHOLD) {
+      isHorizontalSwipe = false;
+      applyCanvasTransform(session, root, { animate: true, dragOffsetX: 0 });
+    }
+  };
 }
 
 /**
@@ -1150,6 +1340,8 @@ function stepPage(session, root, delta) {
     if (session.chapters.length > 1 && session.chapterIndex > 0) {
       switchChapter(session, -1);
     } else {
+      bridge.haptic('light');
+      triggerEdgeBump(root, delta, session.prefs.direction === 'rtl');
       showToast('已是第一页', 'info', 1300);
     }
     return;
@@ -1159,6 +1351,8 @@ function stepPage(session, root, delta) {
       switchChapter(session, 1);
     } else {
       persistProgressNow(session, { completed: true });
+      bridge.haptic('light');
+      triggerEdgeBump(root, delta, session.prefs.direction === 'rtl');
       showToast('已读完本册最后一页', 'success', 1800);
     }
     return;
@@ -1168,7 +1362,7 @@ function stepPage(session, root, delta) {
   session.pageFraction = 0;
   bridge.haptic('light');
   resetZoom(session, root);
-  renderPagedStage(session, root, stage);
+  renderPagedStage(session, root, stage, { transitionDir: delta > 0 ? 'next' : 'prev' });
 }
 
 function jumpToPage(session, root, targetPage, { recordJumpBackFrom = null } = {}) {

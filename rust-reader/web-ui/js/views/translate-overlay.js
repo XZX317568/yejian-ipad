@@ -279,7 +279,168 @@ export function createTranslateController(ctx) {
     compactedPages: new Set(),  // pageHash 已自动精简
     compactingPages: new Set(), // pageHash 正在纯文本精简中
     compactTimers: new Map(),   // pageHash -> timeoutId
+    animatedPages: new Map(),   // pageIndex -> versionKey（仅首次/重译淡入，零闪烁）
+    batchPrefetch: {
+      status: 'idle',           // 'idle' | 'running' | 'paused' | 'completed' | 'cancelled'
+      total: 0,
+      completed: 0,
+      failed: 0,
+      currentPage: -1,
+      queue: [],
+      runId: 0,
+    },
+    drawerUpdater: null,        // 翻译抽屉打开时的实时刷新回调
   };
+
+  function notifyDrawerProgress() {
+    if (typeof state.drawerUpdater === 'function') {
+      try {
+        state.drawerUpdater();
+      } catch {
+        state.drawerUpdater = null;
+      }
+    }
+  }
+
+  function syncBatchCounts() {
+    const bp = state.batchPrefetch;
+    const total = ctx.getTotalPages?.() || bp.total || 0;
+    bp.total = total;
+    if (total > 0) {
+      let cachedCount = 0;
+      for (let i = 0; i < total; i += 1) {
+        if (state.cache.has(i)) cachedCount += 1;
+      }
+      bp.completed = Math.min(total, cachedCount);
+    }
+  }
+
+  async function runBatchPrefetchLoop(runId) {
+    const bp = state.batchPrefetch;
+    while (
+      !state.destroyed
+      && bp.status === 'running'
+      && bp.runId === runId
+      && bp.queue.length > 0
+    ) {
+      const nextPage = bp.queue.shift();
+      if (!Number.isInteger(nextPage) || nextPage < 0) continue;
+      if (state.cache.has(nextPage)) {
+        syncBatchCounts();
+        notifyDrawerProgress();
+        continue;
+      }
+      bp.currentPage = nextPage;
+      notifyDrawerProgress();
+      const res = await translateSinglePage(nextPage);
+      if (state.destroyed || bp.runId !== runId) return;
+      if (!res && !state.cache.has(nextPage)) {
+        bp.failed += 1;
+      }
+      syncBatchCounts();
+      notifyDrawerProgress();
+    }
+
+    if (state.destroyed || bp.runId !== runId) return;
+    if (bp.status === 'running' && bp.queue.length === 0) {
+      bp.status = 'completed';
+      bp.currentPage = -1;
+      syncBatchCounts();
+      notifyDrawerProgress();
+      ctx.onStateChange?.();
+      showToast(
+        bp.failed > 0
+          ? `整章预译完成（${bp.completed}/${bp.total} 页，${bp.failed} 页失败）`
+          : `整章预译完成（共 ${bp.completed}/${bp.total} 页）`,
+        bp.failed > 0 ? 'info' : 'success',
+      );
+    }
+  }
+
+  function startChapterPrefetch(startPage = 0) {
+    if (state.destroyed) return;
+    const total = ctx.getTotalPages?.() || 0;
+    if (total <= 0) {
+      showToast('当前章节暂无可预译页面', 'info');
+      return;
+    }
+    const bp = state.batchPrefetch;
+    const safeStart = Math.max(0, Math.min(total - 1, Number(startPage) || 0));
+    const ordered = [];
+    for (let i = safeStart; i < total; i += 1) ordered.push(i);
+    for (let i = 0; i < safeStart; i += 1) ordered.push(i);
+    const pending = ordered.filter((p) => !state.cache.has(p));
+
+    syncBatchCounts();
+    if (pending.length === 0) {
+      bp.status = 'completed';
+      bp.currentPage = -1;
+      bp.queue = [];
+      bp.failed = 0;
+      notifyDrawerProgress();
+      showToast(`本章全部 ${total} 页均已缓存译文`, 'success');
+      return;
+    }
+
+    bp.runId += 1;
+    const runId = bp.runId;
+    bp.status = 'running';
+    bp.total = total;
+    bp.failed = 0;
+    bp.queue = pending;
+    bp.currentPage = pending[0];
+
+    // 复用现有后端静默预译接口预热后续邻页
+    const bookId = ctx.getBookId?.() || '';
+    if (bookId) {
+      api.prefetchTranslate({
+        work_id: ctx.getWorkId?.() || bookId,
+        book_id: bookId,
+        current_page: safeStart,
+        total_pages: total,
+        direction: 'forward',
+        prev_summaries: collectPrevSummaries(safeStart + 1),
+        prev_dialogues: collectPrevDialogues(safeStart + 1),
+      }).catch(() => {
+        // 静默预热失败时由前台队列继续兜底完成
+      });
+    }
+
+    notifyDrawerProgress();
+    ctx.onStateChange?.();
+    runBatchPrefetchLoop(runId);
+  }
+
+  function pauseChapterPrefetch() {
+    const bp = state.batchPrefetch;
+    if (bp.status !== 'running') return;
+    bp.status = 'paused';
+    notifyDrawerProgress();
+    ctx.onStateChange?.();
+  }
+
+  function resumeChapterPrefetch() {
+    const bp = state.batchPrefetch;
+    if (bp.status !== 'paused') return;
+    bp.runId += 1;
+    const runId = bp.runId;
+    bp.status = 'running';
+    notifyDrawerProgress();
+    ctx.onStateChange?.();
+    runBatchPrefetchLoop(runId);
+  }
+
+  function cancelChapterPrefetch() {
+    const bp = state.batchPrefetch;
+    if (bp.status !== 'running' && bp.status !== 'paused') return;
+    bp.runId += 1;
+    bp.status = 'cancelled';
+    bp.queue = [];
+    bp.currentPage = -1;
+    syncBatchCounts();
+    notifyDrawerProgress();
+    ctx.onStateChange?.();
+  }
 
   function getMode() {
     return state.mode;
@@ -398,6 +559,8 @@ export function createTranslateController(ctx) {
           state.cache.set(pageIndex, result);
           state.lastFgAt.set(pageIndex, Date.now());
           state.errors.delete(pageIndex);
+          syncBatchCounts();
+          notifyDrawerProgress();
           // 双语模式下若当前没有选中气泡，自动聚焦第 1 个气泡但不打断用户操作
           ctx.onReRenderOverlays?.();
           ctx.onStateChange?.();
@@ -416,6 +579,7 @@ export function createTranslateController(ctx) {
     })();
 
     state.inflight.set(pageIndex, task);
+    ctx.onReRenderOverlays?.();
     ctx.onStateChange?.();
     return task;
   }
@@ -463,6 +627,8 @@ export function createTranslateController(ctx) {
     if (result && Array.isArray(result.bubbles)) {
       state.cache.set(pageIndex, result);
       state.errors.delete(pageIndex);
+      syncBatchCounts();
+      notifyDrawerProgress();
       ctx.onReRenderOverlays?.();
       ctx.onStateChange?.();
       return;
@@ -480,6 +646,8 @@ export function createTranslateController(ctx) {
         if (state.destroyed || !cached || !Array.isArray(cached.bubbles)) return;
         state.cache.set(pageIndex, cached);
         state.errors.delete(pageIndex);
+        syncBatchCounts();
+        notifyDrawerProgress();
         ctx.onReRenderOverlays?.();
         ctx.onStateChange?.();
       }).catch(() => {
@@ -831,13 +999,34 @@ export function createTranslateController(ctx) {
       state.resizeObservers.delete(frameEl);
     }
     frameEl.querySelector('.translate-overlay-layer')?.remove();
+    frameEl.querySelector('.translate-page-loading-badge')?.remove();
 
     if (state.destroyed || state.mode === 'original') return;
     const result = state.cache.get(pageIndex);
-    if (!result || !Array.isArray(result.bubbles) || result.bubbles.length === 0) return;
+    if (!result || !Array.isArray(result.bubbles) || result.bubbles.length === 0) {
+      // 单页翻译进行中：仅在右上角呈现克制呼吸角标，绝不遮挡或闪烁原图
+      if (state.inflight.has(pageIndex)) {
+        const badge = document.createElement('div');
+        badge.className = 'translate-page-loading-badge';
+        badge.setAttribute('aria-hidden', 'true');
+        badge.innerHTML = '<span class="translate-pulse-dot"></span><span>翻译中</span>';
+        frameEl.appendChild(badge);
+      }
+      return;
+    }
+
+    const versionKey = `${result.page_hash || 'p'}:${state.mode}:${result.bubbles.length}`;
+    const shouldFadeIn = state.animatedPages.get(pageIndex) !== versionKey;
+    if (shouldFadeIn) {
+      state.animatedPages.set(pageIndex, versionKey);
+    }
 
     const layer = document.createElement('div');
-    layer.className = `translate-overlay-layer ${state.mode === 'bilingual' ? 'mode-bilingual' : ''}`;
+    layer.className = [
+      'translate-overlay-layer',
+      state.mode === 'bilingual' ? 'mode-bilingual' : '',
+      shouldFadeIn ? 'is-entering' : '',
+    ].filter(Boolean).join(' ');
 
     const bubbleEntries = [];
 
@@ -879,6 +1068,7 @@ export function createTranslateController(ctx) {
         kindCls,
         styleCls,
         shapeCls,
+        visual.bgIsDark ? 'is-dark-bg' : '',
         visual.keepOriginal ? 'is-keep-original' : '',
         isSelected ? 'is-selected' : '',
       ].filter(Boolean).join(' ');
@@ -896,6 +1086,7 @@ export function createTranslateController(ctx) {
           el.style.background = 'transparent';
           el.style.color = visual.textColor;
           el.style.setProperty('--bubble-stroke-color', visual.strokeColor);
+          el.style.setProperty('--bubble-halo-color', visual.haloColor);
         } else if (visual.renderStyle === 'floating_note') {
           el.style.background = 'transparent';
         } else if (visual.renderStyle === 'keep_original') {
@@ -995,9 +1186,9 @@ export function createTranslateController(ctx) {
     const loadingPages = visible.filter((p) => state.inflight.has(p));
     if (loadingPages.length > 0) {
       return `
-        <div class="translate-status-pill" role="status">
-          <span class="spinner" style="width:14px;height:14px;border-width:2px;"></span>
-          <span>正在多模态识别并翻译第 ${loadingPages.map((p) => p + 1).join('-')} 页…</span>
+        <div class="translate-status-pill is-loading" role="status" aria-live="polite">
+          <span class="translate-pulse-dot" aria-hidden="true"></span>
+          <span>第 ${loadingPages.map((p) => p + 1).join('-')} 页译文生成中…</span>
         </div>
       `;
     }
@@ -1017,8 +1208,8 @@ export function createTranslateController(ctx) {
     const compacting = cachedResults.some((r) => r.page_hash && state.compactingPages.has(r.page_hash));
     if (compacting) {
       return `
-        <div class="translate-status-pill" role="status">
-          <span class="spinner" style="width:14px;height:14px;border-width:2px;"></span>
+        <div class="translate-status-pill is-loading" role="status" aria-live="polite">
+          <span class="translate-pulse-dot" aria-hidden="true"></span>
           <span>正在精简溢出气泡（纯文本低耗）…</span>
         </div>
       `;
@@ -1050,6 +1241,54 @@ export function createTranslateController(ctx) {
       ? result.bubbles.filter((b) => b.keep_original || b.render_style === 'keep_original').length
       : 0;
 
+    const renderBatchSectionHtml = () => {
+      syncBatchCounts();
+      const bp = state.batchPrefetch;
+      const totalPages = bp.total || total || 0;
+      const donePages = Math.min(totalPages, bp.completed || 0);
+      const pct = totalPages > 0 ? Math.round((donePages / totalPages) * 100) : 0;
+      const statusTextMap = {
+        idle: donePages > 0 && donePages >= totalPages && totalPages > 0 ? '本章已全部缓存' : '整章后台预译就绪',
+        running: bp.currentPage >= 0 ? `正在后台预译第 ${bp.currentPage + 1} 页…` : '正在后台预译…',
+        paused: '已暂停后台预译',
+        completed: '整章后台预译已完成',
+        cancelled: '已取消后台预译',
+      };
+      const statusText = statusTextMap[bp.status] || statusTextMap.idle;
+      const fillCls = bp.status === 'paused'
+        ? 'is-paused'
+        : (bp.status === 'completed' || (totalPages > 0 && donePages >= totalPages) ? 'is-done' : '');
+
+      return `
+        <div class="tr-batch-head">
+          <span class="tr-batch-status">
+            ${bp.status === 'running' ? '<span class="translate-pulse-dot" aria-hidden="true"></span>' : ''}
+            <span>${esc(statusText)}</span>
+          </span>
+          <span class="tr-batch-count">${donePages} / ${totalPages || '?'} 页（${pct}%）${bp.failed > 0 ? ` · 失败 ${bp.failed}` : ''}</span>
+        </div>
+        <div class="tr-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="${totalPages}" aria-valuenow="${donePages}">
+          <div class="tr-progress-fill ${fillCls}" style="width:${pct}%;"></div>
+        </div>
+        <div class="tr-batch-actions">
+          <span class="text-muted" style="font-size:11px;">后台顺序预译整章并写入本地缓存，翻页时零延迟呈现。</span>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            ${bp.status === 'running' ? `
+              <button type="button" class="btn btn-secondary btn-sm" id="tr-batch-pause">暂停</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="tr-batch-cancel" style="color:var(--red);">取消</button>
+            ` : bp.status === 'paused' ? `
+              <button type="button" class="btn btn-primary btn-sm" id="tr-batch-resume">继续</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="tr-batch-cancel" style="color:var(--red);">取消</button>
+            ` : `
+              <button type="button" class="btn btn-secondary btn-sm" id="tr-prefetch-chapter">
+                ${iconHtml('sparkles', 'icon-sm')}<span>${donePages > 0 && donePages < totalPages ? `预译剩余 ${totalPages - donePages} 页` : '开始整章预译'}</span>
+              </button>
+            `}
+          </div>
+        </div>
+      `;
+    };
+
     openModal({
       title: 'AI 多模态翻译与术语',
       sheet: true,
@@ -1076,9 +1315,6 @@ export function createTranslateController(ctx) {
               <button type="button" class="btn btn-primary btn-sm" id="tr-force-retranslate">
                 ${iconHtml('refresh', 'icon-sm')}<span>单页强制重译</span>
               </button>
-              <button type="button" class="btn btn-secondary btn-sm" id="tr-prefetch-chapter">
-                ${iconHtml('sparkles', 'icon-sm')}<span>整章静默预译</span>
-              </button>
             </div>
           </div>
           ${result ? `
@@ -1089,6 +1325,9 @@ export function createTranslateController(ctx) {
           ` : `
             <div style="font-size:12px;color:var(--ink-3);">当前页尚未加载译文，切换至「译文」或点击「单页强制重译」立即开始。</div>
           `}
+          <div class="tr-batch-card" id="tr-batch-card">
+            ${renderBatchSectionHtml()}
+          </div>
         </div>
 
         ${suggested.length ? `
@@ -1130,6 +1369,42 @@ export function createTranslateController(ctx) {
         </div>
       `,
       onMount: (panel, close) => {
+        const bindBatchEvents = () => {
+          const card = panel.querySelector('#tr-batch-card');
+          if (!card) return;
+          card.querySelector('#tr-prefetch-chapter')?.addEventListener('click', () => {
+            bridge.haptic('light');
+            startChapterPrefetch(currentPage);
+          });
+          card.querySelector('#tr-batch-pause')?.addEventListener('click', () => {
+            bridge.haptic('light');
+            pauseChapterPrefetch();
+          });
+          card.querySelector('#tr-batch-resume')?.addEventListener('click', () => {
+            bridge.haptic('light');
+            resumeChapterPrefetch();
+          });
+          card.querySelector('#tr-batch-cancel')?.addEventListener('click', () => {
+            bridge.haptic('light');
+            cancelChapterPrefetch();
+            showToast('已取消整章后台预译', 'info', 1600);
+          });
+        };
+
+        const refreshBatchCard = () => {
+          if (!panel.isConnected) {
+            state.drawerUpdater = null;
+            return;
+          }
+          const card = panel.querySelector('#tr-batch-card');
+          if (!card) return;
+          card.innerHTML = renderBatchSectionHtml();
+          bindBatchEvents();
+        };
+
+        state.drawerUpdater = refreshBatchCard;
+        bindBatchEvents();
+
         panel.querySelectorAll('#tr-drawer-mode [data-mode]').forEach((btn) => {
           btn.addEventListener('click', () => {
             setMode(btn.dataset.mode);
@@ -1140,28 +1415,6 @@ export function createTranslateController(ctx) {
           if (state.mode === 'original') state.mode = 'translated';
           close();
           ensurePagesTranslated(visible, { force: true });
-        });
-        panel.querySelector('#tr-prefetch-chapter')?.addEventListener('click', async () => {
-          const bookId = ctx.getBookId?.() || '';
-          const workId = ctx.getWorkId?.() || bookId || 'default';
-          if (bookId) {
-            await api.prefetchTranslate({
-              work_id: workId,
-              book_id: bookId,
-              current_page: currentPage,
-              total_pages: total,
-              direction: 'forward',
-              prev_summaries: collectPrevSummaries(currentPage + 1),
-              prev_dialogues: collectPrevDialogues(currentPage + 1),
-            });
-            showToast('已启动后台静默预译队列，翻页时将零延迟呈现', 'success');
-          } else {
-            const nextTargets = [currentPage, currentPage + 1, currentPage + 2].filter((p) => p < total);
-            if (state.mode === 'original') state.mode = 'translated';
-            ensurePagesTranslated(nextTargets);
-            showToast(`已开始预译后续 ${nextTargets.length} 页`, 'info');
-          }
-          close();
         });
         panel.querySelector('#tr-open-glossary')?.addEventListener('click', () => {
           close();
@@ -1186,6 +1439,10 @@ export function createTranslateController(ctx) {
 
   function destroy() {
     state.destroyed = true;
+    state.drawerUpdater = null;
+    state.batchPrefetch.runId += 1;
+    state.batchPrefetch.status = 'cancelled';
+    state.batchPrefetch.queue = [];
     clearBilingualCard();
     for (const timer of state.compactTimers.values()) {
       clearTimeout(timer);

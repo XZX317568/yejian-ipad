@@ -141,14 +141,14 @@ img {
   line-height: 1;
   white-space: nowrap;
   flex-shrink: 0;
-  transition: transform var(--t-fast) var(--ease-apple),
+  transition: transform var(--t-fast) var(--ease-spring),
               background-color var(--t-fast) var(--ease-apple),
               opacity var(--t-fast) var(--ease-apple),
               border-color var(--t-fast) var(--ease-apple);
 }
 
 .btn:active:not(:disabled) {
-  transform: scale(0.96);
+  transform: scale(var(--press-scale));
 }
 
 .btn:disabled {
@@ -204,8 +204,8 @@ img {
 }
 
 .btn-sm {
-  min-height: 36px;
-  padding: 0 12px;
+  min-height: var(--touch-min);
+  padding: 0 13px;
   font-size: var(--text-footnote);
 }
 
@@ -230,7 +230,7 @@ img {
   background: transparent;
   flex-shrink: 0;
   transition: background-color var(--t-fast) var(--ease-apple),
-              transform var(--t-fast) var(--ease-apple);
+              transform var(--t-fast) var(--ease-spring);
 }
 
 .icon-btn:hover:not(:disabled) {
@@ -238,7 +238,7 @@ img {
 }
 
 .icon-btn:active:not(:disabled) {
-  transform: scale(0.93);
+  transform: scale(var(--press-scale));
 }
 
 .icon-btn.filled {
@@ -276,7 +276,12 @@ img {
   white-space: nowrap;
   transition: background-color var(--t-fast) var(--ease-apple),
               color var(--t-fast) var(--ease-apple),
-              box-shadow var(--t-fast) var(--ease-apple);
+              box-shadow var(--t-fast) var(--ease-apple),
+              transform var(--t-fast) var(--ease-spring);
+}
+
+.segmented-item:active {
+  transform: scale(var(--press-scale));
 }
 
 .segmented-item[aria-pressed="true"],
@@ -316,12 +321,17 @@ img {
   white-space: nowrap;
   flex-shrink: 0;
   transition: background-color var(--t-fast) var(--ease-apple),
-              color var(--t-fast) var(--ease-apple);
+              color var(--t-fast) var(--ease-apple),
+              transform var(--t-fast) var(--ease-spring);
 }
 
 .chip:hover {
   background: var(--fill-2);
   color: var(--ink);
+}
+
+.chip:active {
+  transform: scale(var(--press-scale));
 }
 
 .chip.active,
@@ -395,11 +405,19 @@ img {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
+  min-width: var(--touch-min);
+  min-height: var(--touch-min);
+  margin-right: -10px;
   border-radius: 50%;
   color: var(--ink-3);
   flex-shrink: 0;
+  transition: background-color var(--t-fast) var(--ease-apple),
+              color var(--t-fast) var(--ease-apple),
+              transform var(--t-fast) var(--ease-spring);
+}
+
+.search-clear:active {
+  transform: scale(var(--press-scale));
 }
 
 .search-clear:hover {
@@ -513,7 +531,7 @@ img {
 /* ── 卡片与诊断卡 ── */
 .surface-card {
   background: var(--bg-elevated);
-  border: 1px solid var(--sep);
+  border: 1px solid var(--border-hairline);
   border-radius: var(--r-lg);
   box-shadow: var(--shadow-card);
   padding: var(--sp-5);
@@ -565,7 +583,7 @@ img {
   padding: 56px 24px;
   border-radius: var(--r-xl);
   background: var(--bg-secondary);
-  border: 1px solid var(--sep);
+  border: 1px solid var(--border-hairline);
   margin: var(--sp-4) 0;
 }
 
@@ -614,8 +632,8 @@ img {
   background: var(--bg-tertiary);
   box-shadow: var(--shadow-cover);
   border: 1px solid var(--cover-rim);
-  transition: transform var(--t-fast) var(--ease-apple),
-              box-shadow var(--t-fast) var(--ease-apple);
+  transition: transform var(--t-fast) var(--ease-spring),
+              box-shadow var(--t-base) var(--ease-apple);
 }
 
 .book-cover img {
@@ -666,11 +684,11 @@ img {
   display: flex;
   flex-direction: column;
   background: var(--bg-elevated);
-  border: 1px solid var(--sep);
+  border: 1px solid var(--border-hairline);
   border-radius: var(--r-xl);
   box-shadow: var(--shadow-sheet);
   overflow: hidden;
-  animation: popIn var(--t-base) var(--ease-apple);
+  animation: popIn var(--t-base) var(--ease-sheet);
 }
 
 .modal-panel.is-wide {
@@ -683,7 +701,7 @@ img {
   max-height: 100%;
   border-radius: var(--r-xl) 0 0 var(--r-xl);
   padding-bottom: var(--safe-bottom);
-  animation: slideLeft var(--t-base) var(--ease-apple);
+  animation: slideLeft var(--t-base) var(--ease-sheet);
 }
 
 @media (max-width: 600px) {
@@ -691,7 +709,7 @@ img {
     width: 100%;
     height: min(86vh, 760px);
     border-radius: var(--r-xl) var(--r-xl) 0 0;
-    animation: slideUp var(--t-base) var(--ease-apple);
+    animation: slideUp var(--t-base) var(--ease-sheet);
   }
 }
 
@@ -701,7 +719,7 @@ img {
   justify-content: space-between;
   gap: var(--sp-3);
   padding: 16px 20px;
-  border-bottom: 1px solid var(--sep);
+  border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
 }
 
@@ -728,7 +746,7 @@ img {
   justify-content: flex-end;
   gap: var(--sp-2);
   padding: 14px 20px;
-  border-top: 1px solid var(--sep);
+  border-top: 1px solid var(--border-subtle);
   flex-shrink: 0;
   flex-wrap: wrap;
 }
@@ -885,5 +903,10 @@ img {
   .modal-panel,
   .toast {
     animation: fadeIn var(--t-fast) linear;
+  }
+
+  .book-card:hover .book-cover,
+  .manga-tile:hover .book-cover {
+    transform: none;
   }
 }

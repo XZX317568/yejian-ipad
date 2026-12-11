@@ -10,7 +10,7 @@
 
 .settings-group {
   background: var(--bg-elevated);
-  border: 1px solid var(--sep);
+  border: 1px solid var(--border-hairline);
   border-radius: var(--r-xl);
   padding: var(--sp-5);
   box-shadow: var(--shadow-card);
@@ -44,7 +44,8 @@
   justify-content: space-between;
   gap: var(--sp-4);
   padding: 12px 0;
-  border-bottom: 1px solid var(--sep);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
 }
 
 .settings-row:last-child {
@@ -89,19 +90,25 @@
   gap: 8px;
   padding: 14px;
   border-radius: var(--r-lg);
-  border: 2px solid var(--sep);
+  border: 2px solid var(--border-hairline);
   min-height: 92px;
   text-align: left;
-  transition: transform var(--t-fast) var(--ease-apple),
-              border-color var(--t-fast) var(--ease-apple);
+  transition: transform var(--t-fast) var(--ease-spring),
+              border-color var(--t-fast) var(--ease-apple),
+              box-shadow var(--t-base) var(--ease-apple);
+}
+
+.theme-swatch:hover {
+  box-shadow: var(--shadow-card);
 }
 
 .theme-swatch:active {
-  transform: scale(0.97);
+  transform: scale(var(--press-scale));
 }
 
 .theme-swatch.active {
   border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent), var(--shadow-card);
 }
 
 .theme-swatch-pure { background: #FFFFFF; color: #1C1C1E; }
@@ -150,6 +157,7 @@
   padding: 12px;
   border-radius: var(--r-md);
   background: var(--bg-secondary);
+  border: 1px solid var(--border-subtle);
 }
 
 .stat-pill-val {
@@ -217,6 +225,7 @@
   padding: 12px 14px;
   border-radius: var(--r-md);
   background: var(--bg-secondary);
+  border: 1px solid var(--border-subtle);
   margin-bottom: 10px;
 }
 
@@ -256,6 +265,7 @@
   padding: 12px;
   border-radius: var(--r-md);
   background: var(--bg-secondary);
+  border: 1px solid var(--border-subtle);
 }
 
 .health-k {

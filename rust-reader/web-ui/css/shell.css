@@ -23,7 +23,7 @@
   height: 100dvh;
   padding: calc(20px + var(--safe-top)) 14px calc(18px + var(--safe-bottom)) calc(14px + var(--safe-left));
   background: var(--bg-secondary);
-  border-right: 1px solid var(--sep);
+  border-right: 1px solid var(--border-hairline);
   z-index: var(--z-nav);
 }
 
@@ -87,7 +87,7 @@
   width: 100%;
   transition: background-color var(--t-fast) var(--ease-apple),
               color var(--t-fast) var(--ease-apple),
-              transform var(--t-fast) var(--ease-apple);
+              transform var(--t-fast) var(--ease-spring);
 }
 
 .sidebar-item:hover {
@@ -96,7 +96,7 @@
 }
 
 .sidebar-item:active {
-  transform: scale(0.98);
+  transform: scale(var(--press-scale));
 }
 
 .sidebar-item.active {
@@ -126,7 +126,7 @@
   flex-direction: column;
   gap: 8px;
   padding-top: 12px;
-  border-top: 1px solid var(--sep);
+  border-top: 1px solid var(--border-subtle);
 }
 
 .sidebar-night-btn {
@@ -141,12 +141,17 @@
   font-weight: 600;
   width: 100%;
   transition: background-color var(--t-fast) var(--ease-apple),
-              color var(--t-fast) var(--ease-apple);
+              color var(--t-fast) var(--ease-apple),
+              transform var(--t-fast) var(--ease-spring);
 }
 
 .sidebar-night-btn:hover {
   background: var(--fill);
   color: var(--ink);
+}
+
+.sidebar-night-btn:active {
+  transform: scale(var(--press-scale));
 }
 
 .sidebar-night-btn[aria-pressed="true"] {
@@ -212,7 +217,7 @@
   backdrop-filter: blur(26px) saturate(190%);
   -webkit-backdrop-filter: blur(26px) saturate(190%);
   border: 1px solid var(--glass-border);
-  box-shadow: var(--shadow-float), inset 0 1px 0 var(--glass-highlight);
+  box-shadow: var(--shadow-nav-pill), inset 0 1px 0 var(--glass-highlight);
 }
 
 .bottom-nav-item {
@@ -232,16 +237,17 @@
   font-weight: 600;
   transition: background-color var(--t-fast) var(--ease-apple),
               color var(--t-fast) var(--ease-apple),
-              transform var(--t-fast) var(--ease-apple);
+              transform var(--t-fast) var(--ease-spring);
 }
 
 .bottom-nav-item:active {
-  transform: scale(0.95);
+  transform: scale(var(--press-scale));
 }
 
 .bottom-nav-item.active {
   background: var(--fill-2);
   color: var(--ink);
+  box-shadow: inset 0 1px 0 var(--glass-highlight);
 }
 
 .bottom-nav-item .nav-badge {

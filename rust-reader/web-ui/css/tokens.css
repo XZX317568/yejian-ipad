@@ -33,6 +33,8 @@
   /* ── 线条与柔和填充 ── */
   --sep: rgba(0, 0, 0, 0.08);
   --sep-strong: rgba(0, 0, 0, 0.14);
+  --border-hairline: rgba(0, 0, 0, 0.06);
+  --border-subtle: rgba(0, 0, 0, 0.045);
   --fill: rgba(120, 120, 128, 0.09);
   --fill-2: rgba(120, 120, 128, 0.15);
   --fill-3: rgba(120, 120, 128, 0.22);
@@ -60,8 +62,10 @@
   /* ── 封面轻柔实体投影（平面精致，零 3D 厚度） ── */
   --shadow-cover: 0 1px 2px rgba(0, 0, 0, 0.07), 0 6px 16px rgba(0, 0, 0, 0.09);
   --shadow-cover-hover: 0 2px 6px rgba(0, 0, 0, 0.09), 0 12px 26px rgba(0, 0, 0, 0.13);
-  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.04), 0 4px 14px rgba(0, 0, 0, 0.05);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.035), 0 4px 14px rgba(0, 0, 0, 0.045);
+  --shadow-card-hover: 0 2px 6px rgba(0, 0, 0, 0.055), 0 10px 26px rgba(0, 0, 0, 0.085);
   --shadow-float: 0 2px 10px rgba(0, 0, 0, 0.06), 0 12px 32px rgba(0, 0, 0, 0.11);
+  --shadow-nav-pill: 0 4px 16px rgba(0, 0, 0, 0.07), 0 14px 36px rgba(0, 0, 0, 0.10);
   --shadow-sheet: 0 10px 32px rgba(0, 0, 0, 0.16), 0 24px 64px rgba(0, 0, 0, 0.18);
   --cover-rim: rgba(0, 0, 0, 0.07);
 
@@ -109,10 +113,12 @@
   --r-xl: 22px;
   --r-pill: 9999px;
 
-  /* ── 流畅克制曲线（Apple 临界阻尼弹簧近似） ── */
+  /* ── 流畅克制曲线（Apple 临界阻尼弹簧与 Sheet 曲线） ── */
   --ease-apple: cubic-bezier(0.25, 1, 0.5, 1);
   --ease-spring: cubic-bezier(0.22, 1.08, 0.36, 1);
-  --t-fast: 130ms;
+  --ease-sheet: cubic-bezier(0.32, 0.72, 0, 1);
+  --press-scale: 0.98;
+  --t-fast: 140ms;
   --t-base: 240ms;
   --t-slow: 340ms;
 
@@ -161,9 +167,15 @@
 
   --sep: rgba(68, 52, 34, 0.09);
   --sep-strong: rgba(68, 52, 34, 0.16);
+  --border-hairline: rgba(68, 52, 34, 0.08);
+  --border-subtle: rgba(68, 52, 34, 0.055);
   --fill: rgba(112, 92, 70, 0.09);
   --fill-2: rgba(112, 92, 70, 0.15);
   --fill-3: rgba(112, 92, 70, 0.22);
+
+  --shadow-card: 0 1px 2px rgba(44, 38, 33, 0.045), 0 4px 14px rgba(44, 38, 33, 0.055);
+  --shadow-card-hover: 0 2px 8px rgba(44, 38, 33, 0.07), 0 10px 26px rgba(44, 38, 33, 0.095);
+  --shadow-nav-pill: 0 4px 16px rgba(44, 38, 33, 0.08), 0 14px 36px rgba(44, 38, 33, 0.11);
 
   --accent: #A85B18;
   --accent-text: #944D10;
@@ -197,6 +209,12 @@
   --ink-2: #585860;
   --ink-3: #82828B;
 
+  --border-hairline: rgba(0, 0, 0, 0.065);
+  --border-subtle: rgba(0, 0, 0, 0.045);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.03), 0 4px 12px rgba(0, 0, 0, 0.04);
+  --shadow-card-hover: 0 2px 6px rgba(0, 0, 0, 0.05), 0 10px 24px rgba(0, 0, 0, 0.075);
+  --shadow-nav-pill: 0 4px 16px rgba(0, 0, 0, 0.07), 0 14px 34px rgba(0, 0, 0, 0.095);
+
   --cta-bg: #24242A;
   --cta-hover: #3A3A44;
   --cta-ink: #FFFFFF;
@@ -227,6 +245,8 @@
 
   --sep: rgba(255, 255, 255, 0.11);
   --sep-strong: rgba(255, 255, 255, 0.18);
+  --border-hairline: rgba(255, 255, 255, 0.085);
+  --border-subtle: rgba(255, 255, 255, 0.06);
   --fill: rgba(140, 140, 152, 0.22);
   --fill-2: rgba(140, 140, 152, 0.32);
   --fill-3: rgba(140, 140, 152, 0.42);
@@ -253,7 +273,9 @@
   --shadow-cover: 0 2px 6px rgba(0, 0, 0, 0.50), 0 10px 24px rgba(0, 0, 0, 0.56);
   --shadow-cover-hover: 0 4px 12px rgba(0, 0, 0, 0.56), 0 16px 34px rgba(0, 0, 0, 0.64);
   --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.40), 0 6px 18px rgba(0, 0, 0, 0.36);
+  --shadow-card-hover: 0 3px 10px rgba(0, 0, 0, 0.50), 0 12px 30px rgba(0, 0, 0, 0.48);
   --shadow-float: 0 2px 12px rgba(0, 0, 0, 0.48), 0 14px 36px rgba(0, 0, 0, 0.56);
+  --shadow-nav-pill: 0 4px 18px rgba(0, 0, 0, 0.56), 0 16px 40px rgba(0, 0, 0, 0.64);
   --shadow-sheet: 0 12px 40px rgba(0, 0, 0, 0.65), 0 28px 72px rgba(0, 0, 0, 0.72);
   --cover-rim: rgba(255, 255, 255, 0.14);
 }
@@ -286,6 +308,7 @@
 /* ── 无障碍：减弱动态效果 ── */
 @media (prefers-reduced-motion: reduce) {
   :root {
+    --press-scale: 1;
     --t-fast: 1ms;
     --t-base: 1ms;
     --t-slow: 1ms;

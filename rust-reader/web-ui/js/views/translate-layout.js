@@ -77,14 +77,15 @@ export function resolveBubbleVisualMeta(bubble) {
     ? Math.max(0, Math.min(1, Number(bubble.bg_uniformity)))
     : 0.9;
 
+  const bgIsDark = hexLuminance(bgColor) < 0.36;
   const textIsLight = hexLuminance(textColor) > 0.52;
-  const strokeColor = textIsLight ? 'rgba(14, 14, 18, 0.94)' : 'rgba(255, 255, 255, 0.96)';
+  const strokeColor = textIsLight ? 'rgba(12, 12, 16, 0.96)' : 'rgba(255, 255, 255, 0.97)';
+  const haloColor = textIsLight ? 'rgba(0, 0, 0, 0.58)' : 'rgba(255, 255, 255, 0.68)';
 
-  // 柔边羽化阴影：底色越均匀，羽化越柔和自然；复杂底色则略收敛防脏边
-  const featherSpread = uniformity >= 0.72 ? '3px' : '1.5px';
-  const featherBlur = uniformity >= 0.72 ? '7px' : '4px';
-  const featherAlpha = uniformity >= 0.72 ? 0.92 : 0.82;
-  const softShadow = `0 0 ${featherBlur} ${featherSpread} ${hexToRgba(bgColor, featherAlpha)}`;
+  // 双层柔边羽化阴影：内层紧致贴合防锯齿，外层随底色均匀度自适应柔和过渡，复杂彩漫/暗色网点收敛防脏边
+  const softShadow = uniformity >= 0.72
+    ? `0 0 2.5px 1.5px ${hexToRgba(bgColor, 0.95)}, 0 0 8px 3.5px ${hexToRgba(bgColor, 0.76)}`
+    : `0 0 2px 1px ${hexToRgba(bgColor, 0.92)}, 0 0 5px 2px ${hexToRgba(bgColor, 0.62)}`;
 
   return {
     kind,
@@ -92,9 +93,11 @@ export function resolveBubbleVisualMeta(bubble) {
     patchShape,
     keepOriginal,
     bgColor,
+    bgIsDark,
     textColor,
     uniformity,
     strokeColor,
+    haloColor,
     softShadow,
   };
 }
