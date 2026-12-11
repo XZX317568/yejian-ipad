@@ -1243,3 +1243,206 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+/* ── v6.5 追更源一键健康体检与智能换源推荐 ── */
+.updates-health-btn {
+  min-height: var(--touch-min);
+}
+
+.health-audit-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  padding: var(--sp-4) var(--sp-5);
+  margin-bottom: var(--sp-5);
+  border-radius: var(--r-xl);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-card);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.health-audit-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.health-audit-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.health-audit-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-headline);
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.health-audit-sub {
+  font-size: var(--text-caption);
+  color: var(--ink-3);
+}
+
+.health-audit-head-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+
+.health-audit-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--sp-3);
+}
+
+.health-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border-radius: var(--r-lg);
+  background: var(--fill);
+  border: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+
+.health-metric-value {
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
+.health-metric.is-healthy .health-metric-value {
+  color: #1f8a4c;
+}
+
+.health-metric.is-challenge .health-metric-value {
+  color: var(--amber, #b7791f);
+}
+
+.health-metric.is-fault .health-metric-value {
+  color: var(--danger, #c53030);
+}
+
+.health-metric-label {
+  font-size: var(--text-caption);
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.health-audit-ok {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  background: var(--fill);
+  color: var(--ink-2);
+  font-size: var(--text-footnote);
+  line-height: 1.5;
+}
+
+.health-audit-issues {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.health-issue-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: 12px 14px;
+  border-radius: var(--r-lg);
+  background: var(--fill);
+  border: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.health-issue-row.is-fault {
+  border-color: rgba(197, 48, 48, 0.24);
+}
+
+.health-issue-copy {
+  flex: 1 1 220px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.health-issue-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.health-issue-name {
+  font-size: var(--text-subhead);
+  font-weight: 700;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.health-issue-msg {
+  margin: 0;
+  font-size: var(--text-footnote);
+  color: var(--ink-2);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.health-issue-works {
+  font-size: var(--text-caption);
+  color: var(--ink-3);
+  overflow-wrap: anywhere;
+}
+
+.health-issue-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.health-issue-actions .btn {
+  min-height: var(--touch-min);
+}
+
+@media (max-width: 560px) {
+  .health-audit-card {
+    padding: var(--sp-4);
+  }
+  .health-audit-metrics {
+    gap: 8px;
+  }
+  .health-metric {
+    padding: 10px 10px;
+  }
+  .health-metric-value {
+    font-size: 20px;
+  }
+  .health-issue-actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
+}

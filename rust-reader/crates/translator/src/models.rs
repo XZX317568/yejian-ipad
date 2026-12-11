@@ -552,6 +552,33 @@ pub(crate) fn is_loopback_url(url: &str) -> bool {
     )
 }
 
+/// Result returned by `POST /api/translate/region` after translating a cropped sub-region
+/// and merging newly detected bubbles into the page's cached translation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegionTranslationResult {
+    pub page_hash: String,
+    pub added_bubbles: Vec<BubbleTranslation>,
+    pub total_bubbles: usize,
+    pub page: PageTranslationResult,
+}
+
+/// Validates a normalized `[ymin, xmin, ymax, xmax]` region box in `0..=1000`.
+/// Rejects out-of-range coordinates or degenerate (`ymax <= ymin` / `xmax <= xmin`) boxes.
+pub fn validate_region_box(box_2d: [i32; 4]) -> Result<[u16; 4]> {
+    let [ymin, xmin, ymax, xmax] = box_2d;
+    if !(0..=1000).contains(&ymin)
+        || !(0..=1000).contains(&xmin)
+        || !(0..=1000).contains(&ymax)
+        || !(0..=1000).contains(&xmax)
+    {
+        bail!("box_2d coordinates must be within 0..=1000");
+    }
+    if ymax <= ymin || xmax <= xmin {
+        bail!("box_2d must satisfy ymax > ymin and xmax > xmin");
+    }
+    Ok([ymin as u16, xmin as u16, ymax as u16, xmax as u16])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

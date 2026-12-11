@@ -16,19 +16,19 @@ use tokio::sync::{Notify, Semaphore};
 use crate::cache::TranslationCache;
 use crate::glossary::{
     SlicePromptHint, build_compact_retranslate_prompts, build_explain_bubble_prompts,
-    build_translation_prompts_with_context, build_work_recap_prompts,
-    compute_context_hash_with_style_and_options,
+    build_region_translation_prompts, build_translation_prompts_with_context,
+    build_work_recap_prompts, compute_context_hash_with_style_and_options,
 };
 use crate::hanzi_skip::apply_hanzi_equivalence_skip;
 use crate::models::{
     BubbleExplainRequest, BubbleExplanation, BubblePatch, BubbleTranslation, CharacterProfile,
-    CompactBubbleRequest, DialogueTurn, GlossaryEntry, PageTranslationResult, TranslationStats,
-    TranslatorConfig, WorkRecapRequest, WorkRecapResult, compute_page_hash,
-    extract_recent_dialogues,
+    CompactBubbleRequest, DialogueTurn, GlossaryEntry, PageTranslationResult,
+    RegionTranslationResult, TranslationStats, TranslatorConfig, WorkRecapRequest, WorkRecapResult,
+    compute_page_hash, extract_recent_dialogues, validate_region_box,
 };
 use crate::preprocess::{
     SlicedBubble, box_iou, deduplicate_single_page_bubbles, deduplicate_slice_bubbles,
-    make_sliced_bubble, prepare_page_images,
+    make_sliced_bubble, map_region_box_to_full, prepare_page_images, prepare_region_image,
 };
 use crate::provider::{
     call_provider_compact_bubbles, call_provider_explain_bubble, call_provider_test_connection,
@@ -231,6 +231,137 @@ impl TranslatorService {
             None,
         )
         .await
+    }
+
+    /// Translates a user-selected normalized `box_2d = [ymin, xmin, ymax, xmax]` (`0..=1000`)
+    /// sub-region of a manga page, inverse-maps detected bubbles back to full-page coordinates,
+    /// merges them into `translations.sqlite3` without overwriting existing bubbles or
+    /// `user_edited` flags, and accumulates real token usage.
+    pub async fn translate_region(
+        &self,
+        work_id: &str,
+        page_bytes: &[u8],
+        box_2d: [i32; 4],
+    ) -> Result<RegionTranslationResult> {
+        let validated_box = validate_region_box(box_2d)
+            .map_err(|err| anyhow::Error::new(CompactError::BadRequest(err.to_string())))?;
+
+        let _fg_guard = ForegroundGuard::enter(&self.inner);
+        let page_hash = compute_page_hash(page_bytes);
+        let cfg = self.get_config();
+        let provider = cfg.provider;
+        let model = cfg.effective_model();
+        let target_lang = cfg.effective_target_lang();
+        let source_lang = cfg.effective_source_lang();
+
+        let trimmed_work_id = work_id.trim();
+        let glossary = if trimmed_work_id.is_empty() {
+            Vec::new()
+        } else {
+            self.inner.cache.get_glossary(trimmed_work_id)?
+        };
+        let characters = if trimmed_work_id.is_empty() {
+            Vec::new()
+        } else {
+            self.inner.cache.get_characters(trimmed_work_id)?
+        };
+        let context_hash = compute_context_hash_with_style_and_options(
+            &glossary,
+            &characters,
+            &cfg.style_prompt,
+            &source_lang,
+            cfg.effective_style_preset(),
+            cfg.skip_readable_hanzi,
+            cfg.smart_sfx_style,
+        );
+
+        let bytes_owned = page_bytes.to_vec();
+        let max_edge = cfg.effective_max_image_edge();
+        let prepared = tokio::task::spawn_blocking(move || {
+            prepare_region_image(&bytes_owned, validated_box, max_edge)
+        })
+        .await
+        .context("join region image cropping task")??;
+
+        let started = Instant::now();
+        let prompts = build_region_translation_prompts(&cfg, &glossary, &characters);
+        let output = call_provider_translate_slice(&cfg, &prepared.jpeg_bytes, &prompts).await?;
+
+        let now_ms = Utc::now().timestamp_millis();
+        let mut added_bubbles = deduplicate_single_page_bubbles(output.bubbles);
+        for (i, bubble) in added_bubbles.iter_mut().enumerate() {
+            bubble.id = format!("reg_{now_ms}_{i}");
+            bubble.box_2d = map_region_box_to_full(
+                prepared.crop_x,
+                prepared.crop_y,
+                prepared.crop_w,
+                prepared.crop_h,
+                prepared.orig_width,
+                prepared.orig_height,
+                bubble.box_2d,
+            );
+            bubble.user_edited = false;
+        }
+
+        apply_hanzi_equivalence_skip(&mut added_bubbles, &target_lang, cfg.skip_readable_hanzi);
+        if let Some(ref sampling_rgb) = prepared.sampling_rgb {
+            refine_bubbles_visually(sampling_rgb, &mut added_bubbles, cfg.smart_sfx_style);
+        }
+
+        let scoped_wid = (!trimmed_work_id.is_empty()).then_some(trimmed_work_id);
+        let existing_cached = self.inner.cache.get_cached_by_hash_with_context_for_work(
+            &page_hash,
+            scoped_wid,
+            Some((provider, &model, &target_lang)),
+            Some(&context_hash),
+        )?;
+
+        let mut page = match existing_cached {
+            Some(mut cached) => {
+                cached.bubbles.extend(added_bubbles.iter().cloned());
+                cached.prompt_tokens = cached.prompt_tokens.saturating_add(output.prompt_tokens);
+                cached.completion_tokens = cached
+                    .completion_tokens
+                    .saturating_add(output.completion_tokens);
+                cached.recent_dialogues = extract_recent_dialogues(&cached.bubbles, 8);
+                cached.from_cache = false;
+                cached.latency_ms = started.elapsed().as_millis() as u64;
+                cached.created_at = now_ms;
+                cached
+            }
+            None => PageTranslationResult {
+                page_hash: page_hash.clone(),
+                provider,
+                model,
+                target_lang,
+                page_summary: output.page_summary.trim().to_string(),
+                bubbles: added_bubbles.clone(),
+                suggested_glossary: deduplicate_suggested_glossary(&glossary, output.new_glossary),
+                suggested_characters: deduplicate_suggested_characters(
+                    &characters,
+                    output.new_characters,
+                ),
+                recent_dialogues: extract_recent_dialogues(&added_bubbles, 8),
+                from_cache: false,
+                prompt_tokens: output.prompt_tokens,
+                completion_tokens: output.completion_tokens,
+                latency_ms: started.elapsed().as_millis() as u64,
+                created_at: now_ms,
+            },
+        };
+
+        self.inner
+            .cache
+            .put_translation_for_work(trimmed_work_id, &context_hash, &page)?;
+        page.from_cache = false;
+
+        let total_bubbles = page.bubbles.len();
+        Ok(RegionTranslationResult {
+            page_hash,
+            added_bubbles,
+            total_bubbles,
+            page,
+        })
     }
 
     /// Resolves the active `(work_id, context_hash)` for a cached page given the current

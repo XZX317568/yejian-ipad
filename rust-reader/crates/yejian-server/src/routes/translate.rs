@@ -10,6 +10,7 @@ use yejian_translator::{
     BubbleExplainRequest, BubblePatch, CharacterProfile, CompactBubbleRequest, CompactError,
     DialogueTurn, GlossaryEntry, PrefetchEvent, PrefetchPageItem, ProviderKind, TranslatorConfig,
     WorkRecapRequest, compute_page_hash, extract_recent_dialogues, parse_style_preset,
+    validate_region_box,
 };
 
 use crate::http_util::{
@@ -171,6 +172,111 @@ pub async fn handle_translate_page(
             );
             error_response(StatusCode::BAD_GATEWAY, "translate_failed", msg)
         }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TranslateRegionRequest {
+    book_id: String,
+    page_idx: usize,
+    #[serde(default)]
+    work_id: Option<String>,
+    box_2d: [i32; 4],
+}
+
+/// `POST /api/translate/region`
+///
+/// Crops a user-selected normalized `box_2d = [ymin, xmin, ymax, xmax]` (`0..=1000`)
+/// sub-region from a library page, translates missed text via the configured VLM,
+/// inverse-maps coordinates back to full-page `0..=1000`, and merges into SQLite cache.
+pub async fn handle_translate_region(
+    state: Arc<AppState>,
+    req: Request<Incoming>,
+) -> Response<ServerBody> {
+    let body: TranslateRegionRequest = match read_json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    if let Err(err) = validate_region_box(body.box_2d) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_region_box",
+            format!("{err}"),
+        );
+    }
+
+    let book_id = body.book_id.trim().to_string();
+    if book_id.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "missing_book_id",
+            "book_id is required",
+        );
+    }
+
+    let work_id = body
+        .work_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| book_id.clone());
+
+    let lib = Arc::clone(&state.library);
+    let bid = book_id.clone();
+    let page_idx = body.page_idx;
+    let page_bytes = match tokio::task::spawn_blocking(move || lib.page_bytes(&bid, page_idx))
+        .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "page_not_found",
+                format!("failed to read library page {book_id}[{page_idx}]: {err:#}"),
+            );
+        }
+        Err(err) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "page_read_error",
+                format!("failed to join page read task: {err}"),
+            );
+        }
+    };
+
+    match state
+        .translator
+        .translate_region(&work_id, &page_bytes, body.box_2d)
+        .await
+    {
+        Ok(result) => {
+            state.sse.emit(
+                "translate_done",
+                serde_json::json!({
+                    "work_id": work_id,
+                    "book_id": book_id,
+                    "page_index": page_idx,
+                    "page_hash": result.page_hash,
+                    "bubble_count": result.total_bubbles,
+                    "added_count": result.added_bubbles.len(),
+                    "from_cache": false,
+                    "region": true,
+                }),
+            );
+            ok_json(&result)
+        }
+        Err(err) => match err.downcast_ref::<CompactError>() {
+            Some(CompactError::BadRequest(msg)) => {
+                error_response(StatusCode::BAD_REQUEST, "invalid_region_box", msg.clone())
+            }
+            _ => error_response(
+                StatusCode::BAD_GATEWAY,
+                "region_translate_failed",
+                format!("{err:#}"),
+            ),
+        },
     }
 }
 

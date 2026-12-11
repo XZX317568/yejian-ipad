@@ -306,7 +306,299 @@ export function createTranslateController(ctx) {
       runId: 0,
     },
     drawerUpdater: null,        // 翻译抽屉打开时的实时刷新回调
+    regionSelect: {
+      active: false,            // 是否处于局部框选补译模式
+      submitting: false,        // 是否正在提交局部补译请求
+      targetPage: -1,           // 正在补译的页码
+    },
   };
+
+  let boundRoot = null;
+  let rootClickHandler = null;
+  let windowKeydownHandler = null;
+
+  function ensureRootDelegation() {
+    if (state.destroyed) return;
+    const root = ctx.getReaderRoot?.();
+    if (root && root !== boundRoot) {
+      if (boundRoot && rootClickHandler) {
+        boundRoot.removeEventListener('click', rootClickHandler, true);
+      }
+      boundRoot = root;
+      rootClickHandler = (e) => {
+        if (state.destroyed) return;
+        const toggleBtn = e.target?.closest?.('[data-tr-region-toggle]');
+        if (toggleBtn) {
+          e.preventDefault();
+          e.stopPropagation();
+          toggleRegionSelectMode();
+          return;
+        }
+        const cancelBtn = e.target?.closest?.('[data-tr-region-cancel]');
+        if (cancelBtn) {
+          e.preventDefault();
+          e.stopPropagation();
+          exitRegionSelectMode();
+        }
+      };
+      boundRoot.addEventListener('click', rootClickHandler, true);
+    }
+    if (!windowKeydownHandler && typeof window !== 'undefined') {
+      windowKeydownHandler = (e) => {
+        if (state.destroyed || !state.regionSelect.active) return;
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          exitRegionSelectMode();
+        }
+      };
+      window.addEventListener('keydown', windowKeydownHandler);
+    }
+  }
+
+  function enterRegionSelectMode() {
+    if (state.destroyed) return;
+    ensureRootDelegation();
+    if (state.mode === 'original') {
+      state.mode = 'translated';
+    }
+    state.selected = null;
+    state.editing = false;
+    clearBilingualCard();
+    state.regionSelect.active = true;
+    state.regionSelect.submitting = false;
+    state.regionSelect.targetPage = -1;
+    bridge.haptic('light');
+    ctx.onStateChange?.();
+    ctx.onReRenderOverlays?.();
+  }
+
+  function exitRegionSelectMode({ silent = false } = {}) {
+    if (!state.regionSelect.active && !state.regionSelect.submitting) return;
+    state.regionSelect.active = false;
+    state.regionSelect.submitting = false;
+    state.regionSelect.targetPage = -1;
+    if (!silent) bridge.haptic('light');
+    ctx.onStateChange?.();
+    ctx.onReRenderOverlays?.();
+  }
+
+  function toggleRegionSelectMode() {
+    if (state.regionSelect.active) {
+      exitRegionSelectMode();
+    } else {
+      enterRegionSelectMode();
+    }
+  }
+
+  function mergeRegionResultIntoCache(pageIndex, res, fallbackBox2d) {
+    if (!res || typeof res !== 'object') return false;
+    if (Array.isArray(res.bubbles)) {
+      state.cache.set(pageIndex, res);
+      return true;
+    }
+    const candidate = res.bubble && typeof res.bubble === 'object'
+      ? res.bubble
+      : (res.translated !== undefined || res.original !== undefined ? res : null);
+    if (!candidate) return false;
+
+    const existing = state.cache.get(pageIndex);
+    const prevBubbles = Array.isArray(existing?.bubbles) ? existing.bubbles.slice() : [];
+    const normalizedBubble = {
+      ...candidate,
+      id: candidate.id ?? `region_${Date.now()}_${prevBubbles.length + 1}`,
+      box_2d: Array.isArray(candidate.box_2d) && candidate.box_2d.length === 4
+        ? candidate.box_2d
+        : fallbackBox2d,
+    };
+    const nextIdx = prevBubbles.findIndex((b) => String(b.id) === String(normalizedBubble.id));
+    if (nextIdx >= 0) {
+      prevBubbles[nextIdx] = normalizedBubble;
+    } else {
+      prevBubbles.push(normalizedBubble);
+    }
+    state.cache.set(pageIndex, {
+      ...(existing || {}),
+      page_hash: res.page_hash || existing?.page_hash || '',
+      model: res.model || existing?.model || '',
+      bubbles: prevBubbles,
+    });
+    return true;
+  }
+
+  async function submitRegionTranslate(pageIndex, box2d, boxEl) {
+    if (state.destroyed || state.regionSelect.submitting) return;
+    const bookId = ctx.getBookId?.() || '';
+    const workId = ctx.getWorkId?.() || bookId || 'default';
+    if (!bookId) {
+      boxEl?.remove();
+      showToast('当前页面暂不支持局部框选补译', 'error', 2400);
+      return;
+    }
+
+    state.regionSelect.submitting = true;
+    state.regionSelect.targetPage = pageIndex;
+    boxEl?.classList.add('is-submitting');
+    ctx.onStateChange?.();
+
+    try {
+      const res = await api.translateRegion({
+        book_id: bookId,
+        page_idx: pageIndex,
+        work_id: workId,
+        box_2d: box2d,
+      });
+      if (state.destroyed) return;
+      const merged = mergeRegionResultIntoCache(pageIndex, res, box2d);
+      if (!merged) {
+        throw new Error('补译返回格式无效，请重试');
+      }
+      state.errors.delete(pageIndex);
+      state.regionSelect.active = false;
+      state.regionSelect.submitting = false;
+      state.regionSelect.targetPage = -1;
+      if (state.mode === 'original') {
+        state.mode = 'translated';
+      }
+      syncBatchCounts();
+      notifyDrawerProgress();
+      bridge.haptic('success');
+      showToast('局部补译已添加', 'success', 1800);
+      ctx.onStateChange?.();
+      ctx.onReRenderOverlays?.();
+    } catch (err) {
+      if (state.destroyed) return;
+      state.regionSelect.submitting = false;
+      state.regionSelect.targetPage = -1;
+      boxEl?.remove();
+      bridge.haptic('error');
+      showToast(err?.message || '局部补译失败，请重新框选重试', 'error', 2800);
+      ctx.onStateChange?.();
+    }
+  }
+
+  function mountRegionSelectStage(frameEl, pageIndex) {
+    const stage = document.createElement('div');
+    stage.className = 'translate-region-stage';
+    stage.setAttribute('role', 'application');
+    stage.setAttribute('aria-label', '拖动框选漏译区域');
+
+    let activePointerId = null;
+    let startX = 0;
+    let startY = 0;
+    let curX = 0;
+    let curY = 0;
+    let boxEl = null;
+
+    const getLocalPoint = (e) => {
+      const rect = stage.getBoundingClientRect();
+      const x = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+      const y = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
+      return { x, y, rect };
+    };
+
+    const updateBoxRect = () => {
+      if (!boxEl) return;
+      const left = Math.min(startX, curX);
+      const top = Math.min(startY, curY);
+      const width = Math.abs(curX - startX);
+      const height = Math.abs(curY - startY);
+      boxEl.style.left = `${left}px`;
+      boxEl.style.top = `${top}px`;
+      boxEl.style.width = `${width}px`;
+      boxEl.style.height = `${height}px`;
+    };
+
+    stage.addEventListener('click', (e) => {
+      e.stopPropagation();
+    });
+
+    stage.addEventListener('pointerdown', (e) => {
+      if (state.regionSelect.submitting) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const { x, y } = getLocalPoint(e);
+      activePointerId = e.pointerId;
+      startX = x;
+      startY = y;
+      curX = x;
+      curY = y;
+      stage.querySelectorAll('.translate-region-box').forEach((el) => el.remove());
+      boxEl = document.createElement('div');
+      boxEl.className = 'translate-region-box';
+      stage.appendChild(boxEl);
+      updateBoxRect();
+      try {
+        stage.setPointerCapture?.(e.pointerId);
+      } catch {
+        // ignore
+      }
+    });
+
+    stage.addEventListener('pointermove', (e) => {
+      if (activePointerId === null || e.pointerId !== activePointerId) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const { x, y } = getLocalPoint(e);
+      curX = x;
+      curY = y;
+      updateBoxRect();
+    });
+
+    const finishDrag = (e, cancelled) => {
+      if (activePointerId === null || e.pointerId !== activePointerId) return;
+      e.preventDefault();
+      e.stopPropagation();
+      try {
+        if (stage.hasPointerCapture?.(e.pointerId)) {
+          stage.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // ignore
+      }
+      const { x, y, rect } = getLocalPoint(e);
+      curX = x;
+      curY = y;
+      activePointerId = null;
+
+      if (cancelled || rect.width <= 0 || rect.height <= 0) {
+        boxEl?.remove();
+        boxEl = null;
+        return;
+      }
+
+      const left = Math.min(startX, curX);
+      const right = Math.max(startX, curX);
+      const top = Math.min(startY, curY);
+      const bottom = Math.max(startY, curY);
+      const widthRatio = (right - left) / rect.width;
+      const heightRatio = (bottom - top) / rect.height;
+
+      // 忽略过小选框（宽或高 < 2%）防误触
+      if (widthRatio < 0.02 || heightRatio < 0.02) {
+        boxEl?.remove();
+        boxEl = null;
+        return;
+      }
+
+      updateBoxRect();
+      const ymin = Math.max(0, Math.min(999, Math.round((top / rect.height) * 1000)));
+      const xmin = Math.max(0, Math.min(999, Math.round((left / rect.width) * 1000)));
+      const ymax = Math.max(ymin + 1, Math.min(1000, Math.round((bottom / rect.height) * 1000)));
+      const xmax = Math.max(xmin + 1, Math.min(1000, Math.round((right / rect.width) * 1000)));
+      const submittedBox = boxEl;
+      boxEl = null;
+      submitRegionTranslate(pageIndex, [ymin, xmin, ymax, xmax], submittedBox);
+    };
+
+    stage.addEventListener('pointerup', (e) => finishDrag(e, false));
+    stage.addEventListener('pointercancel', (e) => finishDrag(e, true));
+
+    frameEl.appendChild(stage);
+  }
+
+  ensureRootDelegation();
 
   function notifyDrawerProgress() {
     if (typeof state.drawerUpdater === 'function') {
@@ -468,6 +760,9 @@ export function createTranslateController(ctx) {
     if (nextMode === 'original') {
       state.selected = null;
       state.editing = false;
+      state.regionSelect.active = false;
+      state.regionSelect.submitting = false;
+      state.regionSelect.targetPage = -1;
       clearBilingualCard();
     }
     bridge.haptic('light');
@@ -1214,8 +1509,12 @@ export function createTranslateController(ctx) {
     }
     frameEl.querySelector('.translate-overlay-layer')?.remove();
     frameEl.querySelector('.translate-page-loading-badge')?.remove();
+    frameEl.querySelector('.translate-region-stage')?.remove();
 
-    if (state.destroyed || state.mode === 'original') return;
+    if (state.destroyed) return;
+    ensureRootDelegation();
+    const isRegionActive = state.regionSelect.active;
+    if (state.mode === 'original' && !isRegionActive) return;
     const result = state.cache.get(pageIndex);
     if (!result || !Array.isArray(result.bubbles) || result.bubbles.length === 0) {
       // 单页翻译进行中：仅在右上角呈现克制呼吸角标，绝不遮挡或闪烁原图
@@ -1225,6 +1524,9 @@ export function createTranslateController(ctx) {
         badge.setAttribute('aria-hidden', 'true');
         badge.innerHTML = '<span class="translate-pulse-dot"></span><span>翻译中</span>';
         frameEl.appendChild(badge);
+      }
+      if (isRegionActive) {
+        mountRegionSelectStage(frameEl, pageIndex);
       }
       return;
     }
@@ -1339,6 +1641,9 @@ export function createTranslateController(ctx) {
     });
 
     frameEl.appendChild(layer);
+    if (isRegionActive) {
+      mountRegionSelectStage(frameEl, pageIndex);
+    }
 
     if (bubbleEntries.length > 0) {
       const refitAll = () => {
@@ -1372,11 +1677,13 @@ export function createTranslateController(ctx) {
   }
 
   function renderModePillHtml() {
+    ensureRootDelegation();
     const items = [
       { id: 'original', label: '原图' },
       { id: 'translated', label: '译文' },
       { id: 'bilingual', label: '双语' },
     ];
+    const regionActive = state.regionSelect.active;
     return `
       <div class="translate-mode-pill" role="tablist" aria-label="翻译显示模式">
         ${items.map((it) => `
@@ -1388,11 +1695,36 @@ export function createTranslateController(ctx) {
             ${it.label}
           </button>
         `).join('')}
+        <span class="translate-mode-divider" aria-hidden="true"></span>
+        <button type="button"
+                class="translate-mode-btn translate-region-btn ${regionActive ? 'active is-region-active' : ''}"
+                data-tr-region-toggle
+                aria-pressed="${regionActive}"
+                aria-label="${regionActive ? '退出框选补译' : '框选补译'}"
+                title="${regionActive ? '退出框选补译' : '框选漏译区域精准补译'}">
+          ${iconHtml('crop', 'icon-sm')}<span class="translate-region-btn-label">框选补译</span>
+        </button>
       </div>
     `;
   }
 
   function renderStatusPillHtml() {
+    if (state.regionSelect.submitting) {
+      return `
+        <div class="translate-status-pill is-loading" role="status" aria-live="polite">
+          <span class="translate-pulse-dot" aria-hidden="true"></span>
+          <span>正在精准补译所选区域…</span>
+        </div>
+      `;
+    }
+    if (state.regionSelect.active) {
+      return `
+        <button type="button" class="translate-status-pill is-region-tip" data-tr-region-cancel>
+          ${iconHtml('crop', 'icon-sm')}
+          <span>拖动框选漏译区域 · 点击取消</span>
+        </button>
+      `;
+    }
     if (state.mode === 'original') return '';
     const visible = ctx.getVisiblePages?.() || [];
     if (!visible.length) return '';
@@ -1543,7 +1875,10 @@ export function createTranslateController(ctx) {
           <div class="pop-row" style="flex-wrap:wrap;">
             <span class="pop-label">本页翻译操作（第 ${currentPage + 1} / ${total || '?'} 页）</span>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button type="button" class="btn btn-primary btn-sm" id="tr-force-retranslate">
+              <button type="button" class="btn btn-secondary btn-sm tr-drawer-action-btn" id="tr-region-select-btn">
+                ${iconHtml('crop', 'icon-sm')}<span>框选补译</span>
+              </button>
+              <button type="button" class="btn btn-primary btn-sm tr-drawer-action-btn" id="tr-force-retranslate">
                 ${iconHtml('refresh', 'icon-sm')}<span>单页强制重译</span>
               </button>
             </div>
@@ -1686,6 +2021,10 @@ export function createTranslateController(ctx) {
             }
           });
         });
+        panel.querySelector('#tr-region-select-btn')?.addEventListener('click', () => {
+          close();
+          enterRegionSelectMode();
+        });
         panel.querySelector('#tr-force-retranslate')?.addEventListener('click', () => {
           if (state.mode === 'original') state.mode = 'translated';
           close();
@@ -1715,6 +2054,18 @@ export function createTranslateController(ctx) {
   function destroy() {
     state.destroyed = true;
     state.drawerUpdater = null;
+    state.regionSelect.active = false;
+    state.regionSelect.submitting = false;
+    state.regionSelect.targetPage = -1;
+    if (boundRoot && rootClickHandler) {
+      boundRoot.removeEventListener('click', rootClickHandler, true);
+    }
+    boundRoot = null;
+    rootClickHandler = null;
+    if (windowKeydownHandler && typeof window !== 'undefined') {
+      window.removeEventListener('keydown', windowKeydownHandler);
+    }
+    windowKeydownHandler = null;
     state.batchPrefetch.runId += 1;
     state.batchPrefetch.status = 'cancelled';
     state.batchPrefetch.queue = [];
@@ -1739,6 +2090,8 @@ export function createTranslateController(ctx) {
     renderStatusPillHtml,
     renderBilingualCard,
     openTranslateDrawer,
+    enterRegionSelectMode,
+    exitRegionSelectMode,
     handleSseDone,
     handleSseFailed,
     destroy,

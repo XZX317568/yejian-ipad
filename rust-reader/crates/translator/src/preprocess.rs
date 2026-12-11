@@ -60,6 +60,157 @@ pub struct PreparedPage {
     pub sampling_rgb: Option<RgbImage>,
 }
 
+/// Result of cropping and encoding a user-selected sub-region of a manga page.
+#[derive(Debug, Clone)]
+pub struct PreparedRegion {
+    pub orig_width: u32,
+    pub orig_height: u32,
+    /// Actual crop rectangle in original image pixel coordinates `(x, y, w, h)`.
+    pub crop_x: u32,
+    pub crop_y: u32,
+    pub crop_w: u32,
+    pub crop_h: u32,
+    /// Encoded JPEG bytes of the cropped region ready for VLM inference.
+    pub jpeg_bytes: Vec<u8>,
+    /// Working RGB image in full-page coordinate space for visual border color sampling.
+    pub sampling_rgb: Option<RgbImage>,
+}
+
+/// Decodes a manga page, crops the normalized `box_2d = [ymin, xmin, ymax, xmax]` (`0..=1000`)
+/// region with ~4% safety context padding (clamped to image bounds), scales if needed, and
+/// encodes the cropped region as JPEG.
+pub fn prepare_region_image(
+    page_bytes: &[u8],
+    box_2d: [u16; 4],
+    max_image_edge: u32,
+) -> Result<PreparedRegion> {
+    if page_bytes.is_empty() {
+        bail!("page image bytes are empty");
+    }
+
+    let (orig_w, orig_h) = ImageReader::new(Cursor::new(page_bytes))
+        .with_guessed_format()
+        .context("guess manga page image format")?
+        .into_dimensions()
+        .context("read manga page image dimensions")?;
+
+    if orig_w == 0 || orig_h == 0 {
+        bail!("manga page image has zero dimension ({orig_w}x{orig_h})");
+    }
+    let total_pixels = u64::from(orig_w) * u64::from(orig_h);
+    if total_pixels > MAX_IMAGE_PIXELS {
+        bail!(
+            "manga page image is {orig_w}x{orig_h} ({total_pixels} px), exceeding {MAX_IMAGE_PIXELS} px safety limit"
+        );
+    }
+
+    let [ymin, xmin, ymax, xmax] = box_2d;
+    if ymax <= ymin || xmax <= xmin || ymax > 1000 || xmax > 1000 {
+        bail!("invalid region box_2d: {box_2d:?}");
+    }
+
+    let decoded = ImageReader::new(Cursor::new(page_bytes))
+        .with_guessed_format()
+        .context("guess manga page image format")?
+        .decode()
+        .context("decode manga page image")?;
+
+    let raw_x0 = (f64::from(xmin) / 1000.0) * f64::from(orig_w);
+    let raw_y0 = (f64::from(ymin) / 1000.0) * f64::from(orig_h);
+    let raw_x1 = (f64::from(xmax) / 1000.0) * f64::from(orig_w);
+    let raw_y1 = (f64::from(ymax) / 1000.0) * f64::from(orig_h);
+
+    // ~4% safety context padding around the selected box, clamped inside image bounds.
+    let pad_x = ((raw_x1 - raw_x0) * 0.04).max(2.0);
+    let pad_y = ((raw_y1 - raw_y0) * 0.04).max(2.0);
+
+    let crop_x0 = (raw_x0 - pad_x).floor().clamp(0.0, f64::from(orig_w - 1)) as u32;
+    let crop_y0 = (raw_y0 - pad_y).floor().clamp(0.0, f64::from(orig_h - 1)) as u32;
+    let crop_x1 = (raw_x1 + pad_x)
+        .ceil()
+        .clamp(f64::from(crop_x0 + 1), f64::from(orig_w)) as u32;
+    let crop_y1 = (raw_y1 + pad_y)
+        .ceil()
+        .clamp(f64::from(crop_y0 + 1), f64::from(orig_h)) as u32;
+
+    let crop_w = (crop_x1 - crop_x0).max(1);
+    let crop_h = (crop_y1 - crop_y0).max(1);
+
+    let max_edge = if max_image_edge == 0 {
+        1600
+    } else {
+        max_image_edge.clamp(512, 4096)
+    };
+
+    let cropped = decoded.crop_imm(crop_x0, crop_y0, crop_w, crop_h);
+    let ready = if crop_w.max(crop_h) > max_edge {
+        cropped.resize(max_edge, max_edge, FilterType::Lanczos3)
+    } else {
+        cropped
+    };
+    let jpeg_bytes = encode_jpeg(&ready, JPEG_QUALITY)?;
+
+    let sampling_full = if orig_w.max(orig_h) > max_edge {
+        decoded.resize(max_edge, max_edge, FilterType::Lanczos3)
+    } else {
+        decoded
+    };
+    let sampling_rgb = Some(to_rgb8_on_white(&sampling_full));
+
+    Ok(PreparedRegion {
+        orig_width: orig_w,
+        orig_height: orig_h,
+        crop_x: crop_x0,
+        crop_y: crop_y0,
+        crop_w,
+        crop_h,
+        jpeg_bytes,
+        sampling_rgb,
+    })
+}
+
+/// Maps a region-local normalized `box_2d = [ymin, xmin, ymax, xmax]` (`0..=1000`)
+/// back onto the full image's `0..=1000` normalized coordinate system.
+pub fn map_region_box_to_full(
+    crop_x: u32,
+    crop_y: u32,
+    crop_w: u32,
+    crop_h: u32,
+    full_w: u32,
+    full_h: u32,
+    local_box: [u16; 4],
+) -> [u16; 4] {
+    if full_w == 0 || full_h == 0 || crop_w == 0 || crop_h == 0 {
+        let [ymin, xmin, ymax, xmax] = local_box;
+        let cy0 = ymin.min(1000);
+        let cx0 = xmin.min(1000);
+        return [cy0, cx0, ymax.min(1000).max(cy0), xmax.min(1000).max(cx0)];
+    }
+
+    let [ymin, xmin, ymax, xmax] = local_box;
+    let px_ymin = f64::from(crop_y) + (f64::from(ymin.min(1000)) / 1000.0) * f64::from(crop_h);
+    let px_xmin = f64::from(crop_x) + (f64::from(xmin.min(1000)) / 1000.0) * f64::from(crop_w);
+    let px_ymax = f64::from(crop_y) + (f64::from(ymax.min(1000)) / 1000.0) * f64::from(crop_h);
+    let px_xmax = f64::from(crop_x) + (f64::from(xmax.min(1000)) / 1000.0) * f64::from(crop_w);
+
+    let full_ymin = ((px_ymin / f64::from(full_h)) * 1000.0)
+        .round()
+        .clamp(0.0, 1000.0) as u16;
+    let full_xmin = ((px_xmin / f64::from(full_w)) * 1000.0)
+        .round()
+        .clamp(0.0, 1000.0) as u16;
+    let full_ymax = ((px_ymax / f64::from(full_h)) * 1000.0)
+        .round()
+        .clamp(0.0, 1000.0)
+        .max(f64::from(full_ymin)) as u16;
+    let full_xmax = ((px_xmax / f64::from(full_w)) * 1000.0)
+        .round()
+        .clamp(0.0, 1000.0)
+        .max(f64::from(full_xmin)) as u16;
+
+    [full_ymin, full_xmin, full_ymax, full_xmax]
+}
+
 /// A bubble mapped to full-page `0..=1000` coordinates together with slice metadata
 /// used to pick the sharpest, least-clipped candidate in overlap bands.
 #[derive(Debug, Clone)]

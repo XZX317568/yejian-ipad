@@ -2476,3 +2476,167 @@ async fn work_recap_zero_upstream_on_empty_and_accumulates_tokens_for_both_proto
         stats_after_gem.total_completion_tokens + 58
     );
 }
+
+#[tokio::test]
+async fn translate_region_crops_inverse_maps_merges_cache_and_rejects_invalid_box() {
+    let tmp = tempfile::tempdir().unwrap();
+    let svc = TranslatorService::open(tmp.path()).unwrap();
+
+    let call_idx = Arc::new(AtomicUsize::new(0));
+    let call_idx_srv = Arc::clone(&call_idx);
+
+    let mock = MockServer::start(move |req| {
+        let idx = call_idx_srv.fetch_add(1, Ordering::SeqCst);
+        async move {
+            let body = req.json_body();
+            let text_payload = body.to_string();
+            let content = if idx == 0 {
+                // Full-page translation returns 1 bubble b1
+                json!({
+                    "page_summary": "初译页面",
+                    "bubbles": [{
+                        "id": "b1",
+                        "box_2d": [100, 100, 250, 350],
+                        "kind": "dialogue",
+                        "direction": "vertical",
+                        "original": "おはよう",
+                        "translated": "早安",
+                        "bg_color": "#FFFFFF",
+                        "text_color": "#111111",
+                        "confidence": 0.95
+                    }],
+                    "new_glossary": [],
+                    "new_characters": []
+                })
+                .to_string()
+            } else {
+                // Region translation: verify prompt emphasizes handwritten/corner/missed text
+                assert!(
+                    text_payload.contains("手写注释") && text_payload.contains("局部框选精准补译模式"),
+                    "region prompt should emphasize handwritten/corner/missed text"
+                );
+                // Return a bubble located at the center of the cropped region [250, 250, 750, 750]
+                json!({
+                    "page_summary": "",
+                    "bubbles": [{
+                        "id": "tmp1",
+                        "box_2d": [250, 250, 750, 750],
+                        "kind": "sign",
+                        "direction": "horizontal",
+                        "original": "立入禁止",
+                        "translated": "禁止入内",
+                        "bg_color": "#FFFFFF",
+                        "text_color": "#111111",
+                        "confidence": 0.91
+                    }],
+                    "new_glossary": [],
+                    "new_characters": []
+                })
+                .to_string()
+            };
+
+            let resp = json!({
+                "id": format!("chatcmpl-reg-{idx}"),
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": content }
+                }],
+                "usage": {
+                    "prompt_tokens": if idx == 0 { 100 } else { 42 },
+                    "completion_tokens": if idx == 0 { 50 } else { 18 }
+                }
+            })
+            .to_string();
+            (StatusCode::OK, resp)
+        }
+    })
+    .await;
+
+    let mut cfg = TranslatorConfig::default();
+    cfg.enabled = true;
+    cfg.provider = ProviderKind::OpenAiCompatible;
+    cfg.base_url = format!("http://{}/v1", mock.addr);
+    cfg.api_key = "test-region-key".to_string();
+    cfg.model = "gpt-4o-mini".to_string();
+    cfg.skip_readable_hanzi = false;
+    svc.save_config(cfg).unwrap();
+
+    // Build a real 1000x1000 PNG image
+    let mut img = RgbImage::from_pixel(1000, 1000, Rgb([250, 250, 250]));
+    for y in 400..800 {
+        for x in 500..900 {
+            img.put_pixel(x, y, Rgb([220, 230, 240]));
+        }
+    }
+    let mut png_bytes = Vec::new();
+    DynamicImage::ImageRgb8(img)
+        .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .unwrap();
+
+    // 1. Reject invalid boxes before any upstream call
+    assert!(
+        svc.translate_region("work-reg", &png_bytes, [500, 500, 500, 800])
+            .await
+            .is_err()
+    );
+    let bad_err = svc
+        .translate_region("work-reg", &png_bytes, [600, 200, 400, 500])
+        .await
+        .unwrap_err();
+    assert!(
+        bad_err
+            .downcast_ref::<yejian_translator::CompactError>()
+            .is_some()
+    );
+    assert_eq!(mock.hit_count.load(Ordering::SeqCst), 0);
+
+    // 2. Full page translation + user manual edit on b1
+    let initial = svc
+        .translate_page("work-reg", &png_bytes, &[], false)
+        .await
+        .unwrap();
+    assert_eq!(initial.bubbles.len(), 1);
+    let edited = svc
+        .update_bubble(&initial.page_hash, "b1", "早上好（人工精校）", Some("手改"))
+        .unwrap();
+    assert!(edited.bubbles[0].user_edited);
+
+    // 3. Region translation on [400, 500, 800, 900] (400x400 px, +4% = 16px pad -> [384..816, 484..916])
+    let reg = svc
+        .translate_region("work-reg", &png_bytes, [400, 500, 800, 900])
+        .await
+        .unwrap();
+    assert_eq!(reg.page_hash, initial.page_hash);
+    assert_eq!(reg.added_bubbles.len(), 1);
+    assert_eq!(reg.total_bubbles, 2);
+    assert_eq!(reg.page.bubbles.len(), 2);
+
+    // Existing bubble & user_edited must be preserved untouched
+    let orig_b = reg.page.bubbles.iter().find(|b| b.id == "b1").unwrap();
+    assert!(orig_b.user_edited);
+    assert_eq!(orig_b.translated, "早上好（人工精校）");
+
+    // New bubble must have unique reg_* id and inverse-mapped coordinates inside [400..800, 500..900]
+    let new_b = &reg.added_bubbles[0];
+    assert!(new_b.id.starts_with("reg_"));
+    assert!(!new_b.user_edited);
+    assert_eq!(new_b.translated, "禁止入内");
+    // Crop is x=[484..916] (w=432), y=[384..816] (h=432); local [250,250,750,750] -> center ~[492, 592, 708, 808]
+    assert!((485..=505).contains(&new_b.box_2d[0]), "ymin={:?}", new_b.box_2d);
+    assert!((585..=605).contains(&new_b.box_2d[1]), "xmin={:?}", new_b.box_2d);
+    assert!((695..=715).contains(&new_b.box_2d[2]), "ymax={:?}", new_b.box_2d);
+    assert!((795..=815).contains(&new_b.box_2d[3]), "xmax={:?}", new_b.box_2d);
+
+    // 4. Verify SQLite cache persisted merged bubbles and accumulated tokens
+    let cached = svc
+        .get_cached_for_work(&initial.page_hash, Some("work-reg"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(cached.bubbles.len(), 2);
+    assert!(cached.bubbles.iter().any(|b| b.id == "b1" && b.user_edited));
+    assert!(cached.bubbles.iter().any(|b| b.id == new_b.id));
+
+    let stats = svc.stats().unwrap();
+    assert_eq!(stats.total_prompt_tokens, 100 + 42);
+    assert_eq!(stats.total_completion_tokens, 50 + 18);
+}

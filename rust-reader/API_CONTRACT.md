@@ -358,6 +358,7 @@ pub struct TranslationStats {
 - `test_connection(&self, cfg: Option<TranslatorConfig>) -> Result<serde_json::Value>`
 - `translate_page(&self, work_id: &str, page_bytes: &[u8], prev_summaries: &[String], force: bool) -> Result<PageTranslationResult>`
 - `translate_page_with_context(&self, work_id: &str, page_bytes: &[u8], prev_summaries: &[String], prev_dialogues: &[DialogueTurn], force: bool) -> Result<PageTranslationResult>`
+- `translate_region(&self, work_id: &str, page_bytes: &[u8], box_2d: [i32; 4]) -> Result<RegionTranslationResult>`（局部框选精准补译：校验 `box_2d`、按 ~4% 安全外扩裁剪、视觉识别并反算整图 `0..=1000` 坐标、合并写入 `translations.sqlite3` 保留原有气泡与 `user_edited`、真实累加 Token）
 - `get_cached(&self, page_hash: &str) -> Result<Option<PageTranslationResult>>` / `get_cached_for_work(&self, page_hash: &str, work_id: Option<&str>) -> Result<Option<PageTranslationResult>>`（按 `work_id` 隔离并优先精确匹配当前激活的 `context_hash`）
 - `update_bubble(&self, page_hash: &str, bubble_id: &str, translated: &str, notes: Option<&str>) -> Result<PageTranslationResult>`
 - `patch_bubble(&self, page_hash: &str, bubble_id: &str, patch: BubblePatch) -> Result<PageTranslationResult>` / `patch_bubble_for_work(&self, page_hash: &str, bubble_id: &str, patch: BubblePatch, work_id: Option<&str>) -> Result<PageTranslationResult>`（按 `work_id` 隔离并优先写入当前激活的 `context_hash` 缓存行；命中迁移遗留的 `work_id = ''` 旧行时写时复制为目标 `work_id` 独立行且保持旧行只读；单调推进 `created_at` 防同毫秒并列抢占）
@@ -419,6 +420,7 @@ pub struct TranslationStats {
    - `GET /api/translate/config`（API Key 脱敏返 `api_key_masked` + `has_api_key`，含 `style_preset` / `auto_compact_overflow` / `skip_readable_hanzi` / `smart_sfx_style`）/ `PUT / PATCH /api/translate/config`
    - `POST /api/translate/test`
    - `POST /api/translate/page` → `{ work_id, book_id?, page_index?, source_id?, image_url?, headers?, prev_summaries?, prev_dialogues?, force? }` → `PageTranslationResult`
+   - `POST /api/translate/region` → `{ book_id, page_idx, work_id?, box_2d: [ymin, xmin, ymax, xmax] }` → `{ page_hash, added_bubbles, total_bubbles, page }`（`box_2d` 范围 `0..=1000`，非法或 `ymax <= ymin` / `xmax <= xmin` 返 `400 invalid_region_box`；精准裁剪局部图并附约 4% 安全上下文外扩，调用当前 VLM 识别手写注释/角落小字/背景招牌/漏译对白，坐标精确反算回整图 `0..=1000`，生成唯一 `reg_<timestamp>_<i>` ID，合并写入 `translations.sqlite3` 保留该页原有气泡与 `user_edited` 标记并真实累加 Token 统计）
    - `POST /api/translate/prefetch` → `{ work_id, book_id?, current_page, total_pages?, direction?, prev_summaries?, prev_dialogues?, cancel_only? }`（正向前置预译缺省时自动从当前/上一页 SQLite 缓存补齐 `prev_summaries` 与 `prev_dialogues`）
    - `GET /api/translate/cache/:page_hash?work_id=` → `PageTranslationResult`（按 `work_id` 严格隔离不同作品的同图哈希缓存，优先精确匹配当前激活 `context_hash`；省略 `work_id` 时自动回溯该页关联的 `work_id`；未命中返 `404 cache_miss`）
    - `PUT / PATCH /api/translate/bubble/:page_hash/:bubble_id` → `{ work_id?, translated?, notes?, keep_original?, render_style? }` → `PageTranslationResult`（按 `work_id` 隔离并优先命中当前激活 `context_hash` 缓存行；携带非空 `work_id` 或可从同页具名行回溯归属且命中迁移遗留 `work_id = ''` 行时执行写时复制（CoW）隔离归属并保持旧行只读，若仅存在旧库 `work_id = ''` 行且外部旧客户端省略 `work_id` 则走兼容原地更新，官方前端均携带 `work_id`；人工精校跨上下文继承同样严格按 `work_id` 隔离；纯 `keep_original` 切换无损备份/还原原智能样式且不改 `user_edited`；实时同步 `recent_dialogues` 并单调推进 `created_at`）

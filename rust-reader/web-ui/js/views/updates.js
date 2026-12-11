@@ -15,6 +15,8 @@ import {
 } from '../state.js';
 
 let isChecking = false;
+let isAuditingHealth = false;
+let healthAuditReport = null;
 
 export async function refreshUpdatesData() {
   const res = await api.getUpdates({ silent: true });
@@ -22,11 +24,261 @@ export async function refreshUpdatesData() {
   return store.updates;
 }
 
+function isChallengeIssue(health, lastError) {
+  return (
+    health === 'challenge_required' ||
+    /cloudflare|verify|captcha|challenge|403|盾|挑战|验证/i.test(String(lastError || ''))
+  );
+}
+
+function isFaultIssue(health, lastError) {
+  return (
+    health === 'offline' ||
+    health === 'broken' ||
+    health === 'degraded' ||
+    Boolean(String(lastError || '').trim())
+  );
+}
+
+async function fetchInstalledSources() {
+  const fetcher = typeof api.listSources === 'function' ? api.listSources : api.getSources;
+  if (typeof fetcher !== 'function') return Array.isArray(store.sources) ? store.sources : [];
+  const res = await fetcher.call(api, { silent: true });
+  const list = Array.isArray(res?.sources) ? res.sources : (Array.isArray(res) ? res : []);
+  store.sources = list;
+  return list;
+}
+
+async function runSourceHealthAudit() {
+  const [sources, updates] = await Promise.all([
+    fetchInstalledSources().catch(() => (Array.isArray(store.sources) ? store.sources : [])),
+    (store.updates.length ? Promise.resolve(store.updates) : refreshUpdatesData().catch(() => store.updates)),
+  ]);
+
+  const sourceMap = new Map();
+  for (const s of sources) {
+    if (!s || !s.id) continue;
+    sourceMap.set(s.id, {
+      sourceId: s.id,
+      sourceName: s.name || s.id,
+      health: s.health || 'healthy',
+      lastError: s.last_error || '',
+      actionUrl: s.action_url || s.base_url || '',
+      affectedWorks: [],
+    });
+  }
+
+  for (const g of updates) {
+    const sid = g?.source_id;
+    if (!sid) continue;
+    if (!sourceMap.has(sid)) {
+      sourceMap.set(sid, {
+        sourceId: sid,
+        sourceName: g.source_name || sid,
+        health: g.health || 'healthy',
+        lastError: g.last_error || '',
+        actionUrl: g.action_url || '',
+        affectedWorks: [],
+      });
+    }
+    const entry = sourceMap.get(sid);
+    if (g.health && g.health !== 'healthy') {
+      entry.health = g.health;
+    }
+    if (g.last_error && !entry.lastError) {
+      entry.lastError = g.last_error;
+    }
+    if (g.action_url && !entry.actionUrl) {
+      entry.actionUrl = g.action_url;
+    }
+    if (g.title) {
+      const exists = entry.affectedWorks.some((w) => w.title === g.title);
+      if (!exists) {
+        entry.affectedWorks.push({
+          title: g.title,
+          bookId: g.book_id || '',
+        });
+      }
+    }
+  }
+
+  let healthyCount = 0;
+  let challengeCount = 0;
+  let faultCount = 0;
+  const issues = [];
+
+  for (const item of sourceMap.values()) {
+    const challenge = isChallengeIssue(item.health, item.lastError);
+    const fault = !challenge && isFaultIssue(item.health, item.lastError);
+    if (challenge) {
+      challengeCount += 1;
+      issues.push({
+        ...item,
+        kind: 'challenge',
+        message: item.lastError || '该漫画源触发了站点验证/过盾，请先完成网页验证。',
+      });
+    } else if (fault) {
+      faultCount += 1;
+      issues.push({
+        ...item,
+        kind: 'fault',
+        message: item.lastError || '该漫画源连接超时或暂不可用，建议一键搜索替代源无损换源。',
+      });
+    } else {
+      healthyCount += 1;
+    }
+  }
+
+  issues.sort((a, b) => {
+    if (a.kind !== b.kind) return a.kind === 'challenge' ? -1 : 1;
+    return a.sourceName.localeCompare(b.sourceName);
+  });
+
+  healthAuditReport = {
+    checkedAt: new Date().toISOString(),
+    totalSources: sourceMap.size,
+    healthyCount,
+    challengeCount,
+    faultCount,
+    issues,
+  };
+  return healthAuditReport;
+}
+
+function jumpToAlternativeSearch(title) {
+  const cleanTitle = String(title || '').trim();
+  if (!cleanTitle) {
+    navigate('discover');
+    return;
+  }
+  navigate('discover', { query: cleanTitle });
+  let attempts = 0;
+  const tryTrigger = () => {
+    attempts += 1;
+    const leaveBtn = document.querySelector('[data-action="leave-source"]');
+    const input = document.getElementById('global-search-input');
+    if (!input && leaveBtn) {
+      leaveBtn.click();
+    }
+    if (input) {
+      input.value = cleanTitle;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      const searchBtn = document.querySelector('[data-action="run-global-search"]');
+      if (searchBtn) {
+        searchBtn.click();
+      } else {
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      }
+      return;
+    }
+    if (attempts < 20) {
+      setTimeout(tryTrigger, 60);
+    }
+  };
+  setTimeout(tryTrigger, 60);
+}
+
+function renderHealthAuditCard() {
+  if (!healthAuditReport) return '';
+  const { checkedAt, totalSources, healthyCount, challengeCount, faultCount, issues } = healthAuditReport;
+
+  return `
+    <section class="health-audit-card" aria-label="源健康体检摘要">
+      <div class="health-audit-head">
+        <div class="health-audit-title-wrap">
+          <div class="health-audit-title">
+            ${iconHtml('shield-alert', 'icon-sm')}
+            <span>源健康体检摘要</span>
+          </div>
+          <div class="health-audit-sub">
+            共检查 ${totalSources} 个源 · ${esc(formatRelativeTime(checkedAt) || '刚刚')}
+          </div>
+        </div>
+        <div class="health-audit-head-actions">
+          <button type="button" class="btn btn-secondary btn-sm" data-action="run-health-audit" ${isAuditingHealth ? 'disabled' : ''}>
+            ${isAuditingHealth ? '<span class="spinner"></span>' : iconHtml('refresh', 'icon-sm')}
+            <span>重新体检</span>
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="dismiss-health-audit" aria-label="收起体检摘要">
+            ${iconHtml('close', 'icon-sm')}
+            <span>收起</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="health-audit-metrics">
+        <div class="health-metric is-healthy">
+          <div class="health-metric-value">${healthyCount}</div>
+          <div class="health-metric-label">正常源</div>
+        </div>
+        <div class="health-metric is-challenge">
+          <div class="health-metric-value">${challengeCount}</div>
+          <div class="health-metric-label">需过盾源</div>
+        </div>
+        <div class="health-metric is-fault">
+          <div class="health-metric-value">${faultCount}</div>
+          <div class="health-metric-label">故障源</div>
+        </div>
+      </div>
+
+      ${issues.length === 0 ? `
+        <div class="health-audit-ok">
+          ${iconHtml('check-circle', 'icon-sm')}
+          <span>${totalSources > 0 ? '所有已安装源与在追源状态正常，无需处理。' : '当前尚未安装漫画源，可前往探索中心添加。'}</span>
+        </div>
+      ` : `
+        <div class="health-audit-issues">
+          ${issues.map((issue) => {
+            const hb = healthBadge(issue.health);
+            const firstWork = issue.affectedWorks[0] || null;
+            const worksText = issue.affectedWorks.length
+              ? `受影响作品：${issue.affectedWorks.slice(0, 3).map((w) => w.title).join('、')}${issue.affectedWorks.length > 3 ? ` 等 ${issue.affectedWorks.length} 部` : ''}`
+              : '';
+            return `
+              <div class="health-issue-row ${issue.kind === 'fault' ? 'is-fault' : 'is-challenge'}">
+                <div class="health-issue-copy">
+                  <div class="health-issue-top">
+                    <span class="health-issue-name">${esc(issue.sourceName)}</span>
+                    <span class="badge ${hb.cls}">${esc(hb.text)}</span>
+                  </div>
+                  <p class="health-issue-msg">${esc(issue.message)}</p>
+                  ${worksText ? `<div class="health-issue-works">${esc(worksText)}</div>` : ''}
+                </div>
+                <div class="health-issue-actions">
+                  ${issue.kind === 'challenge' ? `
+                    <button type="button" class="btn btn-primary btn-sm"
+                            data-action="verify-source"
+                            data-source-id="${esc(issue.sourceId)}"
+                            data-url="${esc(issue.actionUrl)}">
+                      ${iconHtml('shield-alert', 'icon-sm')}<span>前往过盾</span>
+                    </button>
+                  ` : ''}
+                  ${firstWork ? `
+                    <button type="button" class="btn btn-secondary btn-sm"
+                            data-action="find-alternative"
+                            data-title="${esc(firstWork.title)}">
+                      ${iconHtml('swap', 'icon-sm')}<span>一键找替代源</span>
+                    </button>
+                  ` : (issue.kind === 'fault' ? `
+                    <button type="button" class="btn btn-secondary btn-sm" data-action="goto-discover">
+                      ${iconHtml('compass', 'icon-sm')}<span>前往探索中心</span>
+                    </button>
+                  ` : '')}
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      `}
+    </section>
+  `;
+}
+
 function renderDiagnosisBanner(group) {
   const badHealth = group.health && group.health !== 'healthy';
   if (!badHealth && !group.last_error) return '';
   const hb = healthBadge(group.health);
-  const isChallenge = group.health === 'challenge_required' || /cloudflare|verify|盾|挑战/i.test(group.last_error || '');
+  const isChallenge = isChallengeIssue(group.health, group.last_error);
   const isError = group.health === 'offline' || group.health === 'broken';
 
   return `
@@ -41,7 +293,14 @@ function renderDiagnosisBanner(group) {
                   data-action="verify-source"
                   data-source-id="${esc(group.source_id || '')}"
                   data-url="${esc(group.action_url || '')}">
-            ${iconHtml('shield-alert', 'icon-sm')}<span>网页验证</span>
+            ${iconHtml('shield-alert', 'icon-sm')}<span>前往过盾</span>
+          </button>
+        ` : ''}
+        ${group.title ? `
+          <button type="button" class="btn btn-secondary btn-sm"
+                  data-action="find-alternative"
+                  data-title="${esc(group.title)}">
+            ${iconHtml('swap', 'icon-sm')}<span>一键找替代源</span>
           </button>
         ` : ''}
         <button type="button" class="btn btn-secondary btn-sm" data-action="check-updates">重试</button>
@@ -74,12 +333,18 @@ export async function renderUpdatesView(container, actions, { skipFetch = false 
           </p>
         </div>
         <div class="page-actions">
+          <button type="button" class="btn btn-secondary updates-health-btn" data-action="run-health-audit" ${isAuditingHealth ? 'disabled' : ''}>
+            ${isAuditingHealth ? '<span class="spinner"></span>' : iconHtml('shield-alert', 'icon-sm')}
+            <span>${isAuditingHealth ? '正在体检…' : '源健康体检'}</span>
+          </button>
           <button type="button" class="btn btn-primary" data-action="check-updates" ${isChecking ? 'disabled' : ''}>
             ${isChecking ? '<span class="spinner"></span>' : iconHtml('refresh', 'icon-sm')}
             <span>${isChecking ? '正在检查…' : '检查更新'}</span>
           </button>
         </div>
       </header>
+
+      ${renderHealthAuditCard()}
 
       ${groups.length === 0 ? `
         <div class="empty-state">
@@ -167,6 +432,32 @@ export async function renderUpdatesView(container, actions, { skipFetch = false 
     const act = actBtn.getAttribute('data-action');
     if (act === 'goto-discover') {
       navigate('discover');
+    } else if (act === 'find-alternative') {
+      const title = actBtn.getAttribute('data-title') || '';
+      bridge.haptic('light');
+      jumpToAlternativeSearch(title);
+    } else if (act === 'dismiss-health-audit') {
+      healthAuditReport = null;
+      renderUpdatesView(container, actions, { skipFetch: true });
+    } else if (act === 'run-health-audit' && !isAuditingHealth) {
+      isAuditingHealth = true;
+      renderUpdatesView(container, actions, { skipFetch: true });
+      try {
+        const report = await runSourceHealthAudit();
+        bridge.haptic('light');
+        const problemCount = report.challengeCount + report.faultCount;
+        showToast(
+          problemCount > 0
+            ? `体检完成：${report.healthyCount} 正常，${problemCount} 项待处理`
+            : `体检完成：共 ${report.totalSources} 个源，全部正常`,
+          problemCount > 0 ? 'info' : 'success',
+        );
+      } catch {
+        showToast('源健康体检失败，请稍后重试', 'error');
+      } finally {
+        isAuditingHealth = false;
+        renderUpdatesView(container, actions, { skipFetch: true });
+      }
     } else if (act === 'verify-source') {
       actions.openWebVerifyDialog(
         {

@@ -501,6 +501,34 @@
   display: flex;
   align-items: center;
   gap: 4px;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.reader-pro-btn {
+  min-height: var(--touch-min, 44px);
+  min-width: var(--touch-min, 44px);
+  white-space: nowrap;
+}
+
+.reader-pro-btn[aria-busy="true"] {
+  opacity: 0.6;
+  pointer-events: none;
+}
+
+.reader-spread-pill {
+  border-radius: var(--r-pill);
+  border: 1px solid transparent;
+  transition: background-color var(--t-fast) var(--ease-apple),
+              border-color var(--t-fast) var(--ease-apple),
+              color var(--t-fast) var(--ease-apple);
+}
+
+.reader-spread-pill.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 /* ── Aa 阅读设置浮层（呈现四级预设继承链与生效项提示） ── */

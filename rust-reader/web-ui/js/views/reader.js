@@ -160,14 +160,18 @@ function isPageLandscape(page) {
   return w > 0 && h > 0 && w > h * 1.08;
 }
 
+function isDoubleSpreadActive(prefs) {
+  return prefs.direction !== 'webtoon'
+    && (prefs.spread === 'double' || (prefs.spread === 'auto' && isLandscapeWide()));
+}
+
 /**
  * 根据单/双页设置、spreadOffset 与智能跨页检测，将 0..N-1 划分为精确的展示分组
  */
 function buildSpreads(pages, prefs) {
   const n = pages.length;
   if (n === 0) return [];
-  const wantDouble = prefs.direction !== 'webtoon'
-    && (prefs.spread === 'double' || (prefs.spread === 'auto' && isLandscapeWide()));
+  const wantDouble = isDoubleSpreadActive(prefs);
 
   if (!wantDouble) {
     return pages.map((_, idx) => [idx]);
@@ -530,6 +534,12 @@ function mountReaderShell(session, root) {
               ${iconHtml('bookmark', 'icon-sm')}<span>书签</span>
             </button>
           ` : ''}
+          <button type="button" class="btn btn-ghost btn-sm reader-pro-btn" data-rd="save-page" title="保存当前页原图" aria-label="保存当前页原图">
+            ${iconHtml('download', 'icon-sm')}<span>存图</span>
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm reader-pro-btn reader-spread-pill" id="reader-spread-offset-btn" data-rd="spread-offset" title="切换双页跨页对齐偏移" aria-label="切换双页跨页对齐" aria-pressed="${session.prefs.spread_offset ? 'true' : 'false'}" hidden>
+            ${iconHtml('page-spread', 'icon-sm')}<span>跨页对齐</span>
+          </button>
           <button type="button" class="btn btn-ghost btn-sm" data-rd="night-toggle" title="临时夜读（不覆盖日间主题）">
             ${iconHtml(store.appSettings.night_override ? 'sun' : 'moon', 'icon-sm')}
             <span id="reader-night-label">${store.appSettings.night_override ? '退夜读' : '夜读'}</span>
@@ -564,6 +574,14 @@ function mountReaderShell(session, root) {
   });
   root.querySelector('[data-rd="thumbs"]')?.addEventListener('click', () => openThumbsDrawer(session, root));
   root.querySelector('[data-rd="bookmarks"]')?.addEventListener('click', () => openBookmarksDrawer(session, root));
+  root.querySelector('[data-rd="save-page"]')?.addEventListener('click', () => saveCurrentPageImage(session, root));
+  root.querySelector('[data-rd="spread-offset"]')?.addEventListener('click', async () => {
+    if (!isDoubleSpreadActive(session.prefs)) return;
+    const nextOffset = session.prefs.spread_offset ? 0 : 1;
+    bridge.haptic('light');
+    await savePrefPatch(session, root, { spread_offset: nextOffset }, { rerenderStage: true });
+    showToast(nextOffset ? '跨页对齐：首页单页偏移' : '跨页对齐：标准双页配对', 'info', 1600);
+  });
   root.querySelector('[data-rd="night-toggle"]')?.addEventListener('click', async () => {
     await updateAppSettings({ night_override: !store.appSettings.night_override });
     const btn = root.querySelector('[data-rd="night-toggle"]');
@@ -652,8 +670,88 @@ function updateHud(session) {
     }
   }
 
+  // 更新双页「跨页对齐」快捷胶囊显隐与激活状态
+  const spreadBtn = root.querySelector('#reader-spread-offset-btn');
+  if (spreadBtn) {
+    const doubleActive = isDoubleSpreadActive(session.prefs);
+    spreadBtn.hidden = !doubleActive;
+    const isOffset = Boolean(session.prefs.spread_offset);
+    spreadBtn.classList.toggle('is-active', doubleActive && isOffset);
+    spreadBtn.setAttribute('aria-pressed', isOffset ? 'true' : 'false');
+  }
+
   // 章节末页「下一话无缝续读」轻提示
   updateNextChapterPrompt(session, root);
+}
+
+function sanitizeFilenamePart(raw) {
+  const cleaned = String(raw || '')
+    .replace(/[\\/:*?"<>|\x00-\x1f]+/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return (cleaned || '页间').slice(0, 60);
+}
+
+function triggerAnchorDownload(href, filename, { openNewTab = false } = {}) {
+  const link = document.createElement('a');
+  link.href = href;
+  link.download = filename;
+  link.rel = 'noopener';
+  if (openNewTab) link.target = '_blank';
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+}
+
+async function saveCurrentPageImage(session, root) {
+  if (!session || session.destroyed || session.isSavingPage || !session.pages.length) return;
+  const pageIdx = clamp(session.currentPage, 0, session.pages.length - 1);
+  const page = session.pages[pageIdx];
+  const imgUrl = page?.url;
+  if (!imgUrl) {
+    showToast('当前页暂无可保存的原图', 'error', 1800);
+    return;
+  }
+
+  const filename = `${sanitizeFilenamePart(session.title)}-P${pageIdx + 1}.jpg`;
+  const btn = root?.querySelector('[data-rd="save-page"]');
+  session.isSavingPage = true;
+  if (btn) btn.setAttribute('aria-busy', 'true');
+
+  try {
+    if (imgUrl.startsWith('data:')) {
+      triggerAnchorDownload(imgUrl, filename);
+      bridge.haptic('light');
+      showToast(`已保存 ${filename}`, 'success', 2000);
+      return;
+    }
+
+    const res = await fetch(imgUrl, { credentials: 'same-origin' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const blob = await res.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    try {
+      triggerAnchorDownload(objectUrl, filename);
+    } finally {
+      setTimeout(() => {
+        try { URL.revokeObjectURL(objectUrl); } catch { /* ignore */ }
+      }, 1500);
+    }
+    bridge.haptic('light');
+    showToast(`已保存 ${filename}`, 'success', 2000);
+  } catch {
+    try {
+      triggerAnchorDownload(imgUrl, filename, { openNewTab: true });
+      bridge.haptic('light');
+      showToast(`已尝试下载 ${filename}`, 'info', 2000);
+    } catch {
+      showToast('保存当前页原图失败，请稍后重试', 'error', 2200);
+    }
+  } finally {
+    session.isSavingPage = false;
+    if (btn) btn.removeAttribute('aria-busy');
+  }
 }
 
 function getNextChapter(session) {

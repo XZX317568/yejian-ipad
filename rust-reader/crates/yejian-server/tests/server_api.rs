@@ -3724,3 +3724,148 @@ async fn translate_recap_endpoint_handles_empty_validation_and_both_protocols() 
     let _ = mock_stop.send(());
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn api_translate_region_validates_box_crops_and_merges_cache() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ui_dir = tmp.path().join("ui");
+    std::fs::create_dir_all(&ui_dir).unwrap();
+
+    let mock_hits = Arc::new(AtomicUsize::new(0));
+    let mock_hits_srv = Arc::clone(&mock_hits);
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let (mock_stop, mut mock_stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut mock_stop_rx => break,
+                accepted = mock_listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
+                    let hits = Arc::clone(&mock_hits_srv);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |_req: http::Request<hyper::body::Incoming>| {
+                            let hits = Arc::clone(&hits);
+                            async move {
+                                let idx = hits.fetch_add(1, Ordering::SeqCst);
+                                let content = json!({
+                                    "page_summary": "",
+                                    "bubbles": [{
+                                        "id": format!("m{idx}"),
+                                        "box_2d": [200, 200, 800, 800],
+                                        "kind": "sign",
+                                        "direction": "horizontal",
+                                        "original": "注意",
+                                        "translated": "小心台阶",
+                                        "bg_color": "#FFFFFF",
+                                        "text_color": "#111111",
+                                        "confidence": 0.92
+                                    }],
+                                    "new_glossary": [],
+                                    "new_characters": []
+                                })
+                                .to_string();
+                                let resp = json!({
+                                    "id": "chatcmpl-region-http",
+                                    "choices": [{
+                                        "index": 0,
+                                        "message": { "role": "assistant", "content": content }
+                                    }],
+                                    "usage": { "prompt_tokens": 33, "completion_tokens": 17 }
+                                })
+                                .to_string();
+                                Ok::<_, std::convert::Infallible>(
+                                    http::Response::builder()
+                                        .status(http::StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(Bytes::from(resp)))
+                                        .unwrap(),
+                                )
+                            }
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new().serve_connection(io, svc).await;
+                    });
+                }
+            }
+        }
+    });
+
+    let server = start_test_server(tmp.path().join("data"), ui_dir, true).await;
+    let base = format!("http://{}", server.addr);
+    let client = reqwest::Client::new();
+
+    // Fetch seeded demo book_id
+    let (st, lib) = get_json(&client, &format!("{base}/api/library"), &server.token).await;
+    assert_eq!(st, StatusCode::OK);
+    let book_id = lib["books"][0]["id"].as_str().unwrap().to_string();
+
+    // Configure translator to point at mock OpenAI-compatible server
+    let (st, _) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/config"),
+        &server.token,
+        &json!({
+            "enabled": true,
+            "provider": "open_ai_compatible",
+            "base_url": format!("http://{mock_addr}/v1"),
+            "api_key": "mock-key",
+            "model": "gpt-4o-mini",
+            "skip_readable_hanzi": false
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 1. Invalid box_2d (ymax <= ymin) -> 400 invalid_region_box
+    let (st, err_body) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/region"),
+        &server.token,
+        &json!({
+            "book_id": book_id,
+            "page_idx": 0,
+            "box_2d": [500, 100, 500, 400]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err_body["code"], "invalid_region_box");
+    assert_eq!(mock_hits.load(Ordering::SeqCst), 0);
+
+    // 2. Valid region translation -> 200 with added_bubbles & total_bubbles
+    let (st, reg_body) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/region"),
+        &server.token,
+        &json!({
+            "book_id": book_id,
+            "page_idx": 0,
+            "work_id": book_id,
+            "box_2d": [100, 200, 500, 600]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(reg_body["added_bubbles"].as_array().unwrap().len(), 1);
+    assert_eq!(reg_body["total_bubbles"], 1);
+    assert_eq!(reg_body["added_bubbles"][0]["translated"], "小心台阶");
+    assert!(reg_body["added_bubbles"][0]["id"].as_str().unwrap().starts_with("reg_"));
+    assert_eq!(mock_hits.load(Ordering::SeqCst), 1);
+
+    // 3. Verify token stats accumulated
+    let (st, stats) = get_json(&client, &format!("{base}/api/translate/stats"), &server.token).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(stats["total_prompt_tokens"], 33);
+    assert_eq!(stats["total_completion_tokens"], 17);
+
+    let _ = mock_stop.send(());
+    server.shutdown().await;
+}

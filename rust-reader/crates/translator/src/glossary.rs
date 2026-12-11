@@ -550,6 +550,30 @@ pub fn build_translation_prompts_with_context(
     }
 }
 
+/// Builds a specialized multimodal prompt for translating a user-cropped sub-region of a manga page.
+/// Emphasizes handwritten annotations, tiny corner captions, background signs, SFX, and missed dialogue.
+pub fn build_region_translation_prompts(
+    cfg: &TranslatorConfig,
+    glossary: &[GlossaryEntry],
+    characters: &[CharacterProfile],
+) -> PromptBundle {
+    let mut bundle = build_translation_prompts_with_context(cfg, glossary, characters, &[], &[], None);
+    bundle.system_prompt.push_str(
+        "\n\n【局部框选精准补译模式】\n\
+         当前图片是用户在漫画页面上手动画框裁剪出来的局部特写区域，用于补充整页翻译可能遗漏的细节。\n\
+         请重点且仔细识别以下内容：\n\
+         1. 手写注释、吐槽小字、气泡外浮字与角落细小文字；\n\
+         2. 背景招牌、告示、书信、屏幕文字与拟声词/拟态词（SFX）；\n\
+         3. 任何此前被漏译的对白或旁白。\n\
+         所有返回的 `box_2d` 必须严格相对于当前这张局部裁剪图的 `0..=1000` 归一化坐标系（[ymin, xmin, ymax, xmax]）。\n\
+         如果区域内确实没有任何可读文字，返回空 `bubbles: []`。",
+    );
+    bundle.user_prompt.push_str(
+        "\n\n【特别提醒】请专注于当前局部特写裁剪图内的所有文字（尤其是手写注释、角落小字、背景招牌或漏译对白），按上述 JSON 格式精准输出。",
+    );
+    bundle
+}
+
 /// Builds a lightweight text-only prompt to condense overflowing manga bubble translations
 /// without re-uploading any image bytes.
 pub fn build_compact_retranslate_prompts(

@@ -355,6 +355,9 @@ export const api = {
   translatePage(payload, opts) {
     return request('POST', '/api/translate/page', { body: payload, silent: true, ...opts });
   },
+  translateRegion(payload, opts) {
+    return request('POST', '/api/translate/region', { body: payload, silent: true, ...opts });
+  },
   prefetchTranslate(payload, opts) {
     return request('POST', '/api/translate/prefetch', { body: payload, silent: true, ...opts });
   },

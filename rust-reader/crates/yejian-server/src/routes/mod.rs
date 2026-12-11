@@ -317,6 +317,9 @@ async fn dispatch_api(
         ["api", "translate", "page"] if method == Method::POST => {
             translate::handle_translate_page(state, req).await
         }
+        ["api", "translate", "region"] if method == Method::POST => {
+            translate::handle_translate_region(state, req).await
+        }
         ["api", "translate", "compact"] if method == Method::POST => {
             translate::handle_compact_bubbles(state, req).await
         }

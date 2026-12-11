@@ -62,6 +62,11 @@
   - **单手触控热区自定义 + 外设全快捷键（`reader-controls`）**：新建 `reader-controls.js`，支持 3 套触控热区预设（标准 / 单手右手 / 单手左手）与 1.6 秒轻透热区可视化预览、外接键盘/蓝牙翻页器全快捷键（`?` 唤起速查弹窗）及 15 秒阅读心流计时上报。
   - **本地系列自动合集 + Apple Books 级阅读心流统计（`library-flow`）**：新建 `library-flow.js`，支持书库一键切换「系列合集」（自动识别同系列多卷归组与卷册展开）及顶部「今日阅读」轻徽章（SVG 每日目标进度环 + 7 日柱状图 + 可调目标）。
   - **独立证伪证据（`falsifier`，裁决 `PASS`，0 P0 / 0 P1 / 0 P2）**：18/18 JS `node --check` 0 失败；全量离线 Rust 单测 **187 passed / 0 failed / 3 ignored**（EXIT=0）；`yejian-desktop` 重建 EXIT=0；Chrome CDP 三套 iPad 视口（`820×1180` / `1180×820` / `375×1180`）全视图 0 水平溢出、0 `console.error`、0 `pageerror`、0 失败 HTTP 请求，系列自动合集、心流统计弹窗、防剧透 AI 前情提要（无数据 0 上游调用 + 有缓存 Mock 渲染与 XSS 拦截 `xssTriggered=false`）及阅读器单手热区预览全通。报告：`C:\Users\28198\.gemini\antigravity\brain\6e0e8b64-7dd0-4f43-b91a-09f7bde804ba\scratch\falsifier-v64\REPORT.md`。
+- ✅ **v6.5 · AI 局部框选补译、追更源一键体检与阅读器 Pro 快捷栏（2026-12-11，Swarm 四路并行 + 独立证伪两轮闭环 `PASS`）**
+  - **AI 局部框选精准补译（`ai-region-be` + `ai-region-ui`）**：新增 `POST /api/translate/region`（归一化 `0..=1000` 校验、~4% 安全外扩精准裁剪、Gemini/OpenAI 视觉局部翻译、整图坐标反算、保留原有气泡与 `user_edited` 的缓存合并与真实 Token 累加）；前端新增顶部/抽屉「框选补译」开关与 Pointer Events 拖拽虚线选框（首轮证伪检出顶栏冒泡拦截 P1-1，已改为 `capture: true` 捕获监听并复验全通）。
+  - **追更源一键健康体检与智能换源推荐（`updates-health`）**：追更页新增「源健康体检」按钮与健康摘要卡（正常/需过盾/故障源统计），故障源直达「一键找替代源」并预填书名触发全局并发搜索。
+  - **阅读器 Pro 快捷栏（`reader-pro`）**：底部 HUD 新增「保存当前页」原图导出按钮（>=44px）与双页模式「跨页对齐」（`spread_offset` 0/1）一键快捷胶囊。
+  - **独立证伪证据（`falsifier`，复验裁决 `PASS`，0 P0 / 0 P1 / 0 P2）**：18/18 JS `node --check` 0 失败；全量离线 Rust 单测 **189 passed / 0 failed / 3 ignored**（EXIT=0）；`yejian-desktop` 重建 EXIT=0；Chrome CDP 三套 iPad 视口（`820×1180` / `1180×820` / `375×1180`）全视图 0 水平溢出、0 `console.error`、0 `pageerror`、0 失败请求，追更体检、Pro 快捷栏与修复后的框选补译入口全部复验通过。报告：`C:\Users\28198\.gemini\antigravity\brain\6e0e8b64-7dd0-4f43-b91a-09f7bde804ba\scratch\falsifier-v65\REPORT.md`。
 - ⏳ **待核实 / 待用户授权项**
   - **待核实**：GitHub Actions `ipad-sim.yml` iPad 模拟器真跑 `YejianUITests/IPadRotationTests.swift`，以及 **iPad Air 5 真机**安装/触控手势/原生分享与文件选择面板实测。macOS 真机目标编译链接已由下述 IPA 构建验证。
   - **已获打包授权（2026-12-08 09:02 +08:00）**：用户确认推送 `work/v6-books-reader` 至公开仓库并触发云端 macOS IPA 构建；不推主线、不改写历史。

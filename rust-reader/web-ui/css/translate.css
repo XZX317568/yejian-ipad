@@ -43,6 +43,44 @@
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
 }
 
+.translate-mode-divider {
+  width: 1px;
+  height: 18px;
+  background: var(--sep, rgba(128, 128, 128, 0.24));
+  margin: 0 2px;
+  flex-shrink: 0;
+}
+
+.translate-region-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: var(--touch-min, 44px);
+  min-width: var(--touch-min, 44px);
+}
+
+.translate-region-btn.is-region-active {
+  background: var(--accent-soft, rgba(0, 122, 255, 0.14));
+  color: var(--accent-text, var(--accent));
+  box-shadow: inset 0 0 0 1px rgba(0, 122, 255, 0.32);
+}
+
+@media (max-width: 520px) {
+  .translate-region-btn {
+    min-width: var(--touch-min, 44px);
+    padding: 0 8px;
+  }
+
+  .translate-region-btn-label {
+    display: none;
+  }
+}
+
+.tr-drawer-action-btn {
+  min-height: var(--touch-min, 44px);
+}
+
 /* ── 翻译状态轻胶囊（旋转 / 缓存命中 / 失败轻点重试） ── */
 .translate-status-pill {
   position: absolute;
@@ -80,6 +118,55 @@
 .translate-status-pill.is-loading {
   color: var(--ink);
   border-color: var(--glass-border);
+}
+
+.translate-status-pill.is-region-tip {
+  min-height: var(--touch-min, 44px);
+  padding: 6px 16px;
+  border-color: rgba(0, 122, 255, 0.34);
+  color: var(--accent-text, var(--accent));
+  cursor: pointer;
+}
+
+/* ── AI 局部框选精准补译交互层 ── */
+.translate-region-stage {
+  position: absolute;
+  inset: 0;
+  z-index: 9;
+  pointer-events: auto;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: crosshair;
+  background: rgba(0, 122, 255, 0.03);
+  overflow: hidden;
+}
+
+.translate-region-box {
+  position: absolute;
+  pointer-events: none;
+  box-sizing: border-box;
+  border: 2px dashed var(--accent, #007AFF);
+  background: rgba(0, 122, 255, 0.12);
+  border-radius: 8px;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.65),
+              0 4px 16px rgba(0, 122, 255, 0.18);
+}
+
+.translate-region-box.is-submitting {
+  border-style: solid;
+  animation: translateRegionPulse 1.2s ease-in-out infinite;
+}
+
+@keyframes translateRegionPulse {
+  0%, 100% {
+    background: rgba(0, 122, 255, 0.12);
+    opacity: 0.86;
+  }
+  50% {
+    background: rgba(0, 122, 255, 0.22);
+    opacity: 1;
+  }
 }
 
 .translate-pulse-dot {
@@ -970,7 +1057,8 @@
   .translate-pulse-dot,
   .bilingual-card,
   .bilingual-explain-card,
-  .recap-modal-content {
+  .recap-modal-content,
+  .translate-region-box.is-submitting {
     animation: none !important;
   }
 
