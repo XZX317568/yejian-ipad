@@ -408,7 +408,10 @@ export async function renderUpdatesView(container, actions, { skipFetch = false 
                   </div>
                 </div>
                 <div class="update-body">
-                  <div class="update-title">${esc(g.title || g.work_key)}</div>
+                  <div class="update-title">
+                    ${unread > 0 ? '<span class="update-status-dot is-unread" aria-hidden="true"></span>' : ''}
+                    ${esc(g.title || g.work_key)}
+                  </div>
                   <div class="update-meta">
                     ${g.latest_chapter ? `最新：${esc(g.latest_chapter)}` : '已同步最新状态'}
                     ${g.updated_at ? ` · ${esc(formatRelativeTime(g.updated_at))}` : ''}

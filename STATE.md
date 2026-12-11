@@ -121,6 +121,9 @@
   - **书库头部降噪 + Hero 封面柔焦微光**（`library.js` + `library.css`）：合并状态筛选与快捷工具条（`.library-unified-strip`），无多分类时不重复铺空分类条；「继续阅读」Hero 卡接入封面主色柔焦背景微光（`.hero-resume-ambient`）；浮岛导航栏 `.bottom-nav-item.active` 升级暖琥珀玻璃激活态（`shell.css`）。
   - **阅读器 375px 分屏底栏极限瘦身**（`reader.css`）：小屏分屏下 `.reader-bottom-actions` 切为单行纯图标精简模式，底栏总高由 `198px` 降至 **`96px`**（释放 **`+102px`** 漫画画布），`.reader-split-pill` 在 `820×1180`（`+32px`）与 `375×1180`（`+34px`）均留出清晰呼吸间距。
   - **独立证伪与真图目检证据（`evaluator`，Round 2 100% `PASS`，0 P0 / 0 P1 / 0 P2）**：29/29 JS `node --check` EXIT=0；3 套 iPad 视口（`820×1180` / `1180×820` / `375×1180`）零溢出、0 `console.error`、0 `pageerror`、0 失败 HTTP；3 张 `@2x` 真图已肉眼目检确认。报告：`reports/2026-12-12-v73-falsifier-report.md`。
+- ✅ **v7.4 · 详情/发现/更新/设置四视图与 4 主题编辑级 UI 精修（2026-12-12，独立证伪 `PASS`）**
+  - **编辑级排版与主题精修**：10 个产品文件（`css/{base,discover,library,settings,shell,tokens}.css` + `js/views/{detail,discover,settings,updates}.js`）合计 **`+724 / -279`** 行；`tokens.css` 重排 4 主题（纯净白/暖纸/柔灰/OLED 黑）语义令牌，`detail.js` 编辑级详情排版重塑，发现/更新/设置三视图同步降噪对齐。
+  - **独立证伪证据（113/113 checks green，0 P0 / 0 P1 / 0 P2）**：29/29 JS `node --check` EXIT=0；真实 `yejian-desktop.exe` 本地服务 + Chrome 159 CDP 独立证伪 **`PASS`**——25 个 UI 状态 × 3 套 iPad 视口（`820×1180` / `1180×820` / `375×1180`）零横向溢出、零运行时错误、零失败 HTTP。报告：`reports/2026-12-12-v74-falsifier-report.md`；下一步设计蓝图：`reports/2026-12-12-v75-c-end-design-blueprint.md`。
 - ⏳ **待核实 / 待用户授权项**
   - **待核实**：GitHub Actions `ipad-sim.yml` iPad 模拟器真跑 `YejianUITests/IPadRotationTests.swift`，以及 **iPad Air 5 真机**安装/触控手势/原生分享与文件选择面板实测。macOS 真机目标编译链接已由下述 IPA 构建验证。
   - **已获打包授权（2026-12-08 09:02 +08:00）**：用户确认推送 `work/v6-books-reader` 至公开仓库并触发云端 macOS IPA 构建；不推主线、不改写历史。

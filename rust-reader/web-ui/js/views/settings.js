@@ -30,10 +30,10 @@ import {
 } from './detail-batch.js';
 
 const THEME_ITEMS = [
-  { id: 'pure_white', name: '纯净白', sample: '日间清爽通透', cls: 'theme-swatch-pure' },
-  { id: 'warm_paper', name: '暖纸白', sample: '纸质柔和护眼', cls: 'theme-swatch-warm' },
-  { id: 'soft_gray', name: '柔灰', sample: '低反差静谧阅读', cls: 'theme-swatch-gray' },
-  { id: 'oled_black', name: 'OLED 纯黑', sample: '深邃暗夜零炫光', cls: 'theme-swatch-oled' },
+  { id: 'pure_white', name: '纯净白', sample: '日间清爽通透', cls: 'theme-swatch-pure', bg: '#FFFFFF', card: '#F5F5F7', ink: '#1C1C1E', accent: '#007AFF' },
+  { id: 'warm_paper', name: '暖纸白', sample: '纸质柔和护眼', cls: 'theme-swatch-warm', bg: '#F8F3E8', card: '#FDFBF6', ink: '#231E1A', accent: '#A65B17' },
+  { id: 'soft_gray', name: '柔灰', sample: '低反差静谧阅读', cls: 'theme-swatch-gray', bg: '#F2F2F5', card: '#F8F8FA', ink: '#1F1F24', accent: '#007AFF' },
+  { id: 'oled_black', name: 'OLED 纯黑', sample: '深邃暗夜零炫光', cls: 'theme-swatch-oled', bg: '#000000', card: '#131316', ink: '#F2F2F7', accent: '#0A84FF' },
 ];
 
 const AI_TEMPLATES = [
@@ -418,6 +418,12 @@ export async function renderSettingsView(container, actions) {
             ${THEME_ITEMS.map((th) => `
               <button type="button" class="theme-swatch ${th.cls} ${appCfg.theme === th.id ? 'active' : ''}"
                       data-set-theme="${th.id}" role="radio" aria-checked="${appCfg.theme === th.id}">
+                <span class="theme-swatch-preview" aria-hidden="true"
+                      style="--ts-bg:${th.bg};--ts-card:${th.card};--ts-ink:${th.ink};--ts-accent:${th.accent};">
+                  <span class="ts-bar" style="width:62%;"></span>
+                  <span class="ts-bar is-short" style="width:38%;"></span>
+                  <span class="ts-dot"></span>
+                </span>
                 <span class="theme-swatch-name">${th.name}</span>
                 <span class="theme-swatch-sample">${th.sample}</span>
               </button>
@@ -741,6 +747,22 @@ export async function renderSettingsView(container, actions) {
       </div>
     </section>
   `;
+
+  // v7.4 iPadOS 分组内嵌卡片：将每组 settings-group-head 之后的内容整体包入卡身
+  // （纯 DOM 节点搬移，绝不重排 innerHTML，全部 id / data-* / 事件绑定零破坏）
+  container.querySelectorAll('.settings-group').forEach((group) => {
+    const head = group.querySelector(':scope > .settings-group-head');
+    if (!head) return;
+    const body = document.createElement('div');
+    body.className = 'settings-group-body';
+    let node = head.nextSibling;
+    while (node) {
+      const next = node.nextSibling;
+      body.appendChild(node);
+      node = next;
+    }
+    group.appendChild(body);
+  });
 
   // ── 1. 主题与外观事件 ──
   container.querySelectorAll('[data-set-theme]').forEach((btn) => {

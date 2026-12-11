@@ -421,15 +421,13 @@
   flex-shrink: 0;
 }
 
-/* ── 作品详情页（横屏双栏 / 竖屏居中，绝不挤压长标题按钮 E17） ── */
-.detail-backbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-2);
-  margin-bottom: var(--sp-5);
+/* ── 作品详情页 · v7.4 Apple Books × Panels 美术馆策展卡 ── */
+.detail-view {
+  max-width: 880px;
+  margin: 0 auto;
 }
 
+/* 兼容：在线作品弹窗仍沿用 detail-layout 网格基座（inline 覆盖列宽） */
 .detail-layout {
   display: grid;
   grid-template-columns: 240px minmax(0, 1fr);
@@ -444,28 +442,95 @@
   }
 }
 
-.detail-cover-col {
+.detail-backbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-4);
+}
+
+/* Hero 策展卡：封面全幅环境柔光浸润 + 细腻磨砂玻璃描边 + 从容留白 */
+.detail-hero-card {
+  position: relative;
+  overflow: hidden;
+  border-radius: var(--r-xl);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-card), inset 0 1px 0 var(--glass-highlight);
+  margin-bottom: var(--sp-6);
+}
+
+.detail-hero-ambient {
+  position: absolute;
+  inset: -36px;
+  z-index: 0;
+  background-size: cover;
+  background-position: center 28%;
+  filter: blur(46px) saturate(1.5);
+  opacity: 0.17;
+  transform: scale(1.18);
+  pointer-events: none;
+  -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 42%, transparent 96%);
+  mask-image: linear-gradient(180deg, #000 0%, #000 42%, transparent 96%);
+}
+
+[data-theme="oled_black"] .detail-hero-ambient,
+[data-night-override="1"] .detail-hero-ambient {
+  opacity: 0.30;
+}
+
+.detail-hero-inner {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: 200px minmax(0, 1fr);
+  gap: var(--sp-8);
+  align-items: start;
+  padding: var(--sp-8);
+}
+
+.detail-hero-inner .detail-cover-col {
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: var(--sp-4);
+  min-width: 0;
 }
 
 .detail-cover-box {
-  width: min(220px, 56vw);
+  width: min(200px, 100%);
+}
+
+/* 封面：镜面高光内描边 + 美术馆级柔和浮影 */
+.detail-hero-cover.book-cover {
+  border-radius: var(--r-cover-lg);
+  box-shadow:
+    var(--shadow-cover-hover),
+    inset 0 0 0 1px var(--cover-rim),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+.detail-cover-progress {
+  width: 100%;
+  max-width: 200px;
 }
 
 .detail-meta-col {
   min-width: 0;
+  display: flex;
+  flex-direction: column;
 }
 
 .detail-title {
-  margin: 0 0 8px;
+  margin: 2px 0 8px;
+  font-family: var(--font-display);
   font-size: var(--text-title-1);
   font-weight: 700;
   letter-spacing: var(--track-title);
   line-height: 1.22;
   word-break: break-word;
+  color: var(--ink);
 }
 
 .detail-author {
@@ -486,7 +551,7 @@
   margin: 0 0 var(--sp-5);
   font-size: var(--text-subhead);
   color: var(--ink-2);
-  line-height: 1.6;
+  line-height: 1.62;
   white-space: pre-line;
   word-break: break-word;
 }
@@ -494,8 +559,49 @@
 .detail-actions {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: var(--sp-2);
-  margin-bottom: var(--sp-6);
+  margin-top: auto;
+}
+
+.detail-read-cta {
+  padding: 0 22px;
+  font-size: var(--text-body);
+}
+
+@media (max-width: 720px) {
+  .detail-hero-inner {
+    grid-template-columns: 1fr;
+    gap: var(--sp-5);
+    padding: var(--sp-5);
+  }
+
+  .detail-hero-inner .detail-cover-col {
+    flex-direction: row;
+    align-items: flex-end;
+    gap: var(--sp-4);
+  }
+
+  .detail-hero-inner .detail-cover-box {
+    width: min(128px, 40vw);
+    flex-shrink: 0;
+  }
+
+  .detail-hero-inner .detail-cover-progress {
+    flex: 1 1 auto;
+    max-width: none;
+  }
+}
+
+@media (max-width: 420px) {
+  .detail-hero-inner {
+    padding: var(--sp-4);
+  }
+}
+
+/* 详情下半部：个人档案 / 元数据档案 / 章节卷册 */
+.detail-body {
+  min-width: 0;
 }
 
 .detail-section-title {
@@ -508,7 +614,7 @@
   font-weight: 700;
 }
 
-/* 章节行：严格防长中文标题挤坏右侧按钮（根治 E17） */
+/* 章节行：严格防长中文标题挤坏右侧按钮（根治 E17）· v7.4 清脆未读指示点 */
 .chapter-list {
   display: flex;
   flex-direction: column;
@@ -523,9 +629,9 @@
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 12px 16px;
+  padding: 13px 16px;
   min-height: 60px;
-  border-bottom: 1px solid var(--border-subtle);
+  border-bottom: 0.5px solid var(--border-subtle);
   transition: background-color var(--t-fast) var(--ease-apple);
 }
 
@@ -535,6 +641,10 @@
 
 .chapter-row:hover {
   background: var(--fill);
+}
+
+.chapter-row:active {
+  background: var(--fill-2);
 }
 
 .chapter-row.is-read .chapter-title {
@@ -548,12 +658,31 @@
 }
 
 .chapter-title {
+  position: relative;
   font-size: var(--text-subhead);
   font-weight: 600;
   color: var(--ink);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 清脆未读指示点（Apple Books 式蓝色圆点） */
+.chapter-row.is-unread .chapter-title {
+  padding-left: 15px;
+}
+
+.chapter-row.is-unread .chapter-title::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
 }
 
 .chapter-sub {
@@ -573,7 +702,14 @@
   flex-shrink: 0;
 }
 
-/* ── 追更页（按作品分组 + 异常源可行动诊断卡） ── */
+@media (max-width: 480px) {
+  .chapter-row {
+    padding: 12px 12px;
+    gap: 10px;
+  }
+}
+
+/* ── 追更页（按作品分组 + 异常源可行动诊断卡 · v7.4 杂志时间线精修） ── */
 .update-groups {
   display: flex;
   flex-direction: column;
@@ -584,17 +720,27 @@
   display: flex;
   align-items: center;
   gap: var(--sp-4);
-  padding: var(--sp-4);
+  padding: var(--sp-4) var(--sp-5);
   border-radius: var(--r-lg);
   background: var(--bg-elevated);
   border: 1px solid var(--border-hairline);
-  box-shadow: var(--shadow-card);
+  box-shadow: var(--shadow-card), inset 0 1px 0 var(--glass-highlight);
   flex-wrap: wrap;
+  transition: box-shadow var(--t-base) var(--ease-apple),
+              border-color var(--t-fast) var(--ease-apple);
+}
+
+.update-group-card:hover {
+  box-shadow: var(--shadow-card-hover), inset 0 1px 0 var(--glass-highlight);
 }
 
 .update-cover {
   width: 60px;
   flex-shrink: 0;
+}
+
+.update-cover .book-cover {
+  box-shadow: var(--shadow-cover), inset 0 0 0 1px var(--cover-rim);
 }
 
 .update-body {
@@ -603,8 +749,10 @@
 }
 
 .update-title {
+  position: relative;
   font-size: var(--text-headline);
   font-weight: 700;
+  letter-spacing: var(--track-title);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1866,7 +2014,23 @@
   }
 }
 
-/* ── v6.9 追更页双分段切换胶囊 + 全局阅读历史时间线 ── */
+/* 清脆未读状态点（Apple Books 蓝点语义） */
+.update-status-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-right: 8px;
+  vertical-align: 2px;
+  flex-shrink: 0;
+}
+
+.update-status-dot.is-unread {
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+/* ── v6.9 追更页双分段切换胶囊 + 全局阅读历史时间线（v7.4 浮起选中胶囊精修） ── */
 .updates-segment-wrap {
   display: flex;
   align-items: center;
@@ -1885,7 +2049,7 @@
   padding: 4px;
   border-radius: var(--r-pill);
   background: var(--fill);
-  border: 1px solid var(--border-hairline);
+  box-shadow: inset 0 0 0 0.5px var(--border-subtle);
   max-width: 100%;
   box-sizing: border-box;
 }
@@ -1924,7 +2088,7 @@
 .updates-segment-btn.is-active {
   background: var(--bg-elevated);
   color: var(--ink);
-  box-shadow: var(--shadow-card);
+  box-shadow: var(--shadow-sm), inset 0 0 0 0.5px var(--border-hairline);
 }
 
 .history-timeline {
@@ -1950,15 +2114,16 @@
   align-items: baseline;
   justify-content: space-between;
   gap: var(--sp-2);
-  padding: 0 4px;
+  padding: 0 6px;
 }
 
 .history-group-title {
   margin: 0;
-  font-size: var(--text-headline);
+  font-size: var(--text-caption);
   font-weight: 700;
-  letter-spacing: var(--track-title);
-  color: var(--ink);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--ink-3);
 }
 
 .history-group-count {
@@ -1985,9 +2150,9 @@
   display: flex;
   align-items: center;
   gap: 14px;
-  padding: 12px 16px;
+  padding: 13px 16px;
   min-height: 80px;
-  border-bottom: 1px solid var(--border-subtle);
+  border-bottom: 0.5px solid var(--border-subtle);
   min-width: 0;
   max-width: 100%;
   box-sizing: border-box;
@@ -1996,6 +2161,10 @@
 
 .history-row:last-child {
   border-bottom: none;
+}
+
+.history-cover .book-cover {
+  box-shadow: var(--shadow-cover), inset 0 0 0 1px var(--cover-rim);
 }
 
 .history-row:hover {

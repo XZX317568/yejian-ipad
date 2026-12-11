@@ -331,124 +331,130 @@ export async function renderDetailView(container, actions, bookId) {
         </div>
       </div>
 
-      <div class="detail-layout">
-        <div class="detail-cover-col">
-          <div class="detail-cover-box">
-            <div class="book-cover">
-              <img src="${esc(coverUrl)}" alt="${esc(book.title)}"
-                   onerror="this.style.display='none';this.nextElementSibling.hidden=false;" />
-              <div class="book-cover-fallback" hidden>${esc(book.title)}</div>
+      <div class="detail-hero-card">
+        <div class="detail-hero-ambient" style="background-image:url('${esc(coverUrl)}')" aria-hidden="true"></div>
+        <div class="detail-hero-inner">
+          <div class="detail-cover-col">
+            <div class="detail-cover-box">
+              <div class="book-cover detail-hero-cover">
+                <img src="${esc(coverUrl)}" alt="${esc(book.title)}"
+                     onerror="this.style.display='none';this.nextElementSibling.hidden=false;" />
+                <div class="book-cover-fallback" hidden>${esc(book.title)}</div>
+              </div>
+            </div>
+            <div class="detail-cover-progress">
+              <div class="progress-track" style="max-width:none;"><div class="progress-fill" style="width:${pct}%"></div></div>
+              <div class="hero-progress-text" style="margin-top:6px;text-align:center;">
+                ${book.page_count ? `共 ${book.page_count} 页 · ${pct}%` : `${pct}%`}
+              </div>
             </div>
           </div>
-          <div style="width:100%;max-width:220px;">
-            <div class="progress-track" style="max-width:none;"><div class="progress-fill" style="width:${pct}%"></div></div>
-            <div class="hero-progress-text" style="margin-top:6px;text-align:center;">
-              ${book.page_count ? `共 ${book.page_count} 页 · ${pct}%` : `${pct}%`}
+
+          <div class="detail-meta-col">
+            <h1 class="detail-title">${esc(book.title)}</h1>
+            <div class="detail-author">
+              ${esc(book.author || '未知作者')}
+              ${book.category ? ` · 分类：${esc(book.category)}` : ''}
+              ${sourceId ? ` · 来源：${esc(sourceId)}` : ' · 本地归档'}
+            </div>
+
+            <div class="detail-tags">
+              ${isCompleted ? '<span class="badge badge-green">已读完</span>' : ''}
+              ${isExplicitUnread ? '<span class="badge badge-amber">手动标未读</span>' : ''}
+              ${book.last_read_at ? `<span class="badge badge-neutral">上次阅读 ${esc(formatRelativeTime(book.last_read_at))}</span>` : ''}
+              ${tags.map((t) => `<span class="badge badge-neutral">${esc(t)}</span>`).join('')}
+            </div>
+
+            ${book.description ? `<p class="detail-desc">${esc(book.description)}</p>` : ''}
+
+            <div class="detail-actions">
+              <button type="button" class="btn btn-primary detail-read-cta" data-action="read-now">
+                ${iconHtml('book-open', 'icon-sm')}<span>${esc(primaryReadText)}</span>
+              </button>
+              <button type="button" class="btn btn-secondary" data-action="migrate">
+                ${iconHtml('swap', 'icon-sm')}<span>换源迁移</span>
+              </button>
+              <button type="button" class="btn btn-secondary" data-action="glossary">
+                ${iconHtml('glossary', 'icon-sm')}<span>本书术语表</span>
+              </button>
+              <button type="button" class="btn btn-secondary" data-action="characters">
+                ${iconHtml('users', 'icon-sm')}<span>角色人设</span>
+              </button>
+              <button type="button" class="btn btn-secondary detail-recap-btn" data-action="recap">
+                ${iconHtml('sparkles', 'icon-sm')}<span>AI 前情提要（防剧透）</span>
+              </button>
+              <button type="button" class="btn btn-danger" data-action="soft-delete">
+                ${iconHtml('trash', 'icon-sm')}<span>移入回收站</span>
+              </button>
             </div>
           </div>
         </div>
+      </div>
 
-        <div class="detail-meta-col">
-          <h1 class="detail-title">${esc(book.title)}</h1>
-          <div class="detail-author">
-            ${esc(book.author || '未知作者')}
-            ${book.category ? ` · 分类：${esc(book.category)}` : ''}
-            ${sourceId ? ` · 来源：${esc(sourceId)}` : ' · 本地归档'}
+      <div class="detail-body">
+        <div class="detail-archive-slot" id="detail-archive-slot"></div>
+        <div id="detail-comicinfo-slot"></div>
+
+        <div class="detail-section-title">
+          <span>章节与卷册（<span id="detail-chapter-count">${chapters.length}</span>）</span>
+          <div class="page-actions">
+            <button type="button" class="btn btn-ghost btn-sm" data-action="mark-all-read">标已读</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-action="mark-all-unread">标未读</button>
           </div>
+        </div>
 
-          <div class="detail-tags">
-            ${isCompleted ? '<span class="badge badge-green">已读完</span>' : ''}
-            ${isExplicitUnread ? '<span class="badge badge-amber">手动标未读</span>' : ''}
-            ${book.last_read_at ? `<span class="badge badge-neutral">上次阅读 ${esc(formatRelativeTime(book.last_read_at))}</span>` : ''}
-            ${tags.map((t) => `<span class="badge badge-neutral">${esc(t)}</span>`).join('')}
-          </div>
-
-          ${book.description ? `<p class="detail-desc">${esc(book.description)}</p>` : ''}
-
-          <div class="detail-actions">
-            <button type="button" class="btn btn-primary" data-action="read-now">
-              ${iconHtml('book-open', 'icon-sm')}<span>${esc(primaryReadText)}</span>
-            </button>
-            <button type="button" class="btn btn-secondary" data-action="migrate">
-              ${iconHtml('swap', 'icon-sm')}<span>换源迁移</span>
-            </button>
-            <button type="button" class="btn btn-secondary" data-action="glossary">
-              ${iconHtml('glossary', 'icon-sm')}<span>本书术语表</span>
-            </button>
-            <button type="button" class="btn btn-secondary" data-action="characters">
-              ${iconHtml('users', 'icon-sm')}<span>角色人设</span>
-            </button>
-            <button type="button" class="btn btn-secondary detail-recap-btn" data-action="recap">
-              ${iconHtml('sparkles', 'icon-sm')}<span>AI 前情提要（防剧透）</span>
-            </button>
-            <button type="button" class="btn btn-danger" data-action="soft-delete">
-              ${iconHtml('trash', 'icon-sm')}<span>移入回收站</span>
-            </button>
-          </div>
-
-          <div class="detail-archive-slot" id="detail-archive-slot"></div>
-          <div id="detail-comicinfo-slot"></div>
-
-          <div class="detail-section-title">
-            <span>章节与卷册（<span id="detail-chapter-count">${chapters.length}</span>）</span>
-            <div class="page-actions">
-              <button type="button" class="btn btn-ghost btn-sm" data-action="mark-all-read">标已读</button>
-              <button type="button" class="btn btn-ghost btn-sm" data-action="mark-all-unread">标未读</button>
-            </div>
-          </div>
-
-          <div id="detail-scanlator-bar-slot"></div>
-          <div class="chapter-list" id="detail-chapter-list">
-            ${chapters.map((ch, idx) => {
-              const targetBookId = ch.book_id || book.id;
-              const isRead = Boolean(ch.completed) && !ch.explicitly_unread;
-              const titleText = ch.title || (ch.chapter_number != null ? `第 ${ch.chapter_number} 话` : `章节 ${idx + 1}`);
-              return `
-                <div class="chapter-row ${isRead ? 'is-read' : ''}">
-                  <div class="chapter-main" data-chapter-read="${esc(targetBookId)}" data-chapter-page="${Number(ch.current_page) || 0}">
-                    <div class="chapter-title" title="${esc(titleText)}">${esc(titleText)}</div>
-                    <div class="chapter-sub">
-                      ${renderChapterStatus(ch)}
-                      ${ch.page_count ? `<span>${ch.page_count} 页</span>` : ''}
-                      ${ch.updated_at ? `<span>${esc(formatRelativeTime(ch.updated_at))}</span>` : ''}
-                    </div>
-                  </div>
-                  <div class="chapter-btns">
-                    <button type="button" class="btn btn-secondary btn-sm"
-                            data-chapter-toggle-unread="${esc(targetBookId)}"
-                            data-next-unread="${isRead ? '1' : '0'}">
-                      ${isRead ? '标未读' : '标已读'}
-                    </button>
-                    <button type="button" class="btn btn-primary btn-sm"
-                            data-chapter-read="${esc(targetBookId)}"
-                            data-chapter-page="${Number(ch.current_page) || 0}">
-                      阅读
-                    </button>
+        <div id="detail-scanlator-bar-slot"></div>
+        <div class="chapter-list" id="detail-chapter-list">
+          ${chapters.map((ch, idx) => {
+            const targetBookId = ch.book_id || book.id;
+            const isRead = Boolean(ch.completed) && !ch.explicitly_unread;
+            const isUnread = !isRead && !(Number(ch.current_page) > 0);
+            const titleText = ch.title || (ch.chapter_number != null ? `第 ${ch.chapter_number} 话` : `章节 ${idx + 1}`);
+            return `
+              <div class="chapter-row ${isRead ? 'is-read' : ''} ${isUnread ? 'is-unread' : ''}">
+                <div class="chapter-main" data-chapter-read="${esc(targetBookId)}" data-chapter-page="${Number(ch.current_page) || 0}">
+                  <div class="chapter-title" title="${esc(titleText)}">${esc(titleText)}</div>
+                  <div class="chapter-sub">
+                    ${renderChapterStatus(ch)}
+                    ${ch.page_count ? `<span>${ch.page_count} 页</span>` : ''}
+                    ${ch.updated_at ? `<span>${esc(formatRelativeTime(ch.updated_at))}</span>` : ''}
                   </div>
                 </div>
-              `;
-            }).join('')}
-          </div>
-
-          ${bookmarks.length ? `
-            <div class="detail-section-title">
-              <span>书签与摘录（${bookmarks.length}）</span>
-            </div>
-            <div>
-              ${bookmarks.map((bm) => `
-                <div class="bookmark-row">
-                  <div class="bookmark-body" data-bm-open="${Number(bm.page) || 0}">
-                    <div class="bookmark-page">第 ${(Number(bm.page) || 0) + 1} 页</div>
-                    ${bm.note || bm.excerpt ? `<div class="bookmark-note">${esc(bm.note || bm.excerpt)}</div>` : ''}
-                  </div>
-                  <button type="button" class="icon-btn" data-bm-del="${esc(bm.id)}" aria-label="删除书签">
-                    ${iconHtml('trash', 'icon-sm')}
+                <div class="chapter-btns">
+                  <button type="button" class="btn btn-secondary btn-sm"
+                          data-chapter-toggle-unread="${esc(targetBookId)}"
+                          data-next-unread="${isRead ? '1' : '0'}">
+                    ${isRead ? '标未读' : '标已读'}
+                  </button>
+                  <button type="button" class="btn btn-primary btn-sm"
+                          data-chapter-read="${esc(targetBookId)}"
+                          data-chapter-page="${Number(ch.current_page) || 0}">
+                    阅读
                   </button>
                 </div>
-              `).join('')}
-            </div>
-          ` : ''}
+              </div>
+            `;
+          }).join('')}
         </div>
+
+        ${bookmarks.length ? `
+          <div class="detail-section-title">
+            <span>书签与摘录（${bookmarks.length}）</span>
+          </div>
+          <div>
+            ${bookmarks.map((bm) => `
+              <div class="bookmark-row">
+                <div class="bookmark-body" data-bm-open="${Number(bm.page) || 0}">
+                  <div class="bookmark-page">第 ${(Number(bm.page) || 0) + 1} 页</div>
+                  ${bm.note || bm.excerpt ? `<div class="bookmark-note">${esc(bm.note || bm.excerpt)}</div>` : ''}
+                </div>
+                <button type="button" class="icon-btn" data-bm-del="${esc(bm.id)}" aria-label="删除书签">
+                  ${iconHtml('trash', 'icon-sm')}
+                </button>
+              </div>
+            `).join('')}
+          </div>
+        ` : ''}
       </div>
     </section>
   `;
@@ -638,15 +644,15 @@ export async function renderDetailView(container, actions, bookId) {
     const slot = container.querySelector('#detail-comicinfo-slot');
     if (!slot || !ci?.available || !ci.comic_info) return;
     const info = ci.comic_info;
-    const metaBits = [];
-    if (info.localized_series || info.series) metaBits.push(`系列：${info.localized_series || info.series}`);
-    if (info.writer) metaBits.push(`编剧：${info.writer}`);
-    if (info.penciller && info.penciller !== info.writer) metaBits.push(`作画：${info.penciller}`);
-    if (info.year) metaBits.push(`年份：${info.year}`);
-    if (info.format) metaBits.push(`装帧：${info.format}`);
+    const metaPairs = [];
+    if (info.localized_series || info.series) metaPairs.push(['系列', info.localized_series || info.series]);
+    if (info.writer) metaPairs.push(['编剧', info.writer]);
+    if (info.penciller && info.penciller !== info.writer) metaPairs.push(['作画', info.penciller]);
+    if (info.year) metaPairs.push(['年份', info.year]);
+    if (info.format) metaPairs.push(['装帧', info.format]);
     if (ci.inferred_direction) {
       const dirMap = { rtl: '日漫从右向左', ltr: '美漫从左向右', webtoon: '长条漫' };
-      metaBits.push(`推荐方向：${dirMap[ci.inferred_direction] || ci.inferred_direction}`);
+      metaPairs.push(['推荐方向', dirMap[ci.inferred_direction] || ci.inferred_direction]);
     }
     const tocList = Array.isArray(ci.toc_bookmarks) ? ci.toc_bookmarks : [];
     const ciTags = [...(info.genre || []), ...(info.tags || [])].slice(0, 10);
@@ -655,17 +661,26 @@ export async function renderDetailView(container, actions, bookId) {
       <div class="comicinfo-card" id="detail-comicinfo-card">
         <div class="comicinfo-head">
           <span class="comicinfo-title">ComicInfo.xml 元数据档案</span>
-          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <div class="comicinfo-head-badges">
             ${ci.is_oneshot ? '<span class="badge badge-amber">短篇 One-Shot</span>' : ''}
             ${ci.double_page_indices?.length ? `<span class="badge badge-neutral">含 ${ci.double_page_indices.length} 处标注跨页</span>` : ''}
           </div>
         </div>
-        ${metaBits.length ? `<div class="comicinfo-meta-grid">${metaBits.map((m) => `<span>${esc(m)}</span>`).join('')}</div>` : ''}
+        ${metaPairs.length ? `
+          <dl class="comicinfo-meta-grid">
+            ${metaPairs.map(([k, v]) => `
+              <div class="comicinfo-meta-item">
+                <dt class="comicinfo-meta-key">${esc(k)}</dt>
+                <dd class="comicinfo-meta-val">${esc(v)}</dd>
+              </div>
+            `).join('')}
+          </dl>
+        ` : ''}
         ${info.summary && !book.description ? `<p class="detail-desc" style="margin:0;font-size:13px;">${esc(info.summary)}</p>` : ''}
         ${ciTags.length ? `<div class="chip-row">${ciTags.map((t) => `<span class="badge badge-neutral">${esc(t)}</span>`).join('')}</div>` : ''}
         ${tocList.length ? `
           <div>
-            <div style="font-size:11px;color:var(--ink-3);margin-bottom:6px;">卷内目录（点选直达对应页）</div>
+            <div class="comicinfo-toc-caption">卷内目录（点选直达对应页）</div>
             <div class="comicinfo-toc-list">
               ${tocList.map((item) => `
                 <button type="button" class="btn btn-secondary btn-sm" data-ci-jump-page="${Number(item.page) || 0}">

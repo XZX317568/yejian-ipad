@@ -1854,7 +1854,7 @@ export async function renderDiscoverView(container, actions, { skipFetch = false
 
         <div class="chip-row eco-tabs" role="tablist" aria-label="生态筛选">
           ${ecoTabs.map(([id, label]) => `
-            <button type="button" class="chip ${viewState.ecosystem === id ? 'active' : ''}"
+            <button type="button" class="chip eco-tab ${viewState.ecosystem === id ? 'active' : ''}"
                     aria-pressed="${viewState.ecosystem === id}" data-eco-tab="${id}">
               ${esc(label)}
             </button>

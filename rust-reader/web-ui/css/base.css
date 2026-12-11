@@ -159,6 +159,7 @@ img {
 .btn-primary {
   background: var(--cta-bg);
   color: var(--cta-ink);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.13), var(--shadow-xs);
 }
 
 .btn-primary:hover:not(:disabled) {
@@ -168,6 +169,7 @@ img {
 .btn-accent {
   background: var(--accent);
   color: var(--accent-ink);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), var(--shadow-xs);
 }
 
 .btn-accent:hover:not(:disabled) {
@@ -177,6 +179,7 @@ img {
 .btn-secondary {
   background: var(--fill);
   color: var(--ink);
+  box-shadow: inset 0 0 0 0.5px var(--border-subtle);
 }
 
 .btn-secondary:hover:not(:disabled) {
@@ -250,13 +253,14 @@ img {
   color: var(--accent-text);
 }
 
-/* ── 分段控件（Apple Segmented Control） ── */
+/* ── 分段控件（Apple Segmented Control · 浮起选中胶囊） ── */
 .segmented {
   display: inline-flex;
   align-items: center;
   padding: 2px;
   border-radius: var(--r-pill);
   background: var(--fill);
+  box-shadow: inset 0 0 0 0.5px var(--border-subtle);
   gap: 2px;
   max-width: 100%;
 }
@@ -288,7 +292,7 @@ img {
 .segmented-item.active {
   background: var(--bg-elevated);
   color: var(--ink);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.10);
+  box-shadow: var(--shadow-sm), inset 0 0 0 0.5px var(--border-hairline);
 }
 
 /* ── 横向胶囊筛选栏 ── */
@@ -320,6 +324,7 @@ img {
   font-weight: 500;
   white-space: nowrap;
   flex-shrink: 0;
+  box-shadow: inset 0 0 0 0.5px var(--border-subtle);
   transition: background-color var(--t-fast) var(--ease-apple),
               color var(--t-fast) var(--ease-apple),
               transform var(--t-fast) var(--ease-spring);
@@ -338,9 +343,10 @@ img {
 .chip[aria-pressed="true"] {
   background: var(--cta-bg);
   color: var(--cta-ink);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.13), var(--shadow-xs);
 }
 
-/* ── 状态微徽章 ── */
+/* ── 状态微徽章（纤细光学描边 · 博物馆级克制） ── */
 .badge {
   display: inline-flex;
   align-items: center;
@@ -352,6 +358,7 @@ img {
   letter-spacing: var(--track-caption);
   white-space: nowrap;
   flex-shrink: 0;
+  box-shadow: inset 0 0 0 0.5px var(--border-subtle);
 }
 
 .badge-neutral { background: var(--fill); color: var(--ink-2); }
@@ -371,8 +378,10 @@ img {
   border-radius: var(--r-pill);
   background: var(--fill);
   border: 1px solid transparent;
+  box-shadow: inset 0 0 0 0.5px var(--border-subtle);
   transition: border-color var(--t-fast) var(--ease-apple),
-              background-color var(--t-fast) var(--ease-apple);
+              background-color var(--t-fast) var(--ease-apple),
+              box-shadow var(--t-fast) var(--ease-apple);
   flex: 1 1 220px;
   min-width: 0;
 }
@@ -380,6 +389,7 @@ img {
 .search-field:focus-within {
   background: var(--bg-elevated);
   border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
 .search-field .icon {
@@ -471,6 +481,7 @@ img {
 .select:focus,
 .textarea:focus {
   border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
 /* ── iOS 原生风开关 ── */
@@ -686,7 +697,7 @@ img {
   background: var(--bg-elevated);
   border: 1px solid var(--border-hairline);
   border-radius: var(--r-xl);
-  box-shadow: var(--shadow-sheet);
+  box-shadow: var(--shadow-sheet), inset 0 1px 0 var(--glass-highlight);
   overflow: hidden;
   animation: popIn var(--t-base) var(--ease-sheet);
 }
