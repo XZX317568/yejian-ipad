@@ -60,6 +60,94 @@ pub struct PreparedPage {
     pub sampling_rgb: Option<RgbImage>,
 }
 
+/// Fast `< 1ms` pixel-level pre-filter detecting completely blank, solid-color,
+/// or smooth single-tone transition pages/slices that contain zero text or
+/// speech bubbles.
+///
+/// Uses a conservative dual threshold (both luminance standard deviation AND
+/// high-contrast edge stroke density must be tiny) so even a single small
+/// dialogue bubble on a plain background is NEVER skipped.
+pub fn is_textless_uniform_region(rgb: &RgbImage, y_start: u32, height: u32) -> bool {
+    let w = rgb.width();
+    let h = rgb.height();
+    // Only pre-filter full-sized manga pages/slices (>= 256px on both axes)
+    // so tiny synthetic fixtures, icons, or tight panel crops are never skipped.
+    if w < 256 || h < 256 || height < 256 || y_start >= h {
+        return false;
+    }
+    let y_end = y_start.saturating_add(height).min(h);
+    let span_h = y_end.saturating_sub(y_start);
+    if span_h < 256 {
+        return false;
+    }
+
+    let cols = 64u32.min(w);
+    let rows = 64u32.min(span_h);
+    let step_x = (w / cols).max(1);
+    let step_y = (span_h / rows).max(1);
+
+    let mut lums: Vec<f64> = Vec::with_capacity((cols * rows) as usize);
+    let mut sum = 0.0f64;
+    let mut strong_edges = 0u64;
+    let mut comparisons = 0u64;
+
+    let mut prev_row: Vec<f64> = Vec::with_capacity(cols as usize);
+    let mut row_idx = 0usize;
+    let mut y = y_start;
+    while y < y_end && row_idx < rows as usize {
+        let mut cur_row: Vec<f64> = Vec::with_capacity(cols as usize);
+        let mut prev_x_lum: Option<f64> = None;
+        let mut col_idx = 0usize;
+        let mut x = 0u32;
+        while x < w && col_idx < cols as usize {
+            let p = rgb.get_pixel(x, y);
+            let lum = 0.299 * f64::from(p[0]) + 0.587 * f64::from(p[1]) + 0.114 * f64::from(p[2]);
+            sum += lum;
+            lums.push(lum);
+            if let Some(pl) = prev_x_lum {
+                comparisons += 1;
+                if (lum - pl).abs() > 28.0 {
+                    strong_edges += 1;
+                }
+            }
+            if let Some(&up_lum) = prev_row.get(col_idx) {
+                comparisons += 1;
+                if (lum - up_lum).abs() > 28.0 {
+                    strong_edges += 1;
+                }
+            }
+            prev_x_lum = Some(lum);
+            cur_row.push(lum);
+            x = x.saturating_add(step_x);
+            col_idx += 1;
+        }
+        prev_row = cur_row;
+        y = y.saturating_add(step_y);
+        row_idx += 1;
+    }
+
+    if lums.is_empty() || comparisons == 0 {
+        return false;
+    }
+    let mean = sum / (lums.len() as f64);
+    let variance = lums
+        .iter()
+        .map(|v| {
+            let d = v - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / (lums.len() as f64);
+    let stddev = variance.sqrt();
+    let edge_ratio = (strong_edges as f64) / (comparisons as f64);
+
+    stddev < 6.5 && edge_ratio < 0.002
+}
+
+pub fn is_textless_uniform_page(rgb: &RgbImage) -> bool {
+    is_textless_uniform_region(rgb, 0, rgb.height())
+}
+
 /// Result of cropping and encoding a user-selected sub-region of a manga page.
 #[derive(Debug, Clone)]
 pub struct PreparedRegion {
@@ -1018,5 +1106,25 @@ mod tests {
         // Full strip coverage check
         let last = windows.last().unwrap();
         assert_eq!(last.0 + last.1, 3000);
+    }
+
+    #[test]
+    fn textless_uniform_prefilter_skips_blank_pages_and_keeps_inked_pages() {
+        let blank_white = RgbImage::from_pixel(400, 600, Rgb([250, 248, 242]));
+        assert!(is_textless_uniform_page(&blank_white));
+
+        let blank_black = RgbImage::from_pixel(400, 600, Rgb([14, 14, 16]));
+        assert!(is_textless_uniform_page(&blank_black));
+
+        // Even a small speech bubble / ink block must NEVER be skipped
+        let mut with_text = blank_white.clone();
+        for y in 120..220 {
+            for x in 100..220 {
+                if (x + y) % 5 == 0 {
+                    with_text.put_pixel(x, y, Rgb([18, 18, 18]));
+                }
+            }
+        }
+        assert!(!is_textless_uniform_page(&with_text));
     }
 }

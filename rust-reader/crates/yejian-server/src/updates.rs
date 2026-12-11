@@ -254,10 +254,82 @@ pub async fn check_all_updates(state: Arc<AppState>) -> Result<Vec<serde_json::V
                 }
                 Ok(Err(err)) => {
                     let msg = format!("{err:#}");
-                    work.health = classify_error_health(&msg).to_string();
-                    work.last_error = Some(msg);
-                    work.last_checked_at = Some(now);
-                    (0, true)
+                    // Automatic dead-source failover for followed works: if the
+                    // primary source fails and auto-failover is enabled, search
+                    // other healthy sources for the same normalized title and
+                    // seamlessly resume tracking on the top-ranked backup source.
+                    let failover_enabled = state_ref
+                        .sources
+                        .get_network_config()
+                        .cf_solver
+                        .auto_failover_on_cf;
+                    let mut recovered: Option<(String, String, String, Vec<yejian_sources::unified::UnifiedChapter>)> =
+                        None;
+                    if failover_enabled && !work.title.trim().is_empty() {
+                        let hub_f = state_ref.sources.clone();
+                        let title_f = work.title.clone();
+                        let failed_sid = work.source_id.clone();
+                        if let Ok(Some(found)) = tokio::task::spawn_blocking(move || {
+                            try_failover_followed_work(&hub_f, &title_f, &failed_sid)
+                        })
+                        .await
+                        {
+                            recovered = Some(found);
+                        }
+                    }
+
+                    if let Some((new_sid, new_sname, new_mkey, chapters)) = recovered {
+                        let prev_known: HashSet<String> =
+                            work.known_chapter_keys.iter().cloned().collect();
+                        let read_states: HashMap<String, ChapterReadState> = state_ref
+                            .extra_db
+                            .list_chapter_read_states(&work.work_key)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|s| (s.chapter_key.clone(), s))
+                            .collect();
+
+                        let mut new_count = 0usize;
+                        let mut unread_count = 0usize;
+                        let mut all_keys = Vec::with_capacity(chapters.len());
+                        for ch in &chapters {
+                            all_keys.push(ch.key.clone());
+                            if !prev_known.contains(&ch.key) {
+                                new_count += 1;
+                            }
+                            let is_completed = read_states
+                                .get(&ch.key)
+                                .is_some_and(|st| st.completed && !st.explicitly_unread);
+                            if !is_completed {
+                                unread_count += 1;
+                            }
+                        }
+
+                        if let Some(latest) = chapters.first() {
+                            work.latest_chapter = Some(if latest.title.trim().is_empty() {
+                                latest.key.clone()
+                            } else {
+                                latest.title.clone()
+                            });
+                            work.latest_chapter_key = Some(latest.key.clone());
+                        }
+                        work.source_id = new_sid;
+                        work.manga_key = new_mkey;
+                        work.known_chapter_keys = all_keys;
+                        work.unread_count = unread_count;
+                        if new_count > 0 || work.updated_at == 0 {
+                            work.updated_at = now;
+                        }
+                        work.last_checked_at = Some(now);
+                        work.health = "healthy".to_string();
+                        work.last_error = Some(format!("原源异常，已自动换源至「{new_sname}」续追"));
+                        (new_count, false)
+                    } else {
+                        work.health = classify_error_health(&msg).to_string();
+                        work.last_error = Some(msg);
+                        work.last_checked_at = Some(now);
+                        (0, true)
+                    }
                 }
                 Err(join_err) => {
                     work.health = "degraded".to_string();
@@ -313,4 +385,54 @@ fn classify_error_health(msg: &str) -> &'static str {
     } else {
         "degraded"
     }
+}
+
+/// Searches other enabled healthy sources for the same normalized manga title
+/// and returns `(source_id, source_name, manga_key, chapters)` from the #1
+/// ranked working backup source when the primary followed source fails.
+fn try_failover_followed_work(
+    hub: &yejian_sources::unified::UnifiedSourceHub,
+    title: &str,
+    failed_source_id: &str,
+) -> Option<(
+    String,
+    String,
+    String,
+    Vec<yejian_sources::unified::UnifiedChapter>,
+)> {
+    let target_norm = yejian_sources::dedup::normalize_manga_title(title);
+    if target_norm.is_empty() {
+        return None;
+    }
+
+    let other_sources: Vec<String> = hub
+        .list_sources()
+        .into_iter()
+        .filter(|s| s.enabled && s.id != failed_source_id)
+        .map(|s| s.id)
+        .collect();
+    if other_sources.is_empty() {
+        return None;
+    }
+
+    let search_query = yejian_sources::dedup::clean_search_query_title(title);
+    let report = hub.global_search(0, &search_query, Some(other_sources), 3);
+    let rank_ctx = hub.build_dedup_rank_context();
+    let groups = yejian_sources::dedup::group_and_rank_global_search(&report.results, &rank_ctx);
+
+    let matched = groups
+        .into_iter()
+        .find(|g| g.normalized_title == target_norm)?;
+
+    for cand in matched.items {
+        if cand.source_id == failed_source_id {
+            continue;
+        }
+        if let Ok(chapters) = hub.get_chapters(&cand.source_id, &cand.key)
+            && !chapters.is_empty()
+        {
+            return Some((cand.source_id, cand.source_name, cand.key, chapters));
+        }
+    }
+    None
 }

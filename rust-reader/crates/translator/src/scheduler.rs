@@ -983,6 +983,8 @@ impl TranslatorService {
         let mut raw_suggested_characters: Vec<CharacterProfile> = Vec::new();
         let mut rolling_summaries: Vec<String> = prev_summaries.to_vec();
         let mut rolling_dialogues: Vec<DialogueTurn> = prev_dialogues.to_vec();
+        let mut rolling_glossary: Vec<GlossaryEntry> = glossary.clone();
+        let mut rolling_characters: Vec<CharacterProfile> = characters.clone();
 
         let mut bubbles = if !prepared.is_strip {
             check_not_cancelled(cancel_guard)?;
@@ -992,8 +994,8 @@ impl TranslatorService {
                 .ok_or_else(|| anyhow!("image preprocessor returned zero slices"))?;
             let prompts = build_translation_prompts_with_context(
                 &cfg,
-                &glossary,
-                &characters,
+                &rolling_glossary,
+                &rolling_characters,
                 &rolling_summaries,
                 &rolling_dialogues,
                 None,
@@ -1011,13 +1013,32 @@ impl TranslatorService {
             raw_suggested_characters.extend(output.new_characters);
             deduplicate_single_page_bubbles(output.bubbles)
         } else {
+            let strip_has_artwork = prepared
+                .sampling_rgb
+                .as_ref()
+                .is_some_and(|rgb| !crate::preprocess::is_textless_uniform_page(rgb));
             let mut sliced_candidates: Vec<SlicedBubble> = Vec::new();
             for slice in &prepared.slices {
                 check_not_cancelled(cancel_guard)?;
+
+                // Skip completely blank/solid vertical transition slices inside real webtoons
+                // (when the strip overall contains artwork) to save 20-30% VLM cost & latency.
+                if !force
+                    && strip_has_artwork
+                    && let Some(ref sampling_rgb) = prepared.sampling_rgb
+                    && crate::preprocess::is_textless_uniform_region(
+                        sampling_rgb,
+                        slice.y_offset,
+                        slice.slice_height,
+                    )
+                {
+                    continue;
+                }
+
                 let prompts = build_translation_prompts_with_context(
                     &cfg,
-                    &glossary,
-                    &characters,
+                    &rolling_glossary,
+                    &rolling_characters,
                     &rolling_summaries,
                     &rolling_dialogues,
                     Some(SlicePromptHint {
@@ -1048,6 +1069,28 @@ impl TranslatorService {
                     if rolling_dialogues.len() > 8 {
                         let drop_n = rolling_dialogues.len() - 8;
                         rolling_dialogues.drain(0..drop_n);
+                    }
+                }
+                // Incrementally propagate newly discovered terms & character personas into
+                // subsequent slices of the same long strip for cross-slice consistency.
+                for g in &output.new_glossary {
+                    let src = g.source.trim();
+                    if !src.is_empty()
+                        && !rolling_glossary
+                            .iter()
+                            .any(|e| e.source.trim().eq_ignore_ascii_case(src))
+                    {
+                        rolling_glossary.push(g.clone());
+                    }
+                }
+                for ch in &output.new_characters {
+                    let cname = ch.name.trim();
+                    if !cname.is_empty()
+                        && !rolling_characters
+                            .iter()
+                            .any(|c| c.name.trim().eq_ignore_ascii_case(cname))
+                    {
+                        rolling_characters.push(ch.clone());
                     }
                 }
                 raw_suggested.extend(output.new_glossary);

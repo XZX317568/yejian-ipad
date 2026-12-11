@@ -75,6 +75,24 @@ pub struct DedupMangaGroup {
     pub items: Vec<DedupMangaItem>,
 }
 
+/// Cleans a manga title into a readable search query by stripping bracketed
+/// release annotations (`[完整版]`, `(全彩)`, `【汉化】`) and trailing volume/chapter
+/// suffixes (`Vol.1`, `第12话`) while preserving spaces for upstream search engines.
+pub fn clean_search_query_title(title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let stripped_brackets = strip_bracket_annotations(trimmed);
+    let stripped_suffixes = strip_trailing_volume_chapter_suffixes(&stripped_brackets);
+    let cleaned = stripped_suffixes.trim();
+    if cleaned.is_empty() {
+        trimmed.to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
 /// Normalizes a manga title for cross-ecosystem duplicate matching:
 /// 1. Strips common bracketed annotations such as `[完整版]`, `(全彩)`, `【汉化】`, `[RAW]`.
 /// 2. Strips trailing volume/chapter suffixes such as `Vol.1`, `Volume 2`, `第1卷`, `第12话`.

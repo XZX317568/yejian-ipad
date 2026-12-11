@@ -307,6 +307,11 @@ impl OpdsClient {
 
     pub fn get_chapters(&self, manga_key: &str) -> Result<Vec<UnifiedChapter>> {
         if let Some(decoded) = decode_key_payload(manga_key) {
+            // Prefer live series/chapter feed (`nav_url`) when present so updates
+            // reflect new volumes and detect dead upstream servers accurately.
+            if let Some(nav_url) = decoded.get("nav_url").and_then(Value::as_str) {
+                return self.chapters_from_feed(nav_url);
+            }
             if let Some(pse_url) = decoded.get("pse_url").and_then(Value::as_str) {
                 let count = decoded.get("pse_count").and_then(Value::as_u64).unwrap_or(0);
                 let title = decoded
@@ -328,9 +333,6 @@ impl OpdsClient {
                     url: Some(pse_url.to_string()),
                     lang: None,
                 }]);
-            }
-            if let Some(nav_url) = decoded.get("nav_url").and_then(Value::as_str) {
-                return self.chapters_from_feed(nav_url);
             }
             if let Some(acq_url) = decoded.get("acq_url").and_then(Value::as_str) {
                 let title = decoded

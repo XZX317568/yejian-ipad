@@ -412,10 +412,13 @@ impl DownloadManager {
         let _ = self.extra_db.update_download_task(task);
         self.emit_task(task);
 
-        let mut downloaded_files: Vec<(usize, PathBuf)> = Vec::with_capacity(pages.len());
+        // Step 2: Fetch missing pages with bounded 4-way concurrency + automatic
+        // per-page retry (2 retries with short backoff) while preserving pause,
+        // cancel, and exact resume from already-cached disk pages.
+        let mut downloaded_files: Vec<(usize, PathBuf)> = Vec::new();
         let mut first_page_error: Option<String> = None;
+        let mut pending: Vec<(usize, UnifiedPage)> = Vec::new();
 
-        // Step 2: Per-page fetch with retry, resume support, and integrity validation.
         for (idx, page) in pages.iter().enumerate() {
             if self.shutdown.load(Ordering::SeqCst) {
                 bail!("server shutting down");
@@ -426,42 +429,114 @@ impl DownloadManager {
             if control.pause.load(Ordering::SeqCst) {
                 bail!("download paused");
             }
-
             if let Some(existing) = find_cached_page(&work_dir, idx) {
                 downloaded_files.push((idx, existing));
                 task.completed_pages += 1;
-                task.updated_at = now_millis();
-                let _ = self.extra_db.update_download_task(task);
-                self.emit_task(task);
-                continue;
+            } else {
+                pending.push((idx, page.clone()));
             }
-
-            match self.fetch_single_page(&task.source_id, page, control).await {
-                Ok(bytes) => {
-                    let ext = image_ext_for_bytes(&bytes);
-                    let target = work_dir.join(format!("page_{idx:05}.{ext}"));
-                    std::fs::write(&target, &bytes)
-                        .with_context(|| format!("write downloaded page {idx}"))?;
-                    downloaded_files.push((idx, target));
-                    task.completed_pages += 1;
-                }
-                Err(err) => {
-                    if self.shutdown.load(Ordering::SeqCst)
-                        || control.cancel.load(Ordering::SeqCst)
-                        || control.pause.load(Ordering::SeqCst)
-                    {
-                        return Err(err);
-                    }
-                    task.failed_pages += 1;
-                    if first_page_error.is_none() {
-                        first_page_error = Some(format!("第 {} 页失败: {err:#}", idx + 1));
-                    }
-                }
-            }
-
+        }
+        if task.completed_pages > 0 {
             task.updated_at = now_millis();
             let _ = self.extra_db.update_download_task(task);
             self.emit_task(task);
+        }
+
+        if !pending.is_empty() {
+            use futures_util::stream::{FuturesUnordered, StreamExt};
+            const MAX_CONCURRENT_PAGES: usize = 4;
+            let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PAGES));
+            let mut futs = FuturesUnordered::new();
+
+            for (idx, page) in pending {
+                let source_id = task.source_id.clone();
+                let work_dir_c = work_dir.clone();
+                let ctl = control.clone();
+                let sem_c = Arc::clone(&sem);
+
+                futs.push(async move {
+                    let _permit = sem_c
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| (idx, anyhow::anyhow!("download semaphore closed")))?;
+                    if self.shutdown.load(Ordering::SeqCst) {
+                        return Err((idx, anyhow::anyhow!("server shutting down")));
+                    }
+                    if ctl.cancel.load(Ordering::SeqCst) {
+                        return Err((idx, anyhow::anyhow!("download cancelled")));
+                    }
+                    if ctl.pause.load(Ordering::SeqCst) {
+                        return Err((idx, anyhow::anyhow!("download paused")));
+                    }
+
+                    // Up to 2 automatic retries with short backoff for flaky CDNs.
+                    let mut last_err: Option<anyhow::Error> = None;
+                    for attempt in 0..3u8 {
+                        if attempt > 0 {
+                            let delay = if attempt == 1 { 350 } else { 900 };
+                            tokio::time::sleep(Duration::from_millis(delay)).await;
+                            if self.shutdown.load(Ordering::SeqCst) {
+                                return Err((idx, anyhow::anyhow!("server shutting down")));
+                            }
+                            if ctl.cancel.load(Ordering::SeqCst) {
+                                return Err((idx, anyhow::anyhow!("download cancelled")));
+                            }
+                            if ctl.pause.load(Ordering::SeqCst) {
+                                return Err((idx, anyhow::anyhow!("download paused")));
+                            }
+                        }
+                        match self.fetch_single_page(&source_id, &page, &ctl).await {
+                            Ok(bytes) => {
+                                let ext = image_ext_for_bytes(&bytes);
+                                let target = work_dir_c.join(format!("page_{idx:05}.{ext}"));
+                                if let Err(werr) = std::fs::write(&target, &bytes)
+                                    .with_context(|| format!("write downloaded page {idx}"))
+                                {
+                                    return Err((idx, werr));
+                                }
+                                return Ok((idx, target));
+                            }
+                            Err(err) => {
+                                if self.shutdown.load(Ordering::SeqCst)
+                                    || ctl.cancel.load(Ordering::SeqCst)
+                                    || ctl.pause.load(Ordering::SeqCst)
+                                {
+                                    return Err((idx, err));
+                                }
+                                last_err = Some(err);
+                            }
+                        }
+                    }
+                    Err((
+                        idx,
+                        last_err.unwrap_or_else(|| anyhow::anyhow!("page download failed")),
+                    ))
+                });
+            }
+
+            while let Some(res) = futs.next().await {
+                match res {
+                    Ok((idx, target)) => {
+                        downloaded_files.push((idx, target));
+                        task.completed_pages += 1;
+                    }
+                    Err((idx, err)) => {
+                        if self.shutdown.load(Ordering::SeqCst)
+                            || control.cancel.load(Ordering::SeqCst)
+                            || control.pause.load(Ordering::SeqCst)
+                        {
+                            return Err(err);
+                        }
+                        task.failed_pages += 1;
+                        if first_page_error.is_none() {
+                            first_page_error = Some(format!("第 {} 页失败: {err:#}", idx + 1));
+                        }
+                    }
+                }
+                task.updated_at = now_millis();
+                let _ = self.extra_db.update_download_task(task);
+                self.emit_task(task);
+            }
         }
 
         // Strict completeness guard: never fabricate completion when pages are missing.
