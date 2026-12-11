@@ -15,21 +15,22 @@ use tokio::sync::{Notify, Semaphore};
 
 use crate::cache::TranslationCache;
 use crate::glossary::{
-    SlicePromptHint, build_compact_retranslate_prompts, build_translation_prompts_with_context,
-    compute_context_hash_with_options,
+    SlicePromptHint, build_compact_retranslate_prompts, build_explain_bubble_prompts,
+    build_translation_prompts_with_context, compute_context_hash_with_style_and_options,
 };
 use crate::hanzi_skip::apply_hanzi_equivalence_skip;
 use crate::models::{
-    BubblePatch, BubbleTranslation, CharacterProfile, CompactBubbleRequest, DialogueTurn,
-    GlossaryEntry, PageTranslationResult, TranslationStats, TranslatorConfig, compute_page_hash,
-    extract_recent_dialogues,
+    BubbleExplainRequest, BubbleExplanation, BubblePatch, BubbleTranslation, CharacterProfile,
+    CompactBubbleRequest, DialogueTurn, GlossaryEntry, PageTranslationResult, TranslationStats,
+    TranslatorConfig, compute_page_hash, extract_recent_dialogues,
 };
 use crate::preprocess::{
     SlicedBubble, box_iou, deduplicate_single_page_bubbles, deduplicate_slice_bubbles,
     make_sliced_bubble, prepare_page_images,
 };
 use crate::provider::{
-    call_provider_compact_bubbles, call_provider_test_connection, call_provider_translate_slice,
+    call_provider_compact_bubbles, call_provider_explain_bubble, call_provider_test_connection,
+    call_provider_translate_slice,
 };
 use crate::visual::refine_bubbles_visually;
 
@@ -262,11 +263,12 @@ impl TranslatorService {
             self.inner.cache.get_characters(&resolved_work_id)?
         };
 
-        let context_hash = compute_context_hash_with_options(
+        let context_hash = compute_context_hash_with_style_and_options(
             &glossary,
             &characters,
             &cfg.style_prompt,
             &source_lang,
+            cfg.effective_style_preset(),
             cfg.skip_readable_hanzi,
             cfg.smart_sfx_style,
         );
@@ -465,6 +467,28 @@ impl TranslatorService {
                 output.prompt_tokens,
                 output.completion_tokens,
             )
+    }
+
+    /// Runs an image-free, text-only deep explanation for a single manga speech bubble,
+    /// recording real upstream token usage into `translations.sqlite3`.
+    pub async fn explain_bubble(&self, req: &BubbleExplainRequest) -> Result<BubbleExplanation> {
+        if req.original.trim().is_empty() && req.translated.trim().is_empty() {
+            return Err(anyhow::Error::new(CompactError::BadRequest(
+                "original 和 translated 不能同时为空".to_string(),
+            )));
+        }
+        let cfg = self.get_config();
+        let prompts = build_explain_bubble_prompts(&cfg, req);
+        let output = call_provider_explain_bubble(&cfg, &prompts).await?;
+
+        let _ = self.inner.cache.record_extra_token_usage(
+            "explain",
+            req.work_id.as_deref().unwrap_or(""),
+            req.page_hash.as_deref().unwrap_or(""),
+            output.prompt_tokens,
+            output.completion_tokens,
+        );
+        Ok(output.explanation)
     }
 
     /// Returns all glossary terms saved for `work_id` (locked terms first).
@@ -704,11 +728,12 @@ impl TranslatorService {
 
         let glossary = self.inner.cache.get_glossary(work_id)?;
         let characters = self.inner.cache.get_characters(work_id)?;
-        let context_hash = compute_context_hash_with_options(
+        let context_hash = compute_context_hash_with_style_and_options(
             &glossary,
             &characters,
             &cfg.style_prompt,
             &source_lang,
+            cfg.effective_style_preset(),
             cfg.skip_readable_hanzi,
             cfg.smart_sfx_style,
         );

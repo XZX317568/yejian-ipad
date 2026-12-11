@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 
 use crate::glossary::PromptBundle;
 use crate::models::{
-    BubbleTranslation, CharacterProfile, GlossaryEntry, ProviderKind, TranslatorConfig,
-    is_loopback_url,
+    BubbleExplanation, BubbleTranslation, CharacterProfile, GlossaryEntry, ProviderKind,
+    TranslatorConfig, is_loopback_url,
 };
 
 /// Minimum box width/height (in `0..=1000` normalized units) accepted as a real bubble.
@@ -36,6 +36,14 @@ pub struct ProviderInferenceOutput {
 #[derive(Debug, Clone)]
 pub struct CompactInferenceOutput {
     pub items: Vec<(String, String)>,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+}
+
+/// Text-only bubble deep explanation output returned by any provider (no image upload).
+#[derive(Debug, Clone)]
+pub struct ExplainInferenceOutput {
+    pub explanation: BubbleExplanation,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
 }
@@ -105,6 +113,18 @@ pub async fn call_provider_compact_bubbles(
     match cfg.provider {
         ProviderKind::GeminiNative => gemini_compact_bubbles(cfg, prompts).await,
         ProviderKind::OpenAiCompatible => openai_compact_bubbles(cfg, prompts).await,
+    }
+}
+
+/// Dispatches an image-free, text-only deep explanation request for a single manga bubble.
+pub async fn call_provider_explain_bubble(
+    cfg: &TranslatorConfig,
+    prompts: &PromptBundle,
+) -> Result<ExplainInferenceOutput> {
+    validate_provider_config(cfg)?;
+    match cfg.provider {
+        ProviderKind::GeminiNative => gemini_explain_bubble(cfg, prompts).await,
+        ProviderKind::OpenAiCompatible => openai_explain_bubble(cfg, prompts).await,
     }
 }
 
@@ -245,6 +265,19 @@ fn gemini_compact_response_schema() -> Value {
             }
         },
         "required": ["items"]
+    })
+}
+
+fn gemini_explain_response_schema() -> Value {
+    json!({
+        "type": "OBJECT",
+        "properties": {
+            "literal": { "type": "STRING" },
+            "nuance": { "type": "STRING" },
+            "cultural_note": { "type": "STRING" },
+            "tone": { "type": "STRING" }
+        },
+        "required": ["literal", "nuance", "cultural_note", "tone"]
     })
 }
 
@@ -641,6 +674,127 @@ async fn openai_compact_bubbles(
     Ok(parsed)
 }
 
+async fn gemini_explain_bubble(
+    cfg: &TranslatorConfig,
+    prompts: &PromptBundle,
+) -> Result<ExplainInferenceOutput> {
+    let base_url = cfg.normalized_base_url();
+    let model = cfg.effective_model();
+    let url = gemini_generate_content_url(&base_url, &model);
+    let client = build_http_client(&base_url, cfg.effective_timeout_secs())?;
+
+    let payload = json!({
+        "system_instruction": {
+            "parts": [
+                { "text": prompts.system_prompt }
+            ]
+        },
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    { "text": prompts.user_prompt }
+                ]
+            }
+        ],
+        "generationConfig": {
+            "temperature": 0.3,
+            "responseMimeType": "application/json",
+            "responseSchema": gemini_explain_response_schema()
+        }
+    });
+
+    let body_bytes =
+        serde_json::to_vec(&payload).context("serialize Gemini explain bubble request")?;
+    let resp = client
+        .post(&url)
+        .header(CONTENT_TYPE, "application/json")
+        .header("x-goog-api-key", cfg.api_key.trim())
+        .body(body_bytes)
+        .send()
+        .await
+        .map_err(|err| {
+            anyhow!(
+                "Gemini 气泡解说请求失败 ({}): {}",
+                cfg.redacted_summary(),
+                redact_secret(&err.to_string(), &cfg.api_key)
+            )
+        })?;
+
+    let status = resp.status();
+    let raw_body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format_http_error(
+            "Gemini",
+            status.as_u16(),
+            &raw_body,
+            &cfg.api_key,
+        ));
+    }
+
+    let root: Value = serde_json::from_str(&raw_body)
+        .context("parse Gemini explain HTTP response envelope as JSON")?;
+    let (prompt_tokens, completion_tokens) = extract_gemini_usage(&root);
+    let content_text = extract_gemini_text(&root)?;
+    let mut parsed = parse_explain_bubble_output(&content_text)?;
+    parsed.prompt_tokens = prompt_tokens;
+    parsed.completion_tokens = completion_tokens;
+    Ok(parsed)
+}
+
+async fn openai_explain_bubble(
+    cfg: &TranslatorConfig,
+    prompts: &PromptBundle,
+) -> Result<ExplainInferenceOutput> {
+    let base_url = cfg.normalized_base_url();
+    let model = cfg.effective_model();
+    let url = openai_chat_completions_url(&base_url);
+    let client = build_http_client(&base_url, cfg.effective_timeout_secs())?;
+
+    let build_payload = |with_response_format: bool| -> Value {
+        let mut obj = json!({
+            "model": model,
+            "temperature": 0.3,
+            "messages": [
+                { "role": "system", "content": prompts.system_prompt },
+                { "role": "user", "content": prompts.user_prompt }
+            ]
+        });
+        if with_response_format {
+            obj["response_format"] = json!({ "type": "json_object" });
+        }
+        obj
+    };
+
+    let (status, raw_body) =
+        send_openai_post(&client, &url, cfg, &build_payload(true)).await?;
+    let (final_status, final_body) = if status == 400
+        && raw_body.to_ascii_lowercase().contains("response_format")
+    {
+        send_openai_post(&client, &url, cfg, &build_payload(false)).await?
+    } else {
+        (status, raw_body)
+    };
+
+    if !(200..300).contains(&final_status) {
+        return Err(format_http_error(
+            "OpenAI-compatible",
+            final_status,
+            &final_body,
+            &cfg.api_key,
+        ));
+    }
+
+    let root: Value = serde_json::from_str(&final_body)
+        .context("parse OpenAI-compatible explain HTTP response envelope as JSON")?;
+    let (prompt_tokens, completion_tokens) = extract_openai_usage(&root);
+    let content_text = extract_openai_text(&root)?;
+    let mut parsed = parse_explain_bubble_output(&content_text)?;
+    parsed.prompt_tokens = prompt_tokens;
+    parsed.completion_tokens = completion_tokens;
+    Ok(parsed)
+}
+
 async fn send_openai_post(
     client: &Client,
     url: &str,
@@ -978,6 +1132,47 @@ pub fn parse_compact_retranslate_output(raw_text: &str) -> Result<CompactInferen
 
     Ok(CompactInferenceOutput {
         items,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+    })
+}
+
+/// Fault-tolerant parser for text-only bubble deep explanation JSON output.
+pub fn parse_explain_bubble_output(raw_text: &str) -> Result<ExplainInferenceOutput> {
+    let root = extract_json_object_value(raw_text)
+        .context("模型返回内容不包含合法的气泡解说 JSON 对象")?;
+    let obj = root
+        .as_object()
+        .ok_or_else(|| anyhow!("气泡解说 JSON 根节点必须是对象"))?;
+
+    let get_str = |keys: &[&str]| -> String {
+        for key in keys {
+            if let Some(s) = obj.get(*key).and_then(Value::as_str) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+        String::new()
+    };
+
+    let literal = get_str(&["literal", "literal_translation", "direct"]);
+    let nuance = get_str(&["nuance", "tone_nuance", "explanation"]);
+    let cultural_note = get_str(&["cultural_note", "cultural", "notes", "trivia"]);
+    let tone = get_str(&["tone", "mood", "attitude"]);
+
+    if literal.is_empty() && nuance.is_empty() && cultural_note.is_empty() && tone.is_empty() {
+        bail!("气泡解说 JSON 缺少有效解说字段");
+    }
+
+    Ok(ExplainInferenceOutput {
+        explanation: BubbleExplanation {
+            literal,
+            nuance,
+            cultural_note,
+            tone,
+        },
         prompt_tokens: 0,
         completion_tokens: 0,
     })

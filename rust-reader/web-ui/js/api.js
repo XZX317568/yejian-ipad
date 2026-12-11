@@ -140,6 +140,9 @@ export const api = {
   cleanCache(opts) {
     return request('POST', '/api/storage/clean-cache', opts);
   },
+  getTransferInfo(opts) {
+    return request('GET', '/api/system/transfer-info', { silent: true, ...opts });
+  },
 
   // ── 2. 书库与追更 ──
   getLibrary({ q = '', category = '', sort = '', includeTrash = false } = {}, opts) {
@@ -370,6 +373,12 @@ export const api = {
     return request('POST', '/api/translate/compact', {
       body: payload,
       silent: true,
+      ...opts,
+    });
+  },
+  explainBubble(payload, opts) {
+    return request('POST', '/api/translate/explain', {
+      body: payload,
       ...opts,
     });
   },

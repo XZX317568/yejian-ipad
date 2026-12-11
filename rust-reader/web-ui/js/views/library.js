@@ -305,6 +305,112 @@ function openBatchCategoryModal(ids, onDone) {
   });
 }
 
+async function fetchTransferInfo() {
+  if (typeof api.getTransferInfo === 'function') {
+    return api.getTransferInfo();
+  }
+  const resp = await fetch('/api/system/transfer-info', {
+    method: 'GET',
+    credentials: 'same-origin',
+    headers: { Accept: 'application/json' },
+  });
+  if (!resp.ok) {
+    throw new Error(`获取传书信息失败 (HTTP ${resp.status})`);
+  }
+  return resp.json();
+}
+
+async function copyTextToClipboard(text) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  const ok = document.execCommand('copy');
+  document.body.removeChild(ta);
+  if (!ok) throw new Error('复制失败');
+}
+
+function openWifiTransferModal() {
+  openModal({
+    title: 'Wi-Fi 无线传书',
+    sheet: true,
+    bodyHtml: `
+      <div class="wifi-transfer-modal" id="wifi-transfer-body">
+        <div class="wifi-transfer-loading">正在获取局域网传书地址与二维码…</div>
+      </div>
+    `,
+    footerHtml: `
+      <button type="button" class="btn btn-secondary" data-modal-close>关闭</button>
+    `,
+    onMount: async (panel) => {
+      const body = panel.querySelector('#wifi-transfer-body');
+      try {
+        const info = await fetchTransferInfo();
+        const url = String(info?.url || '');
+        const ip = String(info?.ip || '127.0.0.1');
+        const qrSvg = String(info?.qr_svg || '');
+        const isLoopback = ip === '127.0.0.1' || ip === 'localhost';
+
+        body.innerHTML = `
+          <div class="wifi-qr-wrap">
+            <div class="wifi-qr-card" aria-label="Wi-Fi 传书二维码">${qrSvg}</div>
+          </div>
+          <div class="wifi-url-section">
+            <div class="wifi-url-label">局域网传书网址</div>
+            <div class="wifi-url-row">
+              <code class="wifi-url-code" id="wifi-transfer-url">${esc(url)}</code>
+              <button type="button" class="btn btn-primary wifi-copy-btn" id="wifi-copy-btn">
+                <span>一键复制</span>
+              </button>
+            </div>
+          </div>
+          ${isLoopback ? `
+            <div class="wifi-loopback-note">
+              当前仅检测到本机回环地址（127.0.0.1），若需电脑或手机扫码上传，请确保已连接 Wi-Fi 并以局域网模式启动服务。
+            </div>
+          ` : ''}
+          <ol class="wifi-steps">
+            <li>确保电脑或手机与当前 iPad 连接在同一局域网 Wi-Fi 下。</li>
+            <li>用手机扫描上方二维码，或在电脑浏览器中打开上述网址。</li>
+            <li>拖拽或选择 <strong>.cbz / .zip / .cbr / .tar</strong> 文件上传，完成后书库自动刷新。</li>
+          </ol>
+        `;
+
+        const copyBtn = body.querySelector('#wifi-copy-btn');
+        copyBtn?.addEventListener('click', async () => {
+          try {
+            await copyTextToClipboard(url);
+            bridge.haptic('light');
+            showToast('传书网址已复制', 'success');
+            const span = copyBtn.querySelector('span');
+            if (span) {
+              span.textContent = '已复制';
+              setTimeout(() => { span.textContent = '一键复制'; }, 1800);
+            }
+          } catch {
+            showToast('复制失败，请长按网址手动复制', 'error');
+          }
+        });
+      } catch (err) {
+        body.innerHTML = `
+          <div class="diag-card is-error">
+            <div class="diag-copy">
+              <p class="diag-msg">${esc(err?.message || '无法获取 Wi-Fi 传书信息')}</p>
+            </div>
+          </div>
+        `;
+      }
+    },
+  });
+}
+
 export async function renderLibraryView(container, actions, { skipFetch = false } = {}) {
   if (!skipFetch) {
     try {
@@ -331,6 +437,9 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
         <div class="page-actions">
           <button type="button" class="btn btn-primary" data-action="import-local">
             ${iconHtml('upload', 'icon-sm')}<span>导入</span>
+          </button>
+          <button type="button" class="btn btn-secondary wifi-transfer-btn" data-action="wifi-transfer">
+            ${iconHtml('share', 'icon-sm')}<span>Wi-Fi 传书</span>
           </button>
           <button type="button" class="btn btn-secondary" data-action="toggle-select" aria-pressed="${selecting}">
             <span>${selecting ? '完成' : '多选'}</span>
@@ -457,6 +566,10 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
         } else if (picked?.kind === 'files' && picked.files.length) {
           await actions.importFiles(picked.files);
         }
+        return;
+      }
+      if (act === 'wifi-transfer') {
+        openWifiTransferModal();
         return;
       }
       if (act === 'goto-discover') {

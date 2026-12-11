@@ -7,9 +7,9 @@ use http::{Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
 use serde::Deserialize;
 use yejian_translator::{
-    BubblePatch, CharacterProfile, CompactBubbleRequest, CompactError, DialogueTurn,
-    GlossaryEntry, PrefetchEvent, PrefetchPageItem, ProviderKind, TranslatorConfig,
-    compute_page_hash, extract_recent_dialogues,
+    BubbleExplainRequest, BubblePatch, CharacterProfile, CompactBubbleRequest, CompactError,
+    DialogueTurn, GlossaryEntry, PrefetchEvent, PrefetchPageItem, ProviderKind, TranslatorConfig,
+    compute_page_hash, extract_recent_dialogues, parse_style_preset,
 };
 
 use crate::http_util::{
@@ -544,6 +544,41 @@ pub async fn handle_compact_bubbles(
     }
 }
 
+/// `POST /api/translate/explain`
+///
+/// Runs image-free, text-only deep explanation for a single manga speech bubble
+/// (literal translation, tone/nuance, cultural notes, and tone tag).
+pub async fn handle_explain_bubble(
+    state: Arc<AppState>,
+    req: Request<Incoming>,
+) -> Response<ServerBody> {
+    let body: BubbleExplainRequest = match read_json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if body.original.trim().is_empty() && body.translated.trim().is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "empty_explain_input",
+            "at least one of original or translated is required",
+        );
+    }
+
+    match state.translator.explain_bubble(&body).await {
+        Ok(explanation) => ok_json(&explanation),
+        Err(err) => match err.downcast_ref::<CompactError>() {
+            Some(CompactError::BadRequest(msg)) => {
+                error_response(StatusCode::BAD_REQUEST, "empty_explain_input", msg.clone())
+            }
+            _ => error_response(
+                StatusCode::BAD_GATEWAY,
+                "explain_failed",
+                format!("{err:#}"),
+            ),
+        },
+    }
+}
+
 /// `GET / PUT / POST /api/translate/characters/:work_id`
 pub async fn handle_characters(
     state: Arc<AppState>,
@@ -789,6 +824,7 @@ fn config_to_sanitized_json(cfg: &TranslatorConfig, ready: bool) -> serde_json::
         "target_lang": cfg.target_lang,
         "source_lang": cfg.source_lang,
         "style_prompt": cfg.style_prompt,
+        "style_preset": cfg.effective_style_preset(),
         "prefetch_ahead": cfg.prefetch_ahead,
         "max_image_edge": cfg.max_image_edge,
         "strip_aspect_threshold": cfg.strip_aspect_threshold,
@@ -846,6 +882,16 @@ fn apply_config_patch(
     }
     if let Some(v) = obj.get("style_prompt").and_then(|v| v.as_str()) {
         cfg.style_prompt = v.to_string();
+    }
+    if let Some(v) = obj.get("style_preset").and_then(|v| v.as_str()) {
+        let canonical = parse_style_preset(v).map_err(|err| {
+            error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_style_preset",
+                format!("{err}"),
+            )
+        })?;
+        cfg.style_preset = canonical.to_string();
     }
     if let Some(v) = obj.get("prefetch_ahead").and_then(|v| v.as_u64()) {
         cfg.prefetch_ahead = (v as usize).min(6);

@@ -5,6 +5,7 @@ pub mod library;
 pub mod reader;
 pub mod sources;
 pub mod system;
+pub mod transfer;
 pub mod translate;
 
 use std::sync::Arc;
@@ -49,6 +50,11 @@ pub async fn dispatch(state: Arc<AppState>, req: Request<Incoming>) -> Response<
             );
         }
         return dispatch_api(state, method, &path, query.as_deref(), req).await;
+    }
+
+    // LAN Wi-Fi book transfer page (validates ?token= internally).
+    if path == "/transfer" && method == Method::GET {
+        return transfer::handle_transfer_page(state, req).await;
     }
 
     // Static WebUI resources + SPA fallback.
@@ -103,6 +109,9 @@ async fn dispatch_api(
         }
         ["api", "storage", "clean-cache"] if method == Method::POST => {
             system::handle_clean_cache(state).await
+        }
+        ["api", "system", "transfer-info"] if method == Method::GET => {
+            transfer::handle_transfer_info(state, req).await
         }
         ["api", "settings", "app"] => system::handle_app_settings(state, &method, req).await,
         ["api", "backup", "export"] if method == Method::POST => {
@@ -310,6 +319,9 @@ async fn dispatch_api(
         }
         ["api", "translate", "compact"] if method == Method::POST => {
             translate::handle_compact_bubbles(state, req).await
+        }
+        ["api", "translate", "explain"] if method == Method::POST => {
+            translate::handle_explain_bubble(state, req).await
         }
         ["api", "translate", "prefetch"] if method == Method::POST => {
             translate::handle_prefetch(state, req).await

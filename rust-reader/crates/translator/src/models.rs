@@ -22,6 +22,29 @@ pub const DEFAULT_SOURCE_LANG: &str = "auto";
 /// Default manga translation style guidance.
 pub const DEFAULT_STYLE_PROMPT: &str =
     "自然流畅的现代中文口语，忠实保留角色性格、情绪张力与漫画节奏，拒绝生硬机翻腔。";
+/// Default manga translation style preset (`"natural" | "shonen" | "light_novel" | "literal"`).
+pub const DEFAULT_STYLE_PRESET: &str = "natural";
+
+/// Normalizes a translation style preset identifier to one of the 4 canonical presets.
+pub fn normalize_style_preset(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "shonen" => "shonen",
+        "light_novel" | "light-novel" | "lightnovel" => "light_novel",
+        "literal" => "literal",
+        _ => DEFAULT_STYLE_PRESET,
+    }
+}
+
+/// Validates and parses an explicit style preset value from API input.
+pub fn parse_style_preset(raw: &str) -> Result<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "natural" => Ok("natural"),
+        "shonen" => Ok("shonen"),
+        "light_novel" | "light-novel" | "lightnovel" => Ok("light_novel"),
+        "literal" => Ok("literal"),
+        other => bail!("unsupported style_preset: {other} (expected natural, shonen, light_novel, or literal)"),
+    }
+}
 
 /// Multimodal VLM protocol provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -73,6 +96,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_style_preset() -> String {
+    DEFAULT_STYLE_PRESET.to_string()
+}
+
 fn is_false(v: &bool) -> bool {
     !*v
 }
@@ -89,6 +116,9 @@ pub struct TranslatorConfig {
     pub target_lang: String,
     pub source_lang: String,
     pub style_prompt: String,
+    /// Translation tone/style preset: `"natural" | "shonen" | "light_novel" | "literal"`.
+    #[serde(default = "default_style_preset")]
+    pub style_preset: String,
     pub prefetch_ahead: usize,
     pub max_image_edge: u32,
     pub strip_aspect_threshold: f32,
@@ -115,6 +145,7 @@ impl Default for TranslatorConfig {
             target_lang: DEFAULT_TARGET_LANG.to_string(),
             source_lang: DEFAULT_SOURCE_LANG.to_string(),
             style_prompt: DEFAULT_STYLE_PROMPT.to_string(),
+            style_preset: DEFAULT_STYLE_PRESET.to_string(),
             prefetch_ahead: 2,
             max_image_edge: 1600,
             strip_aspect_threshold: 2.4,
@@ -197,6 +228,11 @@ impl TranslatorConfig {
         } else {
             trimmed.to_string()
         }
+    }
+
+    /// Returns canonical style preset (`"natural" | "shonen" | "light_novel" | "literal"`).
+    pub fn effective_style_preset(&self) -> &'static str {
+        normalize_style_preset(&self.style_preset)
     }
 
     /// Returns clamped maximum longest image edge (`512..=4096`).
@@ -349,6 +385,32 @@ pub struct CompactBubbleRequest {
     pub target_max_chars: usize,
     #[serde(default)]
     pub direction: String,
+}
+
+/// Request payload for image-free text-only bubble idiom/nuance deep explanation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BubbleExplainRequest {
+    #[serde(default)]
+    pub work_id: Option<String>,
+    #[serde(default)]
+    pub page_hash: Option<String>,
+    #[serde(default)]
+    pub bubble_id: Option<String>,
+    #[serde(default)]
+    pub original: String,
+    #[serde(default)]
+    pub translated: String,
+    #[serde(default)]
+    pub context: Option<String>,
+}
+
+/// Structured deep explanation for a single manga bubble.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BubbleExplanation {
+    pub literal: String,
+    pub nuance: String,
+    pub cultural_note: String,
+    pub tone: String,
 }
 
 /// Full translation result for a single manga page.

@@ -57,6 +57,18 @@ const AI_TEMPLATES = [
   },
 ];
 
+const STYLE_PRESETS = [
+  { id: 'natural', label: '自然地道', desc: '口语流畅、贴合角色语气' },
+  { id: 'shonen', label: '热血少年', desc: '张力饱满、台词干脆有力' },
+  { id: 'light_novel', label: '轻小说吐槽', desc: '节奏轻快、保留网感与吐槽味' },
+  { id: 'literal', label: '忠实直译', desc: '紧贴原句结构与字面含义' },
+];
+
+function normalizeStylePreset(preset) {
+  const s = String(preset || '').trim().toLowerCase();
+  return STYLE_PRESETS.some((it) => it.id === s) ? s : 'natural';
+}
+
 let currentSettingsContainer = null;
 let lastExportedBackupPath = '';
 
@@ -228,6 +240,7 @@ export async function renderSettingsView(container, actions) {
     model: trCfgRes?.model || 'gemini-2.5-flash',
     target_lang: trCfgRes?.target_lang || 'zh-CN',
     source_lang: trCfgRes?.source_lang || 'auto',
+    style_preset: normalizeStylePreset(trCfgRes?.style_preset),
     style_prompt: trCfgRes?.style_prompt || '自然口语化的漫画中文翻译，忠实原意并保留角色语气张力。',
     prefetch_ahead: Number(trCfgRes?.prefetch_ahead ?? 2),
     max_image_edge: Number(trCfgRes?.max_image_edge ?? 1600),
@@ -382,6 +395,22 @@ export async function renderSettingsView(container, actions) {
             <div class="field-group">
               <label class="field-label" for="tr-max-edge">送译图像长边上限（px）</label>
               <input id="tr-max-edge" class="input" type="number" min="800" max="3200" step="100" value="${trCfg.max_image_edge}" />
+            </div>
+          </div>
+
+          <div class="field-group">
+            <span class="field-label">翻译文风预设</span>
+            <div class="tr-style-preset-grid" id="tr-style-preset-group" role="radiogroup" aria-label="翻译文风预设">
+              ${STYLE_PRESETS.map((preset) => `
+                <button type="button"
+                        class="tr-style-preset-btn ${trCfg.style_preset === preset.id ? 'active' : ''}"
+                        data-style-preset="${preset.id}"
+                        role="radio"
+                        aria-checked="${trCfg.style_preset === preset.id}">
+                  <span class="tr-style-preset-name">${esc(preset.label)}</span>
+                  <span class="tr-style-preset-desc">${esc(preset.desc)}</span>
+                </button>
+              `).join('')}
             </div>
           </div>
 
@@ -600,6 +629,7 @@ export async function renderSettingsView(container, actions) {
 
   // ── 2. AI 翻译配置与实测连接 ──
   let selectedProvider = trCfg.provider;
+  let selectedStylePreset = trCfg.style_preset;
 
   const setProviderUi = (nextProv) => {
     selectedProvider = normalizeProvider(nextProv);
@@ -610,6 +640,22 @@ export async function renderSettingsView(container, actions) {
 
   container.querySelectorAll('#tr-provider-seg [data-provider]').forEach((btn) => {
     btn.addEventListener('click', () => setProviderUi(btn.dataset.provider));
+  });
+
+  const setStylePresetUi = (nextPreset) => {
+    selectedStylePreset = normalizeStylePreset(nextPreset);
+    container.querySelectorAll('#tr-style-preset-group [data-style-preset]').forEach((b) => {
+      const active = b.dataset.stylePreset === selectedStylePreset;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-checked', String(active));
+    });
+  };
+
+  container.querySelectorAll('#tr-style-preset-group [data-style-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      setStylePresetUi(btn.dataset.stylePreset);
+      bridge.haptic('light');
+    });
   });
 
   container.querySelectorAll('[data-ai-tpl]').forEach((btn) => {
@@ -633,6 +679,7 @@ export async function renderSettingsView(container, actions) {
     model: container.querySelector('#tr-model').value.trim(),
     target_lang: container.querySelector('#tr-target-lang').value,
     source_lang: container.querySelector('#tr-source-lang').value,
+    style_preset: selectedStylePreset,
     style_prompt: container.querySelector('#tr-style-prompt').value.trim(),
     prefetch_ahead: Math.max(0, Math.min(6, Number(container.querySelector('#tr-prefetch').value) || 0)),
     max_image_edge: Math.max(800, Math.min(3200, Number(container.querySelector('#tr-max-edge').value) || 1600)),

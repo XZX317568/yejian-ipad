@@ -3348,3 +3348,184 @@ fn c_abi_start_health_and_stop() {
 
     yejian_v6_stop_server();
 }
+
+#[tokio::test]
+async fn translate_style_preset_and_explain_endpoint_work() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let mock_addr = listener.local_addr().expect("mock addr");
+    let (mock_stop, mut stop_rx) = oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(|req: http::Request<hyper::body::Incoming>| async move {
+                            let uri = req.uri().to_string();
+                            let is_gemini = uri.contains(":generateContent");
+                            let body_bytes = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(|c| c.to_bytes())
+                                .unwrap_or_default();
+                            let body_str = String::from_utf8_lossy(&body_bytes);
+                            assert!(
+                                !body_str.contains("image_url") && !body_str.contains("inline_data"),
+                                "explain endpoint must send zero images"
+                            );
+                            let explain_json = json!({
+                                "literal": "字面直译示例",
+                                "nuance": "带有轻松吐槽语感",
+                                "cultural_note": "常见二次元表达",
+                                "tone": "轻快吐槽"
+                            });
+                            let resp_json = if is_gemini {
+                                json!({
+                                    "candidates": [{
+                                        "content": { "parts": [{ "text": explain_json.to_string() }] },
+                                        "finishReason": "STOP"
+                                    }],
+                                    "usageMetadata": {
+                                        "promptTokenCount": 33,
+                                        "candidatesTokenCount": 22
+                                    }
+                                })
+                            } else {
+                                json!({
+                                    "choices": [{
+                                        "message": { "role": "assistant", "content": explain_json.to_string() }
+                                    }],
+                                    "usage": {
+                                        "prompt_tokens": 44,
+                                        "completion_tokens": 26
+                                    }
+                                })
+                            };
+                            let bytes = serde_json::to_vec(&resp_json).unwrap();
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from(bytes)))
+                                    .unwrap(),
+                            )
+                        });
+                        let _ = http1::Builder::new().serve_connection(io, svc).await;
+                    });
+                }
+            }
+        }
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let server = start_test_server(tmp.path().join("data"), tmp.path().join("ui"), false).await;
+    let client = http_client();
+    let base = server.base_url();
+
+    // 1. Default config returns style_preset = "natural"; invalid preset returns 400.
+    let (st, cfg_init) = get_json(&client, &format!("{base}/api/translate/config"), &server.token).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cfg_init["style_preset"], "natural");
+
+    let (st, bad_preset) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/config"),
+        &server.token,
+        &json!({ "style_preset": "unknown_style" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_preset["code"], "invalid_style_preset");
+
+    // 2. Empty original + translated returns 400 empty_explain_input.
+    let (st, empty_err) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/explain"),
+        &server.token,
+        &json!({ "original": "   ", "translated": "" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(empty_err["code"], "empty_explain_input");
+
+    // 3. Configure Gemini Native with light_novel preset and call POST /api/translate/explain.
+    let (st, cfg_gem) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/config"),
+        &server.token,
+        &json!({
+            "enabled": true,
+            "provider": "gemini_native",
+            "base_url": format!("http://{mock_addr}"),
+            "api_key": "AIza-explain-route-test",
+            "model": "gemini-2.5-flash",
+            "style_preset": "light_novel"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cfg_gem["style_preset"], "light_novel");
+
+    let (st, exp_gem) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/explain"),
+        &server.token,
+        &json!({
+            "work_id": "w1",
+            "original": "マジかよ",
+            "translated": "不是吧"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(exp_gem["literal"], "字面直译示例");
+    assert_eq!(exp_gem["tone"], "轻快吐槽");
+
+    // 4. Switch to OpenAI Compatible and call POST /api/translate/explain again.
+    let (st, cfg_oai) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/config"),
+        &server.token,
+        &json!({
+            "provider": "open_ai_compatible",
+            "base_url": format!("http://{mock_addr}/v1"),
+            "model": "gpt-4o-mini",
+            "style_preset": "literal"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cfg_oai["style_preset"], "literal");
+
+    let (st, exp_oai) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/explain"),
+        &server.token,
+        &json!({
+            "original": "なるほど",
+            "translated": "原来如此"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(exp_oai["cultural_note"], "常见二次元表达");
+
+    // 5. Verify both calls accumulated token usage in /api/translate/stats.
+    let (st, stats) = get_json(&client, &format!("{base}/api/translate/stats"), &server.token).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(stats["total_prompt_tokens"], 33 + 44);
+    assert_eq!(stats["total_completion_tokens"], 22 + 26);
+
+    let _ = mock_stop.send(());
+    server.shutdown().await;
+}

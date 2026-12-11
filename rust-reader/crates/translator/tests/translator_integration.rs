@@ -2112,3 +2112,182 @@ async fn falsifier_r3_cross_work_shared_page_hash_isolation_and_same_ms_edits() 
         "compact_bubbles must stay text-only"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn style_preset_isolates_cache_and_explain_bubble_supports_both_protocols() {
+    use yejian_translator::BubbleExplainRequest;
+
+    let server = MockServer::start(|req| async move {
+        let is_gemini = req.uri.contains(":generateContent");
+        let body = req.json_body();
+        let body_str = body.to_string();
+
+        if body_str.contains("深度解说单个气泡台词") {
+            if is_gemini {
+                let parts = body["contents"][0]["parts"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                assert!(
+                    parts.iter().all(|p| p.get("inline_data").is_none()),
+                    "Gemini explain must be text-only without inline_data"
+                );
+                let explain_json = json!({
+                    "literal": "别开玩笑了！",
+                    "nuance": "带有强烈震惊与反驳情绪，口语化偏粗犷。",
+                    "cultural_note": "日漫常见吐槽与怒吼句式『ふざけるな』的口语缩略。",
+                    "tone": "愤怒反驳"
+                });
+                return (StatusCode::OK, gemini_ok_response(explain_json, 45, 35));
+            } else {
+                assert!(
+                    !body_str.contains("image_url"),
+                    "OpenAI explain must be text-only without image_url"
+                );
+                let explain_json = json!({
+                    "literal": "真是拿你没办法啊。",
+                    "nuance": "表面无奈实则宠溺，语气温和轻松。",
+                    "cultural_note": "『やれやれ』在二次元作品中常用于无奈吐槽。",
+                    "tone": "无奈宠溺"
+                });
+                let resp = json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": format!("```json\n{}\n```", explain_json)
+                        }
+                    }],
+                    "usage": { "prompt_tokens": 50, "completion_tokens": 40 }
+                });
+                return (StatusCode::OK, resp.to_string());
+            }
+        }
+
+        let translated = if body_str.contains("热血少年（shonen）") {
+            "冲啊！绝不退缩！"
+        } else {
+            "走吧，我们出发。"
+        };
+        let model_json = json!({
+            "page_summary": "角色准备出发。",
+            "bubbles": [{
+                "id": "b1",
+                "box_2d": [100, 100, 260, 320],
+                "kind": "dialogue",
+                "direction": "vertical",
+                "original": "行くぞ！",
+                "translated": translated,
+                "bg_color": "#FFFFFF",
+                "text_color": "#111111",
+                "confidence": 0.95
+            }],
+            "new_glossary": [],
+            "new_characters": []
+        });
+        (StatusCode::OK, gemini_ok_response(model_json, 200, 80))
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let svc = TranslatorService::open(tmp.path()).unwrap();
+
+    // 1. Default style_preset is "natural".
+    assert_eq!(svc.get_config().effective_style_preset(), "natural");
+
+    svc.save_config(TranslatorConfig {
+        enabled: true,
+        provider: ProviderKind::GeminiNative,
+        base_url: server.base_url(),
+        api_key: "AIza-style-explain-test".to_string(),
+        model: "gemini-2.5-flash".to_string(),
+        style_preset: "natural".to_string(),
+        ..TranslatorConfig::default()
+    })
+    .unwrap();
+
+    let page = make_test_png(600, 900, [255, 255, 255]);
+    let r_natural = svc
+        .translate_page("work-style", &page, &[], false)
+        .await
+        .unwrap();
+    assert!(!r_natural.from_cache);
+    assert_eq!(r_natural.bubbles[0].translated, "走吧，我们出发。");
+    assert_eq!(server.hits(), 1);
+
+    // Repeat with same preset -> cache hit.
+    let r_natural_cached = svc
+        .translate_page("work-style", &page, &[], false)
+        .await
+        .unwrap();
+    assert!(r_natural_cached.from_cache);
+    assert_eq!(server.hits(), 1);
+
+    // Switch style_preset -> "shonen" must NOT hit "natural" cache and must inject shonen prompt.
+    let mut cfg = svc.get_config();
+    cfg.style_preset = "shonen".to_string();
+    svc.save_config(cfg).unwrap();
+
+    let r_shonen = svc
+        .translate_page("work-style", &page, &[], false)
+        .await
+        .unwrap();
+    assert!(!r_shonen.from_cache);
+    assert_eq!(r_shonen.bubbles[0].translated, "冲啊！绝不退缩！");
+    assert_eq!(server.hits(), 2);
+
+    // 2. Explain bubble via Gemini Native (zero image) and verify token stats accumulate.
+    let stats_before = svc.stats().unwrap();
+    let exp_gemini = svc
+        .explain_bubble(&BubbleExplainRequest {
+            work_id: Some("work-style".to_string()),
+            page_hash: Some(r_shonen.page_hash.clone()),
+            bubble_id: Some("b1".to_string()),
+            original: "ふざけんな！".to_string(),
+            translated: "别开玩笑了！".to_string(),
+            context: Some("战斗对峙场景".to_string()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(exp_gemini.literal, "别开玩笑了！");
+    assert_eq!(exp_gemini.tone, "愤怒反驳");
+
+    let stats_after_gemini = svc.stats().unwrap();
+    assert_eq!(
+        stats_after_gemini.total_prompt_tokens,
+        stats_before.total_prompt_tokens + 45
+    );
+    assert_eq!(
+        stats_after_gemini.total_completion_tokens,
+        stats_before.total_completion_tokens + 35
+    );
+
+    // 3. Switch provider to OpenAI Compatible and test fenced-JSON explain parsing + token stats.
+    let mut cfg_oai = svc.get_config();
+    cfg_oai.provider = ProviderKind::OpenAiCompatible;
+    cfg_oai.model = "gpt-4o-mini".to_string();
+    svc.save_config(cfg_oai).unwrap();
+
+    let exp_oai = svc
+        .explain_bubble(&BubbleExplainRequest {
+            work_id: Some("work-style".to_string()),
+            page_hash: None,
+            bubble_id: None,
+            original: "やれやれ".to_string(),
+            translated: "真是拿你没办法".to_string(),
+            context: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(exp_oai.tone, "无奈宠溺");
+    assert!(exp_oai.cultural_note.contains("やれやれ"));
+
+    let stats_after_oai = svc.stats().unwrap();
+    assert_eq!(
+        stats_after_oai.total_prompt_tokens,
+        stats_after_gemini.total_prompt_tokens + 50
+    );
+    assert_eq!(
+        stats_after_oai.total_completion_tokens,
+        stats_after_gemini.total_completion_tokens + 40
+    );
+}

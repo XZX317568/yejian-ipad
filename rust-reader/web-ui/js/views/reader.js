@@ -21,6 +21,16 @@ import {
   formatRelativeTime,
 } from '../state.js';
 import { createTranslateController } from './translate-overlay.js';
+import {
+  DEFAULT_ENHANCE_STATE,
+  loadEnhanceState,
+  saveEnhanceState,
+  isEnhanceDefault,
+  getEnhanceBadges,
+  buildEnhanceFilterCss,
+  applyEnhanceToRoot,
+  applyCropToImage,
+} from './reader-enhance.js';
 
 const DEFAULT_PREFS = {
   direction: 'rtl',     // rtl | ltr | webtoon
@@ -229,6 +239,7 @@ export async function openReader(opts = {}, actions = {}) {
     currentPage: Math.max(0, Number(opts.startPage) || 0),
     pageFraction: 0,
     prefs: { ...DEFAULT_PREFS },
+    enhance: loadEnhanceState(),
     prefsLayers: {},
     prefsExplanations: null,
     activeScope: opts.bookId ? 'book' : (opts.sourceId ? 'source' : 'user_default'),
@@ -426,6 +437,7 @@ export async function closeReader({ silent = false } = {}) {
     root.innerHTML = '';
     root.hidden = true;
     root.classList.remove('hud-visible', 'is-crop');
+    delete root.dataset.nightDim;
   }
 
   bridge.setKeepAwake(false);
@@ -442,29 +454,18 @@ function getVisiblePages(session) {
   return spreads[spreadIdx] || [session.currentPage];
 }
 
-function getImageFilterCss(prefs) {
-  const parts = [];
-  if (prefs.brightness !== 100) parts.push(`brightness(${prefs.brightness}%)`);
-  if (prefs.contrast !== 100) parts.push(`contrast(${prefs.contrast}%)`);
-  return parts.length ? parts.join(' ') : 'none';
+function getImageFilterCss(session) {
+  return buildEnhanceFilterCss(session?.enhance || DEFAULT_ENHANCE_STATE);
 }
 
 function applyVisualPrefs(session, root) {
-  root.classList.toggle('is-crop', Boolean(session.prefs.crop));
-  const tint = root.querySelector('.reader-warmth-tint');
-  if (tint) {
-    const alpha = clamp((Number(session.prefs.warmth) || 0) / 100, 0, 0.42);
-    tint.style.backgroundColor = `rgba(255, 178, 86, ${alpha.toFixed(3)})`;
-  }
-  const filterVal = getImageFilterCss(session.prefs);
-  root.querySelectorAll('.reader-page-img').forEach((img) => {
-    img.style.filter = filterVal;
-  });
+  applyEnhanceToRoot(root, session.enhance);
 }
 
 function mountReaderShell(session, root) {
   root.innerHTML = `
     <div class="reader-warmth-tint" aria-hidden="true"></div>
+    <div class="reader-dim-tint" aria-hidden="true"></div>
     <div class="reader-stage" id="reader-stage"></div>
     <div class="reader-corner-pill" id="reader-corner-pill"></div>
     <div id="reader-status-slot"></div>
@@ -818,7 +819,7 @@ function renderPagedStage(session, root, stage, { transitionDir = 'none' } = {})
   const visiblePages = spreads[spreadIdx] || [session.currentPage];
   const isDouble = visiblePages.length > 1;
   const isRtl = session.prefs.direction === 'rtl';
-  const filterCss = getImageFilterCss(session.prefs);
+  const filterCss = getImageFilterCss(session);
   let enterClass = '';
   if (transitionDir === 'next') {
     enterClass = isRtl ? 'is-enter-from-left' : 'is-enter-from-right';
@@ -865,6 +866,9 @@ function renderPagedStage(session, root, stage, { transitionDir = 'none' } = {})
           updateHud(session);
           return;
         }
+      }
+      if (session.enhance?.autoCrop) {
+        applyCropToImage(img, true);
       }
       if (frame && session.translator) {
         session.translator.renderOverlayInto(frame, pgIdx);
@@ -1254,7 +1258,7 @@ function scrollWebtoonToAnchor(session, stage, pageIdx, fraction = 0) {
 function updateWebtoonWindow(session, stage) {
   const minKeep = Math.max(0, session.currentPage - VIRTUAL_RADIUS);
   const maxKeep = Math.min(session.pages.length - 1, session.currentPage + VIRTUAL_RADIUS);
-  const filterCss = getImageFilterCss(session.prefs);
+  const filterCss = getImageFilterCss(session);
 
   // 1. 卸载离开 ±3 窗口的页面 DOM 与位图内存（根治 E03）
   for (const mountedIdx of Array.from(session.mountedStripPages)) {
@@ -1303,6 +1307,9 @@ function updateWebtoonWindow(session, stage) {
           session.pageHeights.set(idx, renderedH);
           slot.style.minHeight = `${renderedH}px`;
         }
+      }
+      if (session.enhance?.autoCrop) {
+        applyCropToImage(img, true);
       }
       if (frame && session.translator) {
         session.translator.renderOverlayInto(frame, idx);
@@ -1514,13 +1521,11 @@ function renderAaPopover(session, root) {
   }
 
   const p = session.prefs;
+  const enh = session.enhance || loadEnhanceState();
   const activeLayer = resolveLayerLabel(session.prefsLayers);
   const isWebtoon = p.direction === 'webtoon';
-  const activeImageBadges = [];
-  if (p.crop) activeImageBadges.push('裁边');
-  if (p.warmth > 0) activeImageBadges.push(`暖色 ${p.warmth}%`);
-  if (p.brightness !== 100) activeImageBadges.push(`亮度 ${p.brightness}%`);
-  if (p.contrast !== 100) activeImageBadges.push(`对比 ${p.contrast}%`);
+  const activeImageBadges = getEnhanceBadges(enh);
+  const enhIsDefault = isEnhanceDefault(enh);
 
   host.innerHTML = `
     <div class="reader-popover" role="dialog" aria-label="阅读显示设置">
@@ -1581,31 +1586,46 @@ function renderAaPopover(session, root) {
 
       <div class="pop-section">
         <div class="pop-row">
-          <span class="pop-label">画面与护眼微调</span>
-          ${activeImageBadges.length ? `<span class="badge badge-amber">${esc(activeImageBadges.join(' · '))}</span>` : '<span class="text-muted" style="font-size:11px;">原画未修饰</span>'}
+          <span class="pop-label">画面与护眼</span>
+          <div class="pop-enhance-actions">
+            <span id="aa-enhance-badge">${activeImageBadges.length ? `<span class="badge badge-amber">${esc(activeImageBadges.join(' · '))}</span>` : '<span class="text-muted" style="font-size:11px;">原画未修饰</span>'}</span>
+            ${!enhIsDefault ? '<button type="button" class="pop-enhance-reset" id="aa-enhance-reset-btn">恢复默认</button>' : ''}
+          </div>
         </div>
         <div class="pop-row">
           <div>
-            <div class="pop-label">安全自动裁边（可逆）</div>
-            <div class="text-muted" style="font-size:11px;">轻柔裁去白边，切条漫/分页均保持可见可关</div>
+            <div class="pop-label">精准自动裁白边</div>
+            <div class="text-muted" style="font-size:11px;">智能识别四边白/黑边距（上限 18%），不误切气泡</div>
           </div>
           <label class="switch">
-            <input type="checkbox" id="aa-crop-chk" ${p.crop ? 'checked' : ''} />
+            <input type="checkbox" id="aa-crop-chk" ${enh.autoCrop ? 'checked' : ''} />
             <span class="switch-track"></span>
           </label>
         </div>
 
+        <div class="pop-row" style="margin-top:2px;">
+          <div>
+            <div class="pop-label">深夜防刺眼压白</div>
+            <div class="text-muted" style="font-size:11px;">柔和压低高光与微暖纸色，不反色不毁画风</div>
+          </div>
+          <div class="segmented" id="aa-nightdim-seg">
+            <button type="button" class="segmented-item ${enh.nightDim === 'off' ? 'active' : ''}" data-night-dim="off">关闭</button>
+            <button type="button" class="segmented-item ${enh.nightDim === 'soft' ? 'active' : ''}" data-night-dim="soft">柔和</button>
+            <button type="button" class="segmented-item ${enh.nightDim === 'deep' ? 'active' : ''}" data-night-dim="deep">深度</button>
+          </div>
+        </div>
+
         <div>
-          <div class="pop-row"><span class="pop-label">暖色护眼</span><span class="text-muted" style="font-size:12px;">${p.warmth}%</span></div>
-          <input type="range" class="pop-slider" id="aa-warmth" min="0" max="40" step="2" value="${p.warmth}" />
+          <div class="pop-row"><span class="pop-label">对比度增强</span><span class="pop-value-num" id="aa-contrast-val">${enh.contrast}%</span></div>
+          <input type="range" class="pop-slider" id="aa-contrast" min="90" max="130" step="2" value="${enh.contrast}" />
         </div>
         <div>
-          <div class="pop-row"><span class="pop-label">画面亮度</span><span class="text-muted" style="font-size:12px;">${p.brightness}%</span></div>
-          <input type="range" class="pop-slider" id="aa-brightness" min="60" max="115" step="5" value="${p.brightness}" />
+          <div class="pop-row"><span class="pop-label">暖色护眼</span><span class="pop-value-num" id="aa-warmth-val">${enh.warmth}%</span></div>
+          <input type="range" class="pop-slider" id="aa-warmth" min="0" max="40" step="2" value="${enh.warmth}" />
         </div>
         <div>
-          <div class="pop-row"><span class="pop-label">画面对比度</span><span class="text-muted" style="font-size:12px;">${p.contrast}%</span></div>
-          <input type="range" class="pop-slider" id="aa-contrast" min="85" max="125" step="5" value="${p.contrast}" />
+          <div class="pop-row"><span class="pop-label">画面亮度</span><span class="pop-value-num" id="aa-brightness-val">${enh.brightness}%</span></div>
+          <input type="range" class="pop-slider" id="aa-brightness" min="60" max="115" step="5" value="${enh.brightness}" />
         </div>
       </div>
 
@@ -1645,26 +1665,62 @@ function renderAaPopover(session, root) {
     savePrefPatch(session, root, { spread_offset: e.target.checked ? 1 : 0 }, { rerenderStage: true });
   });
 
+  const updateEnhanceBadgeInline = () => {
+    const badgeEl = pop?.querySelector('#aa-enhance-badge');
+    if (!badgeEl) return;
+    const badges = getEnhanceBadges(session.enhance);
+    badgeEl.innerHTML = badges.length
+      ? `<span class="badge badge-amber">${esc(badges.join(' · '))}</span>`
+      : '<span class="text-muted" style="font-size:11px;">原画未修饰</span>';
+  };
+
+  const commitEnhance = (patch, { rerenderPop = false } = {}) => {
+    session.enhance = saveEnhanceState({ ...session.enhance, ...patch });
+    applyVisualPrefs(session, root);
+    if (rerenderPop) {
+      renderAaPopover(session, root);
+    } else {
+      updateEnhanceBadgeInline();
+    }
+  };
+
   pop?.querySelector('#aa-crop-chk')?.addEventListener('change', (e) => {
-    savePrefPatch(session, root, { crop: e.target.checked });
+    commitEnhance({ autoCrop: e.target.checked }, { rerenderPop: true });
   });
 
-  const bindSlider = (id, key) => {
+  pop?.querySelectorAll('#aa-nightdim-seg [data-night-dim]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      commitEnhance({ nightDim: btn.dataset.nightDim }, { rerenderPop: true });
+    });
+  });
+
+  const bindEnhanceSlider = (id, valId, key) => {
     const el = pop?.querySelector(id);
+    const valEl = pop?.querySelector(valId);
     if (!el) return;
     el.addEventListener('input', () => {
-      session.prefs[key] = Number(el.value);
-      applyVisualPrefs(session, root);
+      const nextVal = Number(el.value);
+      if (valEl) valEl.textContent = `${nextVal}%`;
+      commitEnhance({ [key]: nextVal }, { rerenderPop: false });
     });
     el.addEventListener('change', () => {
-      savePrefPatch(session, root, { [key]: Number(el.value) });
+      commitEnhance({ [key]: Number(el.value) }, { rerenderPop: true });
     });
   };
-  bindSlider('#aa-warmth', 'warmth');
-  bindSlider('#aa-brightness', 'brightness');
-  bindSlider('#aa-contrast', 'contrast');
+  bindEnhanceSlider('#aa-contrast', '#aa-contrast-val', 'contrast');
+  bindEnhanceSlider('#aa-warmth', '#aa-warmth-val', 'warmth');
+  bindEnhanceSlider('#aa-brightness', '#aa-brightness-val', 'brightness');
+
+  pop?.querySelector('#aa-enhance-reset-btn')?.addEventListener('click', () => {
+    session.enhance = saveEnhanceState(DEFAULT_ENHANCE_STATE);
+    applyVisualPrefs(session, root);
+    renderAaPopover(session, root);
+    showToast('已恢复默认画面与护眼设置', 'info');
+  });
 
   pop?.querySelector('#aa-reset-btn')?.addEventListener('click', async () => {
+    session.enhance = saveEnhanceState(DEFAULT_ENHANCE_STATE);
+    applyVisualPrefs(session, root);
     await savePrefPatch(session, root, {}, { rerenderStage: true, reset: true });
     showToast('已恢复默认阅读设置', 'info');
   });

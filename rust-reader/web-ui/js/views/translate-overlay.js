@@ -37,6 +37,18 @@ const KIND_LABELS = {
   sign: '招牌/标识',
 };
 
+const STYLE_PRESETS = [
+  { id: 'natural', label: '自然地道', desc: '口语流畅、贴合角色语气' },
+  { id: 'shonen', label: '热血少年', desc: '张力饱满、台词干脆有力' },
+  { id: 'light_novel', label: '轻小说吐槽', desc: '节奏轻快、保留网感与吐槽味' },
+  { id: 'literal', label: '忠实直译', desc: '紧贴原句结构与字面含义' },
+];
+
+function normalizeStylePreset(preset) {
+  const s = String(preset || '').trim().toLowerCase();
+  return STYLE_PRESETS.some((it) => it.id === s) ? s : 'natural';
+}
+
 function normalizeGlossaryList(res) {
   if (Array.isArray(res)) return res;
   if (Array.isArray(res?.entries)) return res.entries;
@@ -280,6 +292,10 @@ export function createTranslateController(ctx) {
     compactingPages: new Set(), // pageHash 正在纯文本精简中
     compactTimers: new Map(),   // pageHash -> timeoutId
     animatedPages: new Map(),   // pageIndex -> versionKey（仅首次/重译淡入，零闪烁）
+    explainCache: new Map(),    // `${pageHash}:${bubbleId}` -> { literal, nuance, cultural_note, tone }
+    explainErrors: new Map(),   // `${pageHash}:${bubbleId}` -> string
+    explainLoadingKey: '',      // 正在解说的缓存键
+    explainExpandedKey: '',     // 当前展开的解说缓存键
     batchPrefetch: {
       status: 'idle',           // 'idle' | 'running' | 'paused' | 'completed' | 'cancelled'
       total: 0,
@@ -679,8 +695,120 @@ export function createTranslateController(ctx) {
   function selectBubble(pageIndex, bubbleId) {
     state.selected = { pageIndex, bubbleId };
     state.editing = false;
+    state.explainExpandedKey = '';
     ctx.onReRenderOverlays?.();
     renderBilingualCard();
+  }
+
+  function makeExplainKey(pageIndex, pageHash, bubbleId) {
+    const hashPart = String(pageHash || `page_${pageIndex}`);
+    return `${hashPart}:${String(bubbleId ?? '')}`;
+  }
+
+  function renderExplainSlot(slotEl, { pageIndex, result, bubble, onRetry }) {
+    if (!slotEl) return;
+    slotEl.replaceChildren();
+    const key = makeExplainKey(pageIndex, result?.page_hash, bubble?.id);
+    if (state.explainExpandedKey !== key) return;
+
+    if (state.explainLoadingKey === key) {
+      const loading = document.createElement('div');
+      loading.className = 'bilingual-explain-card is-loading';
+      loading.setAttribute('role', 'status');
+      loading.setAttribute('aria-live', 'polite');
+
+      const dot = document.createElement('span');
+      dot.className = 'translate-pulse-dot';
+      dot.setAttribute('aria-hidden', 'true');
+
+      const label = document.createElement('span');
+      label.textContent = '正在解析原意、语气与文化梗…';
+
+      loading.append(dot, label);
+      slotEl.appendChild(loading);
+      return;
+    }
+
+    const errMsg = state.explainErrors.get(key);
+    if (errMsg) {
+      const errBox = document.createElement('div');
+      errBox.className = 'bilingual-explain-card is-error';
+
+      const msgEl = document.createElement('div');
+      msgEl.className = 'bilingual-explain-error-msg';
+      msgEl.textContent = errMsg;
+
+      const retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.className = 'btn btn-secondary btn-sm bilingual-explain-retry';
+      retryBtn.textContent = '重试解说';
+      retryBtn.addEventListener('click', () => {
+        if (typeof onRetry === 'function') onRetry();
+      });
+
+      errBox.append(msgEl, retryBtn);
+      slotEl.appendChild(errBox);
+      return;
+    }
+
+    const data = state.explainCache.get(key);
+    if (!data) return;
+
+    const panel = document.createElement('div');
+    panel.className = 'bilingual-explain-card';
+    panel.setAttribute('role', 'region');
+    panel.setAttribute('aria-label', '双语深度解说');
+
+    const head = document.createElement('div');
+    head.className = 'bilingual-explain-head';
+
+    const title = document.createElement('span');
+    title.className = 'bilingual-explain-title';
+    title.textContent = '词典与语境解说';
+    head.appendChild(title);
+
+    const toneText = String(data.tone || '').trim();
+    if (toneText) {
+      const toneBadge = document.createElement('span');
+      toneBadge.className = 'bilingual-explain-tone';
+      toneBadge.textContent = toneText;
+      head.appendChild(toneBadge);
+    }
+    panel.appendChild(head);
+
+    const sections = [
+      { label: '字面直译', value: String(data.literal || '').trim() },
+      { label: '语气与语感', value: String(data.nuance || '').trim() },
+      { label: '文化梗 / 注释', value: String(data.cultural_note || '').trim() },
+    ];
+
+    let renderedCount = 0;
+    for (const sec of sections) {
+      if (!sec.value) continue;
+      renderedCount += 1;
+      const item = document.createElement('div');
+      item.className = 'bilingual-explain-section';
+
+      const labelEl = document.createElement('div');
+      labelEl.className = 'bilingual-explain-label';
+      labelEl.textContent = sec.label;
+
+      const bodyEl = document.createElement('div');
+      bodyEl.className = 'bilingual-explain-text';
+      bodyEl.textContent = sec.value;
+
+      item.append(labelEl, bodyEl);
+      panel.appendChild(item);
+    }
+
+    if (renderedCount === 0) {
+      const emptyEl = document.createElement('div');
+      emptyEl.className = 'bilingual-explain-text';
+      emptyEl.textContent = '暂无更多补充解说。';
+      panel.appendChild(emptyEl);
+    }
+
+    slotEl.appendChild(panel);
   }
 
   function renderBilingualCard() {
@@ -701,6 +829,9 @@ export function createTranslateController(ctx) {
     const canManualCompact = !bubble.user_edited
       && !visual.keepOriginal
       && Array.from(String(bubble.translated || '').trim()).length >= 8;
+    const explainKey = makeExplainKey(pageIndex, result?.page_hash, bubble.id);
+    const isExplainOpen = state.explainExpandedKey === explainKey;
+    const canExplain = Boolean(String(bubble.original || '').trim() || String(bubble.translated || '').trim());
 
     const card = document.createElement('div');
     card.className = 'bilingual-card';
@@ -741,6 +872,11 @@ export function createTranslateController(ctx) {
         <div class="bilingual-translated">${esc(bubble.translated || '（无译文）')}</div>
         ${bubble.notes ? `<div class="bilingual-notes">注释：${esc(bubble.notes)}</div>` : ''}
         <div class="bilingual-actions">
+          ${canExplain ? `
+            <button type="button" class="btn btn-secondary btn-sm bilingual-explain-btn ${isExplainOpen ? 'is-active' : ''}" data-bi="explain" aria-expanded="${isExplainOpen}">
+              ${iconHtml('sparkles', 'icon-sm')}<span>${isExplainOpen ? '收起解说' : '解说梗/原意'}</span>
+            </button>
+          ` : ''}
           <button type="button" class="btn btn-secondary btn-sm" data-bi="edit">
             ${iconHtml('edit', 'icon-sm')}<span>微调译文</span>
           </button>
@@ -764,6 +900,7 @@ export function createTranslateController(ctx) {
             ${iconHtml('users', 'icon-sm')}<span>角色人设</span>
           </button>
         </div>
+        <div class="bilingual-explain-slot" data-explain-slot></div>
       `}
     `;
 
@@ -940,6 +1077,83 @@ export function createTranslateController(ctx) {
         suggestedCharacters: result?.suggested_characters || [],
       });
     });
+
+    const explainSlot = card.querySelector('[data-explain-slot]');
+    const runExplainRequest = async ({ force = false } = {}) => {
+      state.explainExpandedKey = explainKey;
+      const explainBtn = card.querySelector('[data-bi="explain"]');
+      if (explainBtn) {
+        explainBtn.classList.add('is-active');
+        explainBtn.setAttribute('aria-expanded', 'true');
+        const labelSpan = explainBtn.querySelector('span');
+        if (labelSpan) labelSpan.textContent = '收起解说';
+      }
+
+      if (!force && state.explainCache.has(explainKey)) {
+        state.explainErrors.delete(explainKey);
+        renderExplainSlot(explainSlot, { pageIndex, result, bubble, onRetry: () => runExplainRequest({ force: true }) });
+        return;
+      }
+
+      if (state.explainLoadingKey === explainKey) return;
+      state.explainLoadingKey = explainKey;
+      state.explainErrors.delete(explainKey);
+      renderExplainSlot(explainSlot, { pageIndex, result, bubble, onRetry: () => runExplainRequest({ force: true }) });
+
+      try {
+        const res = await api.explainBubble({
+          work_id: ctx.getWorkId?.() || 'default',
+          page_hash: String(result?.page_hash || ''),
+          bubble_id: String(bubble.id),
+          original: String(bubble.original || ''),
+          translated: String(bubble.translated || ''),
+          context: String(result?.page_summary || ''),
+        }, { silent: true });
+        if (state.destroyed) return;
+        if (res && typeof res === 'object') {
+          state.explainCache.set(explainKey, {
+            literal: String(res.literal || ''),
+            nuance: String(res.nuance || ''),
+            cultural_note: String(res.cultural_note || ''),
+            tone: String(res.tone || ''),
+          });
+          state.explainErrors.delete(explainKey);
+        } else {
+          state.explainErrors.set(explainKey, '解说返回格式无效，请稍后重试');
+        }
+      } catch (err) {
+        if (state.destroyed) return;
+        state.explainErrors.set(explainKey, err?.message || '解说请求失败，请检查模型配置或网络');
+      } finally {
+        if (state.explainLoadingKey === explainKey) {
+          state.explainLoadingKey = '';
+        }
+        if (!state.destroyed && card.isConnected) {
+          renderExplainSlot(explainSlot, { pageIndex, result, bubble, onRetry: () => runExplainRequest({ force: true }) });
+        }
+      }
+    };
+
+    card.querySelector('[data-bi="explain"]')?.addEventListener('click', () => {
+      bridge.haptic('light');
+      if (state.explainExpandedKey === explainKey && state.explainLoadingKey !== explainKey) {
+        state.explainExpandedKey = '';
+        const explainBtn = card.querySelector('[data-bi="explain"]');
+        if (explainBtn) {
+          explainBtn.classList.remove('is-active');
+          explainBtn.setAttribute('aria-expanded', 'false');
+          const labelSpan = explainBtn.querySelector('span');
+          if (labelSpan) labelSpan.textContent = '解说梗/原意';
+        }
+        renderExplainSlot(explainSlot, { pageIndex, result, bubble, onRetry: () => runExplainRequest({ force: true }) });
+        return;
+      }
+      runExplainRequest();
+    });
+
+    if (explainSlot && isExplainOpen) {
+      renderExplainSlot(explainSlot, { pageIndex, result, bubble, onRetry: () => runExplainRequest({ force: true }) });
+    }
 
     root.appendChild(card);
   }
@@ -1240,6 +1454,7 @@ export function createTranslateController(ctx) {
     const keepOrigCount = Array.isArray(result?.bubbles)
       ? result.bubbles.filter((b) => b.keep_original || b.render_style === 'keep_original').length
       : 0;
+    const activeStylePreset = normalizeStylePreset(store.translateConfig?.style_preset);
 
     const renderBatchSectionHtml = () => {
       syncBatchCounts();
@@ -1306,6 +1521,22 @@ export function createTranslateController(ctx) {
           <p class="text-muted" style="margin:0;font-size:12px;">
             译文采用柔边自适应补丁、透明描边拟声词与角落浮签无损叠加在原图上方，原图文件永不被改动；切换「原图」即可瞬间复原。
           </p>
+        </div>
+
+        <div class="pop-section">
+          <div class="pop-label" style="margin-bottom:8px;">AI 翻译文风预设</div>
+          <div class="tr-style-preset-grid is-compact" id="tr-drawer-style-preset" role="radiogroup" aria-label="AI 翻译文风预设">
+            ${STYLE_PRESETS.map((preset) => `
+              <button type="button"
+                      class="tr-style-preset-btn ${activeStylePreset === preset.id ? 'active' : ''}"
+                      data-style-preset="${preset.id}"
+                      role="radio"
+                      aria-checked="${activeStylePreset === preset.id}">
+                <span class="tr-style-preset-name">${esc(preset.label)}</span>
+                <span class="tr-style-preset-desc">${esc(preset.desc)}</span>
+              </button>
+            `).join('')}
+          </div>
         </div>
 
         <div class="pop-section">
@@ -1409,6 +1640,50 @@ export function createTranslateController(ctx) {
           btn.addEventListener('click', () => {
             setMode(btn.dataset.mode);
             close();
+          });
+        });
+
+        const updateDrawerStylePresetUi = (presetId) => {
+          const normalized = normalizeStylePreset(presetId);
+          panel.querySelectorAll('#tr-drawer-style-preset [data-style-preset]').forEach((b) => {
+            const active = b.dataset.stylePreset === normalized;
+            b.classList.toggle('active', active);
+            b.setAttribute('aria-checked', String(active));
+          });
+        };
+
+        if (!store.translateConfig) {
+          api.getTranslateConfig().then((cfg) => {
+            if (!panel.isConnected || !cfg || typeof cfg !== 'object') return;
+            store.translateConfig = cfg;
+            updateDrawerStylePresetUi(cfg.style_preset);
+          }).catch(() => {});
+        }
+
+        panel.querySelectorAll('#tr-drawer-style-preset [data-style-preset]').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            const nextPreset = normalizeStylePreset(btn.dataset.stylePreset);
+            const presetMeta = STYLE_PRESETS.find((p) => p.id === nextPreset);
+            updateDrawerStylePresetUi(nextPreset);
+            bridge.haptic('light');
+            try {
+              let baseCfg = store.translateConfig;
+              if (!baseCfg || typeof baseCfg !== 'object') {
+                baseCfg = await api.getTranslateConfig().catch(() => ({}));
+              }
+              const payload = { ...(baseCfg || {}), style_preset: nextPreset };
+              delete payload.api_key_masked;
+              delete payload.has_api_key;
+              const saved = await api.putTranslateConfig(payload);
+              if (saved && typeof saved === 'object') {
+                store.translateConfig = saved;
+              } else {
+                store.translateConfig = { ...(baseCfg || {}), style_preset: nextPreset };
+              }
+              showToast(`已切换文风为「${presetMeta?.label || nextPreset}」，重译后生效`, 'success', 1800);
+            } catch {
+              updateDrawerStylePresetUi(store.translateConfig?.style_preset || 'natural');
+            }
           });
         });
         panel.querySelector('#tr-force-retranslate')?.addEventListener('click', () => {

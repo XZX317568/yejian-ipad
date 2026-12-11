@@ -18,7 +18,7 @@
   -webkit-user-select: none;
 }
 
-/* ── 暖色护眼与亮度叠加蒙层（可逆、不阻塞触控） ── */
+/* ── 暖色护眼与深夜压白底叠加蒙层（可逆、不阻塞触控） ── */
 .reader-warmth-tint {
   position: absolute;
   inset: 0;
@@ -27,6 +27,23 @@
   background: rgba(255, 178, 86, 0);
   mix-blend-mode: multiply;
   transition: background-color var(--t-fast) linear;
+}
+
+.reader-dim-tint {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  pointer-events: none;
+  background: rgba(22, 19, 16, 0);
+  transition: background-color var(--t-fast) linear;
+}
+
+.reader-root[data-night-dim="soft"] {
+  background: #141312;
+}
+
+.reader-root[data-night-dim="deep"] {
+  background: #0b0a09;
 }
 
 /* ── 阅读画布视口 ── */
@@ -167,20 +184,17 @@
   width: auto;
   height: auto;
   object-fit: contain;
-  transition: filter var(--t-fast) linear;
+  transform-origin: center center;
+  transition: filter var(--t-fast) linear, transform 180ms var(--ease-apple);
 }
 
 .reader-spread.is-double .reader-page-img {
   max-width: 50vw;
 }
 
-/* 安全自动裁边（可逆 CSS 轻裁白边，不破坏原图） */
+/* 精准自动裁白边（由 reader-enhance.js 异步计算四边 clip-path + transform，无损可逆） */
 .reader-root.is-crop .page-media-frame {
   overflow: hidden;
-}
-
-.reader-root.is-crop .reader-page-img {
-  transform: scale(1.06);
 }
 
 /* ── 条漫虚拟窗口连续纵滚 ── */
@@ -548,6 +562,33 @@
 .pop-slider {
   width: 100%;
   accent-color: var(--accent);
+}
+
+.pop-enhance-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pop-enhance-reset {
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: var(--r-pill);
+  cursor: pointer;
+}
+
+.pop-enhance-reset:hover {
+  background: var(--accent-soft);
+}
+
+.pop-value-num {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-2);
 }
 
 .inherit-chain {

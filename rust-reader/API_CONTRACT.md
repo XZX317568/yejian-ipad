@@ -222,6 +222,7 @@ pub struct TranslatorConfig {
     pub target_lang: String,          // 默认 "zh-CN"
     pub source_lang: String,          // 默认 "auto"
     pub style_prompt: String,         // 翻译风格说明（自然口语、保留漫画张力等）
+    pub style_preset: String,         // 文风预设："natural" | "shonen" | "light_novel" | "literal"（默认 "natural"，纳入缓存键隔离）
     pub prefetch_ahead: usize,        // 默认 2
     pub max_image_edge: u32,          // 默认 1600
     pub strip_aspect_threshold: f32,  // 默认 2.4
@@ -415,13 +416,14 @@ pub struct TranslationStats {
    - `POST /api/downloads/enqueue` → `{ source_id, manga_key, manga_title, chapter_key, chapter_title, chapter_number?, volume_number?, priority_read? }`
    - `POST /api/downloads/:id/action` → `{ action: "pause"|"resume"|"retry"|"prioritize"|"cancel" }`
 6. **多模态大模型翻译**
-   - `GET /api/translate/config`（API Key 脱敏返 `api_key_masked` + `has_api_key`，含 `auto_compact_overflow` / `skip_readable_hanzi` / `smart_sfx_style`）/ `PUT / PATCH /api/translate/config`
+   - `GET /api/translate/config`（API Key 脱敏返 `api_key_masked` + `has_api_key`，含 `style_preset` / `auto_compact_overflow` / `skip_readable_hanzi` / `smart_sfx_style`）/ `PUT / PATCH /api/translate/config`
    - `POST /api/translate/test`
    - `POST /api/translate/page` → `{ work_id, book_id?, page_index?, source_id?, image_url?, headers?, prev_summaries?, prev_dialogues?, force? }` → `PageTranslationResult`
    - `POST /api/translate/prefetch` → `{ work_id, book_id?, current_page, total_pages?, direction?, prev_summaries?, prev_dialogues?, cancel_only? }`（正向前置预译缺省时自动从当前/上一页 SQLite 缓存补齐 `prev_summaries` 与 `prev_dialogues`）
    - `GET /api/translate/cache/:page_hash?work_id=` → `PageTranslationResult`（按 `work_id` 严格隔离不同作品的同图哈希缓存，优先精确匹配当前激活 `context_hash`；省略 `work_id` 时自动回溯该页关联的 `work_id`；未命中返 `404 cache_miss`）
    - `PUT / PATCH /api/translate/bubble/:page_hash/:bubble_id` → `{ work_id?, translated?, notes?, keep_original?, render_style? }` → `PageTranslationResult`（按 `work_id` 隔离并优先命中当前激活 `context_hash` 缓存行；携带非空 `work_id` 或可从同页具名行回溯归属且命中迁移遗留 `work_id = ''` 行时执行写时复制（CoW）隔离归属并保持旧行只读，若仅存在旧库 `work_id = ''` 行且外部旧客户端省略 `work_id` 则走兼容原地更新，官方前端均携带 `work_id`；人工精校跨上下文继承同样严格按 `work_id` 隔离；纯 `keep_original` 切换无损备份/还原原智能样式且不改 `user_edited`；实时同步 `recent_dialogues` 并单调推进 `created_at`）
    - `POST /api/translate/compact` → `{ work_id?, page_hash, items: CompactBubbleRequest[] }` → `PageTranslationResult`（纯文本无图片精简；非法条目返 `400 invalid_compact_items`，无缓存页返 `404 page_cache_not_found`，全为 `user_edited` 时 0 次上游调用直接返原缓存；写回时对遗留 `work_id = ''` 行做写时复制、单调推进 `created_at`，并真实累加本次纯文本 VLM 消耗的 `prompt_tokens` / `completion_tokens`）
+   - `POST /api/translate/explain` → `{ work_id?, page_hash?, bubble_id?, original, translated, context? }` → `{ literal, nuance, cultural_note, tone }`（纯文本零图片深度解说气泡字面原意、语气语感、文化梗/注释与语气标签；`original` 与 `translated` 均为空时返 `400 empty_explain_input`；真实累加 Token 统计到 `translations.sqlite3`）
    - `GET / PUT / POST /api/translate/glossary/:work_id` → `{ work_id, entries: GlossaryEntry[] }`
    - `GET / PUT / POST /api/translate/characters/:work_id` → `{ work_id, characters: CharacterProfile[] }`
    - `GET /api/translate/stats` / `POST /api/translate/cache/clear`（`stats` 全表累计真实 `total_prompt_tokens` / `total_completion_tokens`，并在 `cached_pages` / `edited_bubbles` 中排除已被具名 `work_id != ''` 行接管的只读旧基线行，杜绝升级只读命中翻倍）

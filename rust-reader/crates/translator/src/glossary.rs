@@ -6,7 +6,8 @@ use std::collections::HashSet;
 use sha2::{Digest, Sha256};
 
 use crate::models::{
-    CharacterProfile, CompactBubbleRequest, DialogueTurn, GlossaryEntry, TranslatorConfig,
+    BubbleExplainRequest, CharacterProfile, CompactBubbleRequest, DialogueTurn, GlossaryEntry,
+    TranslatorConfig, normalize_style_preset,
 };
 
 /// Maximum number of glossary entries injected into a single VLM prompt.
@@ -163,6 +164,61 @@ pub fn compute_context_hash_with_options(
     hex::encode(hasher.finalize())
 }
 
+/// Returns clear, idiomatic translation style instructions for a canonical `style_preset`.
+pub fn style_preset_guidance(preset: &str) -> &'static str {
+    match normalize_style_preset(preset) {
+        "shonen" => {
+            "【文风预设：热血少年（shonen）】句式短促有力、气势饱满、情绪张力强，突出少年漫的燃感、羁绊与爆发力，招式名与喊话干脆利落。"
+        }
+        "light_novel" => {
+            "【文风预设：轻小说吐槽（light_novel）】节奏轻快活泼，善用恰当的二次元语感、反差吐槽与细腻心理独白，保留轻松诙谐的阅读氛围。"
+        }
+        "literal" => {
+            "【文风预设：忠实直译（literal）】尽量贴近原文词序、修辞、敬语称谓与双关结构，减少过度意译与发挥，便于对照学习原文语义。"
+        }
+        _ => {
+            "【文风预设：自然地道（natural）】使用自然流畅的现代中文口语，兼顾角色年龄感、关系亲疏与漫画分镜节奏，杜绝生硬机翻腔。"
+        }
+    }
+}
+
+/// Computes a deterministic SHA-256 cache key component combining locked glossary terms,
+/// locked character persona profiles, style prompt, source language, `style_preset`, and
+/// post-processing style flags (`skip_readable_hanzi`, `smart_sfx_style`).
+///
+/// When `style_preset` is `"natural"` (default), preserves exact backward compatibility with
+/// `compute_context_hash_with_options`; switching to any other preset (`shonen`, `light_novel`,
+/// `literal`) produces a distinct hash so stale caches from another style are never hit.
+pub fn compute_context_hash_with_style_and_options(
+    glossary: &[GlossaryEntry],
+    characters: &[CharacterProfile],
+    style_prompt: &str,
+    source_lang: &str,
+    style_preset: &str,
+    skip_readable_hanzi: bool,
+    smart_sfx_style: bool,
+) -> String {
+    let base_hash = compute_context_hash_with_options(
+        glossary,
+        characters,
+        style_prompt,
+        source_lang,
+        skip_readable_hanzi,
+        smart_sfx_style,
+    );
+    let preset = normalize_style_preset(style_preset);
+    if preset == "natural" {
+        return base_hash;
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"yejian-style-v4\0");
+    hasher.update(base_hash.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(preset.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
 /// Merges newly discovered unlocked character personas into existing profiles without
 /// overwriting any existing character (especially locked profiles).
 pub fn merge_suggested_characters(
@@ -262,10 +318,12 @@ pub fn build_translation_prompts_with_context(
     let target_lang = cfg.effective_target_lang();
     let source_lang = cfg.effective_source_lang();
     let style = cfg.style_prompt.trim();
+    let preset_guidance = style_preset_guidance(cfg.effective_style_preset());
 
     let system_prompt = format!(
         "你是世界顶级的漫画本地化翻译专家与嵌字顾问（擅长日漫、韩漫条漫、美漫及轻漫画）。\n\
-         你的任务是精准定位当前漫画页面中所有可读文字区域（对话气泡、内心独白、旁白框、招牌文字与有剧情含义的拟声词），并将其翻译为地道、自然、富有角色张力的 {target_lang}。\n\n\
+         你的任务是精准定位当前漫画页面中所有可读文字区域（对话气泡、内心独白、旁白框、招牌文字与有剧情含义的拟声词），并将其翻译为地道、自然、富有角色张力的 {target_lang}。\n\
+         {preset_guidance}\n\n\
          【严格输出规范】\n\
          1. 仅输出合法 JSON 对象，绝对不要附加 Markdown 代码块、解释文字或多余前后缀。\n\
          2. 坐标系统：`box_2d` 为 `[ymin, xmin, ymax, xmax]`，归一化到 `0..=1000` 整数（0 为图片上/左边缘，1000 为下/右边缘）。框体必须紧贴气泡内部文字区域，严禁过度外扩遮挡画面主体。\n\
@@ -502,10 +560,12 @@ pub fn build_compact_retranslate_prompts(
 ) -> PromptBundle {
     let target_lang = cfg.effective_target_lang();
     let style = cfg.style_prompt.trim();
+    let preset_guidance = style_preset_guidance(cfg.effective_style_preset());
 
     let system_prompt = format!(
         "你是专业漫画嵌字润色与台词精炼编辑。\n\
          当前有若干漫画气泡的译文偏长，导致排入原气泡后字号被迫缩得太小影响阅读。\n\
+         {preset_guidance}\n\
          请将每条译文精炼为更紧致、利落、口语化的 {target_lang}，严格遵守以下原则：\n\
          1. 每条精简后的译文字数尽量不超过各自的 `target_max_chars` 建议上限，同时保持句子自然通顺、不生硬截断。\n\
          2. 绝对保留核心语义、人名、数字、专有名词与角色情绪语气，不可篡改事实。\n\
@@ -565,6 +625,50 @@ pub fn build_compact_retranslate_prompts(
     }
 
     user.push_str("\n请按 JSON 格式返回 `{\"items\":[{\"id\":\"...\",\"translated\":\"...\"}]}`。");
+
+    PromptBundle {
+        system_prompt,
+        user_prompt: user,
+    }
+}
+
+/// Builds a lightweight text-only prompt to explain the literal meaning, tone/nuance,
+/// and cultural references/puns of a single manga speech bubble (zero image upload).
+pub fn build_explain_bubble_prompts(
+    cfg: &TranslatorConfig,
+    req: &BubbleExplainRequest,
+) -> PromptBundle {
+    let target_lang = cfg.effective_target_lang();
+    let source_lang = cfg.effective_source_lang();
+
+    let system_prompt = format!(
+        "你是精通日漫、韩漫、美漫与 ACG 文化的资深漫画语言学解说顾问。\n\
+         用户正在阅读漫画，希望你用简洁、准确、易懂的 {target_lang} 深度解说单个气泡台词的字面原意、语气语感以及其中隐藏的文化梗/双关语/专有名词。\n\n\
+         【严格输出规范】\n\
+         1. 仅输出合法 JSON 对象，绝对不要附加 Markdown 代码块、解释文字或多余前后缀。\n\
+         2. 必须包含以下 4 个字符串字段：\n\
+            - `literal`: 贴近原文词汇与句法结构的字面直译，帮助读者对照原文理解。\n\
+            - `nuance`: 拆解该句的语气、潜台词、人称/敬语/粗口层次，以及与当前译文之间的微妙语感差异。\n\
+            - `cultural_note`: 解释文化梗、双关语、谐音、方言、ACG 典故或专有名词背景；若无特殊文化梗可简述惯用表达或返回空字符串 `\"\"`。\n\
+            - `tone`: 用 2~8 个字概括该句核心语气标签（例如“热血鼓舞”“傲娇吐槽”“冷淡警告”“惊慌失措”）。"
+    );
+
+    let mut user = String::with_capacity(512);
+    user.push_str(&format!(
+        "请解说以下漫画气泡台词（源语言：{source_lang}，解说语言：{target_lang}）：\n"
+    ));
+    if !req.original.trim().is_empty() {
+        user.push_str(&format!("- 原文：{}\n", req.original.trim()));
+    }
+    if !req.translated.trim().is_empty() {
+        user.push_str(&format!("- 当前译文：{}\n", req.translated.trim()));
+    }
+    if let Some(ctx) = req.context.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        user.push_str(&format!("- 剧情/前后文语境：{ctx}\n"));
+    }
+    user.push_str(
+        "\n请直接返回 JSON 对象：`{\"literal\":\"...\",\"nuance\":\"...\",\"cultural_note\":\"...\",\"tone\":\"...\"}`。",
+    );
 
     PromptBundle {
         system_prompt,

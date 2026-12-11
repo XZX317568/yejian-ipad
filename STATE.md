@@ -52,6 +52,11 @@
   - **iPad 阅读器手感与手势增强（`reader-ux`）**：统一 `ZOOM_ACTIVE_THRESHOLD = 1.05`、双击/双指缩放平滑过渡与放大态防误翻页；单/双页翻页增加轻盈过渡与首末页边缘阻尼回弹；优化静谧 HUD 过渡与章节末页「下一话无缝续读」轻提示胶囊。
   - **AI 翻译叠层与整章批量预译精修（`translate-ux`）**：单页翻译呼吸脉冲指示与按页版本追踪柔和淡入（零闪烁不遮挡原图）；双层柔边羽化与 8 方向描边提升彩漫/暗底可读性；翻译抽屉新增整章后台批量预译实时进度卡片与一键开始/暂停/继续/取消控制。
   - **独立证伪证据（`falsifier`，裁决 `PASS`，0 P0 / 0 P1 / 1 P2）**：11 个改动文件均在 `rust-reader/web-ui/` 内，15/15 JS `node --check` 退出码 0；全量离线 Rust 单测 **183 passed / 0 failed / 3 ignored**（EXIT=0）；`yejian-desktop` 构建 EXIT=0；Chrome CDP 三套 iPad 视口（`820×1180` / `1180×820` / `375×1180`）全视图 0 水平溢出、0 `console.error`、0 `pageerror`、0 失败 HTTP 请求，阅读器加载/翻页/缩放防误翻页/翻译模式切换全通。唯一 P2：375px 分屏下顶部 `.translate-mode-btn` 宽 40px×高 44px。报告：`C:\Users\28198\.gemini\antigravity\brain\6e0e8b64-7dd0-4f43-b91a-09f7bde804ba\scratch\falsifier-polish\REPORT.md`。
+- ✅ **v6.3 · 三大王牌特性全栈落地（2026-12-11，Swarm 四路并行 + 独立证伪 `PASS`）**
+  - **智能图像增强与护眼滤镜（`image-enhance`）**：新建 `reader-enhance.js` 实现离屏 Canvas 降采样白边/黑边检测（单边上限 18%、URL 缓存）与无损裁切、「深夜防刺眼压白底」（关闭/柔和/深度，非反色毁画风）及对比度/暖色/亮度可逆滑块，集成至阅读器 `Aa` 面板并持久化。
+  - **AI 翻译文风预设 + 气泡梗/原意深度解说（`ai-style-explain` + `ai-style-ui`）**：后端 `TranslatorConfig` 新增 `style_preset`（`natural` / `shonen` / `light_novel` / `literal`）并纳入缓存键隔离；新增 `POST /api/translate/explain` 纯文本双协议（Gemini/OpenAI）深度解说接口与 `extra_token_usage` 统计；前端设置页与翻译抽屉支持一键切文风，双语气泡卡新增 Apple Books 词典风格「解说梗/原意」面板（全 `textContent` 防 XSS + 会话缓存）。
+  - **局域网 Wi-Fi 无线传书 + 二维码扫码即传（`wifi-transfer`）**：新建 `routes/transfer.rs`（纯 Rust 标准库局域网 IPv4 探测 + 内置 QR Code SVG 矩阵生成器 + 自包含 Apple 风格拖拽上传网页 `/transfer`），书库顶部新增「Wi-Fi 传书」扫码弹窗。
+  - **独立证伪证据（`falsifier`，裁决 `PASS`，0 P0 / 0 P1 / 0 P2）**：16/16 JS `node --check` 0 失败；全量离线 Rust 单测 **185 passed / 0 failed / 3 ignored**（EXIT=0）；`yejian-desktop` 重建 EXIT=0；Chrome CDP 三套 iPad 视口（`820×1180` / `1180×820` / `375×1180`）全视图 0 水平溢出、0 `console.error`、0 `pageerror`、0 失败 HTTP 请求，Wi-Fi 传书弹窗与 `/transfer`、画面与护眼面板、AI 文风保存与气泡解说（含 XSS 拦截 `xssTriggered=false`）全通。报告：`C:\Users\28198\.gemini\antigravity\brain\6e0e8b64-7dd0-4f43-b91a-09f7bde804ba\scratch\falsifier-v63\REPORT.md`。
 - ⏳ **待核实 / 待用户授权项**
   - **待核实**：GitHub Actions `ipad-sim.yml` iPad 模拟器真跑 `YejianUITests/IPadRotationTests.swift`，以及 **iPad Air 5 真机**安装/触控手势/原生分享与文件选择面板实测。macOS 真机目标编译链接已由下述 IPA 构建验证。
   - **已获打包授权（2026-12-08 09:02 +08:00）**：用户确认推送 `work/v6-books-reader` 至公开仓库并触发云端 macOS IPA 构建；不推主线、不改写历史。

@@ -120,6 +120,7 @@ impl TranslationCache {
         cfg.model = cfg.effective_model();
         cfg.target_lang = cfg.effective_target_lang();
         cfg.source_lang = cfg.effective_source_lang();
+        cfg.style_preset = cfg.effective_style_preset().to_string();
         cfg.max_image_edge = cfg.effective_max_image_edge();
         cfg.strip_aspect_threshold = cfg.effective_strip_aspect_threshold();
         cfg.timeout_secs = cfg.effective_timeout_secs();
@@ -1346,6 +1347,37 @@ impl TranslationCache {
         Ok(removed as u64)
     }
 
+    /// Records standalone non-page token usage (such as text-only bubble deep explanations)
+    /// into `translations.sqlite3` so aggregate `stats()` stays accurate.
+    pub fn record_extra_token_usage(
+        &self,
+        kind: &str,
+        work_id: &str,
+        page_hash: &str,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+    ) -> Result<()> {
+        if prompt_tokens == 0 && completion_tokens == 0 {
+            return Ok(());
+        }
+        let conn = self.conn.lock();
+        let now_ms = Utc::now().timestamp_millis();
+        conn.execute(
+            "INSERT INTO extra_token_usage (kind, work_id, page_hash, prompt_tokens, completion_tokens, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                kind.trim(),
+                work_id.trim(),
+                page_hash.trim(),
+                i64::try_from(prompt_tokens).unwrap_or(i64::MAX),
+                i64::try_from(completion_tokens).unwrap_or(i64::MAX),
+                now_ms
+            ],
+        )
+        .context("record extra_token_usage")?;
+        Ok(())
+    }
+
     /// Computes aggregate translation cache and token usage statistics.
     ///
     /// Historical `work_id = ''` baseline rows remain read-only after Copy-on-Write / backfill
@@ -1355,42 +1387,59 @@ impl TranslationCache {
     /// `(page_hash, provider, model, target_lang)` profile (preventing upgrade double-counting).
     pub fn stats(&self) -> Result<TranslationStats> {
         let conn = self.conn.lock();
-        conn.query_row(
-            "SELECT
-                 COALESCE(SUM(CASE WHEN p.work_id != '' OR NOT EXISTS (
-                     SELECT 1 FROM page_translations p2
-                     WHERE p2.page_hash = p.page_hash
-                       AND p2.provider = p.provider
-                       AND p2.model = p.model
-                       AND p2.target_lang = p.target_lang
-                       AND p2.work_id != ''
-                 ) THEN 1 ELSE 0 END), 0),
-                 COALESCE(SUM(p.prompt_tokens), 0),
-                 COALESCE(SUM(p.completion_tokens), 0),
-                 COALESCE(SUM(CASE WHEN p.work_id != '' OR NOT EXISTS (
-                     SELECT 1 FROM page_translations p2
-                     WHERE p2.page_hash = p.page_hash
-                       AND p2.provider = p.provider
-                       AND p2.model = p.model
-                       AND p2.target_lang = p.target_lang
-                       AND p2.work_id != ''
-                 ) THEN p.edited_count ELSE 0 END), 0)
-             FROM page_translations p",
-            [],
-            |row| {
-                let cached_pages: i64 = row.get(0)?;
-                let prompt: i64 = row.get(1)?;
-                let completion: i64 = row.get(2)?;
-                let edited: i64 = row.get(3)?;
-                Ok(TranslationStats {
-                    cached_pages: cached_pages.max(0) as u64,
-                    total_prompt_tokens: prompt.max(0) as u64,
-                    total_completion_tokens: completion.max(0) as u64,
-                    edited_bubbles: edited.max(0) as u64,
-                })
-            },
-        )
-        .context("query page_translations statistics")
+        let mut stats = conn
+            .query_row(
+                "SELECT
+                     COALESCE(SUM(CASE WHEN p.work_id != '' OR NOT EXISTS (
+                         SELECT 1 FROM page_translations p2
+                         WHERE p2.page_hash = p.page_hash
+                           AND p2.provider = p.provider
+                           AND p2.model = p.model
+                           AND p2.target_lang = p.target_lang
+                           AND p2.work_id != ''
+                     ) THEN 1 ELSE 0 END), 0),
+                     COALESCE(SUM(p.prompt_tokens), 0),
+                     COALESCE(SUM(p.completion_tokens), 0),
+                     COALESCE(SUM(CASE WHEN p.work_id != '' OR NOT EXISTS (
+                         SELECT 1 FROM page_translations p2
+                         WHERE p2.page_hash = p.page_hash
+                           AND p2.provider = p.provider
+                           AND p2.model = p.model
+                           AND p2.target_lang = p.target_lang
+                           AND p2.work_id != ''
+                     ) THEN p.edited_count ELSE 0 END), 0)
+                 FROM page_translations p",
+                [],
+                |row| {
+                    let cached_pages: i64 = row.get(0)?;
+                    let prompt: i64 = row.get(1)?;
+                    let completion: i64 = row.get(2)?;
+                    let edited: i64 = row.get(3)?;
+                    Ok(TranslationStats {
+                        cached_pages: cached_pages.max(0) as u64,
+                        total_prompt_tokens: prompt.max(0) as u64,
+                        total_completion_tokens: completion.max(0) as u64,
+                        edited_bubbles: edited.max(0) as u64,
+                    })
+                },
+            )
+            .context("query page_translations statistics")?;
+
+        let (extra_prompt, extra_completion): (i64, i64) = conn
+            .query_row(
+                "SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0)
+                 FROM extra_token_usage",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap_or((0, 0));
+        stats.total_prompt_tokens = stats
+            .total_prompt_tokens
+            .saturating_add(extra_prompt.max(0) as u64);
+        stats.total_completion_tokens = stats
+            .total_completion_tokens
+            .saturating_add(extra_completion.max(0) as u64);
+        Ok(stats)
     }
 }
 
@@ -1865,7 +1914,17 @@ fn init_schema(conn: &Connection) -> Result<()> {
          );
 
          CREATE INDEX IF NOT EXISTS idx_work_characters_work
-             ON work_characters(work_id, locked DESC, name ASC);",
+             ON work_characters(work_id, locked DESC, name ASC);
+
+         CREATE TABLE IF NOT EXISTS extra_token_usage (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             kind TEXT NOT NULL,
+             work_id TEXT NOT NULL DEFAULT '',
+             page_hash TEXT NOT NULL DEFAULT '',
+             prompt_tokens INTEGER NOT NULL DEFAULT 0,
+             completion_tokens INTEGER NOT NULL DEFAULT 0,
+             created_at INTEGER NOT NULL
+         );",
     )
     .context("initialize translator SQLite schema")?;
 
