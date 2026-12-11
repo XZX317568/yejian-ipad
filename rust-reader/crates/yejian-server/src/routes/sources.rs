@@ -1165,7 +1165,17 @@ pub async fn handle_global_search(
     .await;
 
     match res {
-        Ok(report) => ok_json(&report),
+        Ok(report) => {
+            let dedup_groups = yejian_sources::dedup::group_global_search_duplicates(&report.results);
+            let duplicate_group_count = dedup_groups.iter().filter(|g| g.is_duplicate).count();
+            ok_json(&serde_json::json!({
+                "generation": report.generation,
+                "query": report.query,
+                "results": report.results,
+                "dedup_groups": dedup_groups,
+                "duplicate_group_count": duplicate_group_count,
+            }))
+        }
         Err(err) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "global_search_failed",

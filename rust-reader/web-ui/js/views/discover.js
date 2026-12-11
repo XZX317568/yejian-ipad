@@ -23,6 +23,8 @@ const viewState = {
   generation: 0,
   searching: false,
   searchReport: null,
+  searchViewMode: 'dedup', // dedup | by_source
+  expandedDedupKeys: new Set(),
   activeSourceId: null,
   browseListingId: '',
   browseQuery: '',
@@ -34,6 +36,8 @@ const viewState = {
   listings: [],
   filterSpecs: [],
 };
+
+let currentDedupGroups = [];
 
 let isComposing = false;
 let searchTimer = null;
@@ -938,6 +942,151 @@ function openFiltersDrawer(specs, currentValues, onApply) {
   });
 }
 
+function shortEcoLabel(eco) {
+  const key = String(eco || '').toLowerCase();
+  if (key.includes('aidoku')) return 'Aidoku';
+  if (key.includes('suwayomi') || key.includes('mihon')) return 'Mihon';
+  if (key.includes('js')) return 'JS';
+  return ecosystemLabel(eco) || '未知生态';
+}
+
+function normalizeDiscoverTitle(title) {
+  const raw = String(title || '').normalize('NFKC').trim().toLowerCase();
+  if (!raw) return '';
+  const stripped = raw
+    .replace(/\[[^\]]*\]|【[^】]*】|\([^)]*\)|（[^）]*）/g, (m) => (/\d/.test(m) ? m : ''))
+    .replace(/[\s\-_~·•.,:;!?'"/\\|+=@#$%^&*<>()（）【】[\]「」『』《》〈〉、。，：；！？]+/g, '');
+  return stripped || raw;
+}
+
+function buildDedupGroups(report) {
+  const results = Array.isArray(report?.results) ? report.results : [];
+  const sourceMetaMap = new Map();
+  for (const r of results) {
+    sourceMetaMap.set(r.source_id, {
+      source_id: r.source_id,
+      source_name: r.source_name || r.source_id,
+      ecosystem: r.ecosystem || '',
+    });
+  }
+
+  const groupMap = new Map();
+  const seenItemKeys = new Set();
+
+  const ensureGroup = (normKey, fallbackTitle) => {
+    let g = groupMap.get(normKey);
+    if (!g) {
+      g = {
+        key: normKey,
+        title: fallbackTitle || normKey,
+        cover_url: '',
+        cover_source_id: '',
+        items: [],
+        ecosystems: [],
+        sourceIds: new Set(),
+      };
+      groupMap.set(normKey, g);
+    }
+    return g;
+  };
+
+  const pushItem = (group, rawItem) => {
+    const sourceId = rawItem.source_id || rawItem.sourceId || '';
+    const manga = rawItem.manga || {
+      key: rawItem.manga_key || rawItem.key || '',
+      title: rawItem.title || group.title,
+      cover_url: rawItem.cover_url || '',
+      url: rawItem.url || '',
+      authors: rawItem.authors,
+      author: rawItem.author,
+      description: rawItem.description,
+      tags: rawItem.tags,
+      status: rawItem.status,
+      viewer: rawItem.viewer,
+    };
+    const dedupId = `${sourceId}::${manga.key || manga.title}`;
+    if (!sourceId || seenItemKeys.has(dedupId)) return;
+    seenItemKeys.add(dedupId);
+
+    const meta = sourceMetaMap.get(sourceId);
+    const sourceName = rawItem.source_name || rawItem.sourceName || meta?.source_name || sourceId;
+    const ecosystem = rawItem.ecosystem || meta?.ecosystem || '';
+    const coverUrl = manga.cover_url || rawItem.cover_url || '';
+
+    if (!group.cover_url && coverUrl) {
+      group.cover_url = coverUrl;
+      group.cover_source_id = sourceId;
+    }
+    if (!group.title && manga.title) {
+      group.title = manga.title;
+    }
+    group.sourceIds.add(sourceId);
+    const ecoShort = shortEcoLabel(ecosystem);
+    if (ecoShort && !group.ecosystems.includes(ecoShort)) {
+      group.ecosystems.push(ecoShort);
+    }
+    group.items.push({
+      source_id: sourceId,
+      source_name: sourceName,
+      ecosystem,
+      eco_short: ecoShort,
+      manga,
+    });
+  };
+
+  // 1. 优先消费后端返回的 dedup_groups（若存在）
+  const backendGroups = Array.isArray(report?.dedup_groups) ? report.dedup_groups : [];
+  for (const bg of backendGroups) {
+    const rawItems = Array.isArray(bg.items)
+      ? bg.items
+      : (Array.isArray(bg.entries) ? bg.entries : (Array.isArray(bg.sources) ? bg.sources : []));
+    const canonicalTitle = bg.canonical_title || bg.title || rawItems[0]?.title || rawItems[0]?.manga?.title || '';
+    const normKey = bg.normalized_title || normalizeDiscoverTitle(canonicalTitle);
+    if (!normKey || !rawItems.length) continue;
+    const g = ensureGroup(normKey, canonicalTitle);
+    if (bg.cover_url && !g.cover_url) {
+      g.cover_url = bg.cover_url;
+      g.cover_source_id = bg.cover_source_id || rawItems[0]?.source_id || '';
+    }
+    for (const item of rawItems) {
+      pushItem(g, item);
+    }
+  }
+
+  // 2. 前端本地兜底归一化聚合（补齐未在 dedup_groups 中的条目或当后端未返回 dedup_groups 时全量聚合）
+  for (const r of results) {
+    const entries = Array.isArray(r.entries) ? r.entries : [];
+    for (const m of entries) {
+      const normKey = normalizeDiscoverTitle(m.title);
+      if (!normKey) continue;
+      const g = ensureGroup(normKey, m.title);
+      pushItem(g, {
+        source_id: r.source_id,
+        source_name: r.source_name || r.source_id,
+        ecosystem: r.ecosystem || '',
+        manga: m,
+      });
+    }
+  }
+
+  const list = Array.from(groupMap.values())
+    .filter((g) => g.items.length > 0)
+    .map((g) => ({
+      ...g,
+      sourceCount: g.sourceIds.size,
+      isDuplicate: g.sourceIds.size > 1,
+    }));
+
+  // 跨源重复作品置顶，按可用源数量降序
+  list.sort((a, b) => {
+    if (a.isDuplicate !== b.isDuplicate) return a.isDuplicate ? -1 : 1;
+    if (b.sourceCount !== a.sourceCount) return b.sourceCount - a.sourceCount;
+    return b.items.length - a.items.length;
+  });
+
+  return list;
+}
+
 function renderGlobalSearchResults() {
   const report = viewState.searchReport;
   if (viewState.searching) {
@@ -945,12 +1094,144 @@ function renderGlobalSearchResults() {
   }
   if (!report) return '';
   const groups = Array.isArray(report.results) ? report.results : [];
-  if (!groups.length) {
+  const dedupGroups = buildDedupGroups(report);
+  currentDedupGroups = dedupGroups;
+
+  if (!groups.length && !dedupGroups.length) {
     return `<div class="empty-state"><h2 class="empty-title">暂无搜索结果</h2><p class="empty-desc">请确认已启用至少一个漫画源，或更换搜索关键词。</p></div>`;
+  }
+
+  const dupGroupCount = dedupGroups.filter((g) => g.isDuplicate).length;
+  const totalEntryCount = dedupGroups.reduce((acc, g) => acc + g.items.length, 0);
+  const mode = viewState.searchViewMode === 'by_source' ? 'by_source' : 'dedup';
+  const errorSources = groups.filter((g) => Boolean(g.error));
+
+  const toolbarHtml = `
+    <div class="global-search-toolbar">
+      <div class="global-search-summary">
+        ${dupGroupCount > 0 ? `
+          <span class="dedup-summary-badge" role="status">
+            ${iconHtml('sparkles', 'icon-sm')}
+            <span>发现 ${dupGroupCount} 组跨源重复作品</span>
+          </span>
+        ` : ''}
+        <span class="badge badge-neutral">共 ${dedupGroups.length} 部作品 · ${totalEntryCount} 条源结果</span>
+      </div>
+      <div class="dedup-mode-switch" role="group" aria-label="搜索结果视图切换">
+        <button type="button"
+                class="dedup-mode-btn ${mode === 'dedup' ? 'is-active' : ''}"
+                data-search-view-mode="dedup"
+                aria-pressed="${mode === 'dedup'}">
+          <span>跨源聚合</span>
+        </button>
+        <button type="button"
+                class="dedup-mode-btn ${mode === 'by_source' ? 'is-active' : ''}"
+                data-search-view-mode="by_source"
+                aria-pressed="${mode === 'by_source'}">
+          <span>按源平铺</span>
+        </button>
+      </div>
+    </div>
+  `;
+
+  if (mode === 'dedup') {
+    const cardsHtml = dedupGroups.length ? `
+      <div class="dedup-grid" role="list">
+        ${dedupGroups.map((g, gIdx) => {
+          const expanded = viewState.expandedDedupKeys.has(g.key);
+          const cover = g.cover_url && g.cover_source_id
+            ? api.proxyImageUrl(g.cover_source_id, g.cover_url)
+            : '';
+          return `
+            <article class="dedup-card ${g.isDuplicate ? 'is-duplicate' : ''}" role="listitem">
+              <div class="dedup-card-main" data-dedup-toggle="${gIdx}" role="button" tabindex="0" aria-expanded="${expanded}">
+                <div class="dedup-card-cover">
+                  <div class="book-cover">
+                    ${cover ? `<img src="${esc(cover)}" alt="${esc(g.title)}" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.hidden=false;" />` : ''}
+                    <div class="book-cover-fallback" ${cover ? 'hidden' : ''}>${esc(g.title)}</div>
+                  </div>
+                </div>
+                <div class="dedup-card-body">
+                  <h3 class="dedup-card-title" title="${esc(g.title)}">${esc(g.title)}</h3>
+                  <div class="dedup-eco-badges">
+                    ${g.ecosystems.map((eco) => `<span class="badge badge-neutral">${esc(eco)}</span>`).join('')}
+                    <span class="badge ${g.isDuplicate ? 'badge-accent' : 'badge-neutral'}">共 ${g.sourceCount} 个可用源</span>
+                  </div>
+                  <div class="dedup-card-foot">
+                    <span class="text-ellipsis">${esc(g.items[0]?.source_name || '')}${g.items.length > 1 ? ` 等 ${g.items.length} 条` : ''}</span>
+                    <span class="dedup-expand-hint">
+                      <span>${g.items.length > 1 ? (expanded ? '收起来源' : '展开来源') : '查看详情'}</span>
+                      ${iconHtml(g.items.length > 1 ? 'chevron-down' : 'chevron-right', 'icon-sm')}
+                    </span>
+                  </div>
+                </div>
+              </div>
+              ${expanded ? `
+                <div class="dedup-source-list">
+                  ${g.items.map((item, iIdx) => `
+                    <div class="dedup-source-row">
+                      <div class="dedup-source-row-info">
+                        <div class="dedup-source-row-name">
+                          <span class="text-ellipsis">${esc(item.source_name)}</span>
+                          <span class="badge badge-neutral">${esc(item.eco_short)}</span>
+                        </div>
+                        ${item.manga?.title && item.manga.title !== g.title ? `
+                          <div class="dedup-source-row-title" title="${esc(item.manga.title)}">${esc(item.manga.title)}</div>
+                        ` : ''}
+                      </div>
+                      <button type="button"
+                              class="btn btn-primary btn-sm"
+                              data-dedup-open-group="${gIdx}"
+                              data-dedup-open-item="${iIdx}">
+                        直达详情
+                      </button>
+                    </div>
+                  `).join('')}
+                </div>
+              ` : ''}
+            </article>
+          `;
+        }).join('')}
+      </div>
+    ` : `<div class="empty-state"><p class="empty-desc" style="margin:0;">未找到匹配的漫画作品。</p></div>`;
+
+    const errHtml = errorSources.length ? `
+      <div class="dedup-error-section">
+        ${errorSources.map((g) => `
+          <div class="diag-card ${g.error.kind === 'broken' || g.error.kind === 'network' ? 'is-error' : ''}">
+            <div class="diag-copy">
+              <div class="diag-title">${esc(g.source_name || g.source_id)} · 源返回异常（${esc(g.error.kind)}）</div>
+              <p class="diag-msg">${esc(g.error.message)}</p>
+            </div>
+            <div class="page-actions">
+              ${g.error.kind === 'cloudflare' || g.error.kind === 'auth' ? `
+                <button type="button" class="btn btn-primary btn-sm"
+                        data-verify-diag="${esc(g.source_id)}"
+                        data-verify-url="${esc(g.error.action_url || '')}"
+                        data-verify-kind="${esc(g.error.kind)}"
+                        data-verify-msg="${esc(g.error.message)}">
+                  ${iconHtml('shield-alert', 'icon-sm')}<span>网页验证</span>
+                </button>
+              ` : ''}
+              <button type="button" class="btn btn-secondary btn-sm" data-retry-source-search="${esc(g.source_id)}">单独重试</button>
+            </div>
+          </div>
+        `).join('')}
+      </div>
+    ` : '';
+
+    return `
+      <div class="global-results">
+        ${toolbarHtml}
+        ${cardsHtml}
+        ${errHtml}
+      </div>
+    `;
   }
 
   return `
     <div class="global-results">
+      ${toolbarHtml}
       ${groups.map((g) => `
         <section class="search-source-group">
           <div class="search-source-head">
@@ -1210,6 +1491,7 @@ export async function renderDiscoverView(container, actions, { skipFetch = false
     const gen = ++viewState.generation;
     if (!onlySourceIds) {
       viewState.searching = true;
+      viewState.expandedDedupKeys.clear();
       renderDiscoverView(container, actions, { skipFetch: true });
     }
     try {
@@ -1325,6 +1607,45 @@ export async function renderDiscoverView(container, actions, { skipFetch = false
   };
 
   container.onclick = async (e) => {
+    const modeBtn = e.target.closest('[data-search-view-mode]');
+    if (modeBtn) {
+      const nextMode = modeBtn.getAttribute('data-search-view-mode');
+      if (nextMode === 'dedup' || nextMode === 'by_source') {
+        viewState.searchViewMode = nextMode;
+        bridge.haptic('light');
+        renderDiscoverView(container, actions, { skipFetch: true });
+      }
+      return;
+    }
+
+    const dedupOpenBtn = e.target.closest('[data-dedup-open-group]');
+    if (dedupOpenBtn) {
+      const gIdx = Number(dedupOpenBtn.getAttribute('data-dedup-open-group'));
+      const iIdx = Number(dedupOpenBtn.getAttribute('data-dedup-open-item'));
+      const item = currentDedupGroups[gIdx]?.items?.[iIdx];
+      if (item) openOnlineMangaModal(item.source_id, item.manga, actions);
+      return;
+    }
+
+    const dedupToggle = e.target.closest('[data-dedup-toggle]');
+    if (dedupToggle) {
+      const gIdx = Number(dedupToggle.getAttribute('data-dedup-toggle'));
+      const group = currentDedupGroups[gIdx];
+      if (!group) return;
+      if (group.items.length === 1) {
+        openOnlineMangaModal(group.items[0].source_id, group.items[0].manga, actions);
+        return;
+      }
+      if (viewState.expandedDedupKeys.has(group.key)) {
+        viewState.expandedDedupKeys.delete(group.key);
+      } else {
+        viewState.expandedDedupKeys.add(group.key);
+      }
+      bridge.haptic('light');
+      renderDiscoverView(container, actions, { skipFetch: true });
+      return;
+    }
+
     const ecoTab = e.target.closest('[data-eco-tab]');
     if (ecoTab) {
       viewState.ecosystem = ecoTab.getAttribute('data-eco-tab');

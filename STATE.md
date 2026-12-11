@@ -79,6 +79,10 @@
   - **Apple Books/YACReader 个人漫画档案馆（`personal-archive`）**：新建 `detail-archive.js`，详情页新增「我的书评与状态」卡片（4 档阅读状态 + 1~5 星评分 + 读后短评防抖持久化，全 DOM API 防 XSS）。
   - **Komikku/Mihon 下载队列 Pro 控制（`batch-download-ux`）**：新建 `detail-batch.js`，设置页下载队列新增 4 档状态筛选胶囊 + 一键「全部重试失败项」「清理已完成」。
   - **独立证伪证据（`falsifier`，一次 `PASS`，0 P0 / 0 P1 / 0 P2）**：24/24 JS `node --check` 0 失败；全量离线 Rust 单测 **189 passed / 0 failed / 3 ignored**（EXIT=0）；`yejian-desktop` 重建 EXIT=0；Chrome CDP 三套 iPad 视口 21s 流畅跑通，全视图 0 水平溢出、0 `console.error`、0 `pageerror`、0 失败请求。报告：`C:\Users\28198\.gemini\antigravity\brain\6e0e8b64-7dd0-4f43-b91a-09f7bde804ba\scratch\falsifier-v67\REPORT.md`。
+- ✅ **v6.8 · 跨生态重复漫画智能识别、多源聚合与书库查重（2026-12-11，Swarm 双路并行 + 独立证伪一次 `PASS`）**
+  - **后端跨生态去重引擎（`dedup-engine`）**：新建 `crates/source-engine/src/dedup.rs`，实现标题归一化 `normalize_manga_title`（剥离 `[完整版]`/`(全彩)`/`【汉化】` 等括号标注与卷话后缀、全角转半角、去标点空白）与 `group_global_search_duplicates`（将 Aidoku / Mihon(Suwayomi) / JS 三生态同名作品聚合并按 `source_count` 降序排列）；`POST /api/sources/search/global` 向后兼容新增 `dedup_groups` 与 `duplicate_group_count`。
+  - **前端跨源聚合与书库查重（`dedup-ui`）**：探索页全源搜索新增「发现 N 组跨源重复作品」徽章与「跨源聚合 / 按源平铺」切换胶囊，聚合卡片展示多生态来源徽章并一键展开直达任意源详情；书库顶部自动检测重复同名副本（排除私密书房与不同卷号），提供「发现 N 组重复」弹窗与一键软删多余副本。
+  - **独立证伪证据（`falsifier`，一次 `PASS`，0 P0 / 0 P1 / 0 P2）**：24/24 JS `node --check` 0 失败；全量离线 Rust 单测 **193 passed / 0 failed / 3 ignored**（EXIT=0，含 4 项新增 `dedup::` 单测）；`yejian-desktop` 重建 EXIT=0；Chrome CDP 三套 iPad 视口 0 水平溢出、0 `console.error`、0 `pageerror`、0 失败请求；实测同名 CBZ 查重与全源搜索 `dedup_groups` 全部通过。报告：`C:\Users\28198\.gemini\antigravity\brain\6e0e8b64-7dd0-4f43-b91a-09f7bde804ba\scratch\falsifier-v68\REPORT.md`。
 - ⏳ **待核实 / 待用户授权项**
   - **待核实**：GitHub Actions `ipad-sim.yml` iPad 模拟器真跑 `YejianUITests/IPadRotationTests.swift`，以及 **iPad Air 5 真机**安装/触控手势/原生分享与文件选择面板实测。macOS 真机目标编译链接已由下述 IPA 构建验证。
   - **已获打包授权（2026-12-08 09:02 +08:00）**：用户确认推送 `work/v6-books-reader` 至公开仓库并触发云端 macOS IPA 构建；不推主线、不改写历史。

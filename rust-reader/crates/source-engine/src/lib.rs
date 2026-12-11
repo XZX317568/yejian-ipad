@@ -20,6 +20,7 @@
 //! ```
 
 mod catalog;
+pub mod dedup;
 mod engine;
 mod error;
 mod filters;

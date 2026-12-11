@@ -48,6 +48,7 @@ import {
 let searchDebounce = null;
 let isComposing = false;
 let currentSeriesMap = new Map();
+let currentDuplicateGroups = [];
 
 const SMART_COLLECTION_STORAGE_KEY = 'yejian_v6_smart_collection';
 const SMART_COLLECTIONS = [
@@ -588,6 +589,161 @@ function openWifiTransferModal() {
   });
 }
 
+function normalizeLibraryTitleForDedup(title) {
+  const raw = String(title || '').normalize('NFKC').trim().toLowerCase();
+  if (!raw) return '';
+  const noExt = raw.replace(/\.(cbz|cbr|cbt|zip|rar|7z|pdf|epub)$/i, '');
+  // 仅移除不含数字的纯文本修饰标签（如 [汉化]、【无修】、(Raw)），保留含卷号/话数的括号
+  const noTags = noExt.replace(/\[[^\]]*\]|【[^】]*】|\([^)]*\)|（[^）]*）/g, (m) => (/\d/.test(m) ? m : ''));
+  // 统一标点空白，并将纯数字前导零归一化（如 vol.01 -> vol1，但 vol1 与 vol2 仍严格区分）
+  const compact = noTags
+    .replace(/[\s\-_~·•.,:;!?'"/\\|+=@#$%^&*<>()（）【】[\]「」『』《》〈〉、。，：；！？]+/g, '')
+    .replace(/0+(\d+)/g, '$1');
+  return compact || raw;
+}
+
+function detectDuplicateBookGroups(books) {
+  const map = new Map();
+  for (const book of books || []) {
+    const key = normalizeLibraryTitleForDedup(book?.title);
+    if (!key) continue;
+    let list = map.get(key);
+    if (!list) {
+      list = [];
+      map.set(key, list);
+    }
+    list.push(book);
+  }
+  const groups = [];
+  for (const [key, list] of map.entries()) {
+    if (list.length < 2) continue;
+    const sorted = [...list].sort((a, b) => {
+      const pctDiff = bookProgressPercent(b) - bookProgressPercent(a);
+      if (pctDiff !== 0) return pctDiff;
+      const pageDiff = (Number(b.page_count) || 0) - (Number(a.page_count) || 0);
+      if (pageDiff !== 0) return pageDiff;
+      return (Number(b.last_read_at) || 0) - (Number(a.last_read_at) || 0);
+    });
+    groups.push({
+      key,
+      title: sorted[0]?.title || key,
+      items: sorted,
+    });
+  }
+  groups.sort((a, b) => b.items.length - a.items.length);
+  return groups;
+}
+
+function formatBookSourceLabel(book) {
+  const src = String(book?.source_id || book?.source || '').trim();
+  if (!src || src === 'local' || src === 'archive' || src === 'file') return '本地归档';
+  return src;
+}
+
+function formatBookProgressLabel(book) {
+  const pct = bookProgressPercent(book);
+  if (book?.completed || pct >= 99) return '已读完';
+  if (pct > 0 || Number(book?.current_page) > 0) {
+    const cur = (Number(book?.current_page) || 0) + 1;
+    const total = Number(book?.page_count) || 0;
+    return total ? `读至第 ${cur}/${total} 页 (${pct}%)` : `进度 ${pct}%`;
+  }
+  return '未开始';
+}
+
+function openLibraryDedupModal(initialGroups, actions, onChanged) {
+  let groups = initialGroups.map((g) => ({ ...g, items: [...g.items] }));
+
+  openModal({
+    title: '书库重复作品查重',
+    wide: true,
+    bodyHtml: '<div id="library-dedup-body"></div>',
+    footerHtml: '<button type="button" class="btn btn-secondary" data-modal-close>关闭</button>',
+    onMount: (panel, close) => {
+      const body = panel.querySelector('#library-dedup-body');
+
+      const render = () => {
+        const activeGroups = groups.filter((g) => g.items.length >= 2);
+        if (!activeGroups.length) {
+          body.innerHTML = `
+            <div class="empty-state" style="padding:32px 16px;">
+              <div class="empty-icon">${iconHtml('check-circle', 'icon-lg')}</div>
+              <div class="empty-title" style="font-size:17px;">书库已无重复作品</div>
+              <p class="empty-desc" style="margin-bottom:0;">软删除的多余副本已安全移入回收站，可随时无损恢复。</p>
+            </div>
+          `;
+          return;
+        }
+
+        body.innerHTML = `
+          <p class="field-hint" style="margin:0 0 14px;">
+            共检测到 <strong>${activeGroups.length}</strong> 组标题重复作品（已自动排除私密书房与同系列不同卷号）。移入回收站的副本可随时恢复。
+          </p>
+          <div style="display:flex;flex-direction:column;gap:14px;max-height:60vh;overflow-y:auto;">
+            ${activeGroups.map((g) => `
+              <div style="border:1px solid var(--border-hairline);border-radius:var(--r-lg);padding:12px;background:var(--bg-secondary);">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+                  <div style="font-weight:700;font-size:var(--text-subhead);word-break:break-word;min-width:0;">${esc(g.title)}</div>
+                  <span class="badge badge-amber">共 ${g.items.length} 本副本</span>
+                </div>
+                <div style="display:flex;flex-direction:column;gap:8px;">
+                  ${g.items.map((b, idx) => `
+                    <div class="trash-item" style="margin:0;background:var(--bg-elevated);flex-wrap:wrap;" data-dedup-book-row="${esc(b.id)}">
+                      <div class="trash-item-info" style="min-width:0;">
+                        <div class="trash-item-title" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                          <span style="word-break:break-word;">${esc(b.title)}</span>
+                          ${idx === 0 ? '<span class="badge badge-green">推荐保留</span>' : ''}
+                        </div>
+                        <div class="trash-item-sub">
+                          ${esc(formatBookSourceLabel(b))} · ${Number(b.page_count) || 0} 页 · ${esc(formatBookProgressLabel(b))}
+                        </div>
+                      </div>
+                      <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+                        <button type="button" class="btn btn-secondary btn-sm" data-dedup-open-book="${esc(b.id)}">打开</button>
+                        <button type="button" class="btn btn-danger btn-sm" data-dedup-trash-book="${esc(b.id)}">移入回收站</button>
+                      </div>
+                    </div>
+                  `).join('')}
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        `;
+      };
+
+      body.addEventListener('click', async (ev) => {
+        const openBtn = ev.target.closest('[data-dedup-open-book]');
+        if (openBtn) {
+          const id = openBtn.getAttribute('data-dedup-open-book');
+          close();
+          navigate('detail', { bookId: id });
+          return;
+        }
+        const trashBtn = ev.target.closest('[data-dedup-trash-book]');
+        if (trashBtn) {
+          const id = trashBtn.getAttribute('data-dedup-trash-book');
+          trashBtn.disabled = true;
+          try {
+            await api.softDeleteBook(id);
+            groups = groups.map((g) => ({
+              ...g,
+              items: g.items.filter((b) => String(b.id) !== String(id)),
+            }));
+            bridge.haptic('light');
+            showToast('已移入回收站，可随时无损恢复', 'info');
+            render();
+            if (onChanged) onChanged();
+          } catch {
+            trashBtn.disabled = false;
+          }
+        }
+      });
+
+      render();
+    },
+  });
+}
+
 export async function renderLibraryView(container, actions, { skipFetch = false } = {}) {
   if (!skipFetch) {
     try {
@@ -621,6 +777,7 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
   currentSeriesMap = new Map(
     displayItems.filter((item) => item.kind === 'series').map((item) => [item.id, item]),
   );
+  currentDuplicateGroups = !vaultMode ? detectDuplicateBookGroups(baseBooks) : [];
 
   container.innerHTML = `
     <section class="library-view ${vaultMode ? 'is-vault-mode' : ''}">
@@ -683,6 +840,16 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
             ${iconHtml('folder', 'icon-sm')}
             <span>系列合集</span>
           </button>
+          ${currentDuplicateGroups.length > 0 ? `
+            <button type="button"
+                    class="series-toggle-pill"
+                    data-action="open-library-dedup"
+                    style="color:var(--amber);border-color:var(--amber);"
+                    title="查看书库中标题重复的作品">
+              ${iconHtml('alert', 'icon-sm')}
+              <span>发现 ${currentDuplicateGroups.length} 组重复</span>
+            </button>
+          ` : ''}
           ${renderFlowBadgeHtml()}
         </div>
       `}
@@ -834,6 +1001,11 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
         openReadingFlowModal({
           onGoalChanged: () => renderLibraryView(container, actions, { skipFetch: true }),
         });
+        return;
+      }
+      if (act === 'open-library-dedup') {
+        bridge.haptic('light');
+        openLibraryDedupModal(currentDuplicateGroups, actions, () => renderLibraryView(container, actions));
         return;
       }
       if (act === 'goto-discover') {

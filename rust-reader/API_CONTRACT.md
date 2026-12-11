@@ -148,6 +148,28 @@ pub struct GlobalSearchReport {
     pub results: Vec<GlobalSearchSourceResult>,
 }
 
+/// `yejian_sources::dedup` 跨生态重复漫画智能识别与聚合
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DedupMangaItem {
+    pub source_id: String,
+    pub source_name: String,
+    pub ecosystem: SourceEcosystem,
+    pub key: String,
+    pub title: String,
+    pub cover_url: Option<String>,
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DedupMangaGroup {
+    pub normalized_title: String,
+    pub canonical_title: String,
+    pub cover_url: Option<String>,
+    pub source_count: usize,
+    pub is_duplicate: bool,
+    pub items: Vec<DedupMangaItem>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MigrationChapterInput {
     pub chapter_id: String,
@@ -407,7 +429,7 @@ pub struct TranslationStats {
    - `POST /api/sources/js/import`（传入 `{ script, filename }` 或 `{ url }`）/ `POST /api/sources/js/repos`
    - `GET /api/sources/:id/listings` / `GET /api/sources/:id/filters`
    - `POST /api/sources/:id/browse` → `{ query?, listing_id?, filters?, page }`
-   - `POST /api/sources/search/global` → `{ generation, query, source_ids? }`
+   - `POST /api/sources/search/global` → `{ generation, query, source_ids? }` → `{ generation, query, results: GlobalSearchSourceResult[], dedup_groups: DedupMangaGroup[], duplicate_group_count: usize }`（完全向后兼容，按 `source_count` 降序聚合跨生态同名/近似同名漫画）
    - `GET /api/sources/:id/manga?key=` / `GET /api/sources/:id/chapters?key=` / `GET /api/sources/:id/pages?manga_key=&chapter_key=`
    - `GET /api/sources/proxy-image?source_id=&url=`（透传源 Header 与 Cookie JAR 返回图片流）
    - `POST /api/sources/cookies` → `{ url, cookies: [...], user_agent? }`
