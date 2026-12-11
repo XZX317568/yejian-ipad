@@ -261,6 +261,21 @@ async fn dispatch_api(
         {
             sources::handle_global_search(state, req).await
         }
+        ["api", "sources", "network"] => {
+            sources::handle_network_config(state, &method, req).await
+        }
+        ["api", "sources", "network", "test-proxy"] if method == Method::POST => {
+            sources::handle_test_proxy(state, req).await
+        }
+        ["api", "sources", "network", "test-cf-solver"] if method == Method::POST => {
+            sources::handle_test_cf_solver(state, req).await
+        }
+        ["api", "sources", "network", "clear-cache"] if method == Method::POST => {
+            sources::handle_clear_network_cache(state, req).await
+        }
+        ["api", "sources", "network", "benchmark"] if method == Method::POST => {
+            sources::handle_benchmark_sources(state).await
+        }
         ["api", "sources", "proxy-image"] | ["api", "sources", "image"]
             if method == Method::GET =>
         {

@@ -42,6 +42,11 @@ use super::models::{
 use super::opds::OpdsClient;
 use super::shared_http;
 use super::suwayomi::{SuwayomiClient, check_http_response, sniff_image_mime};
+use crate::dedup::DedupRankContext;
+use crate::network::{
+    NetworkConfig, NetworkRuntimeStatus, get_all_source_telemetry, get_network_runtime_status,
+    set_active_network_config, with_source_context,
+};
 
 const STATE_FILENAME: &str = "unified-sources.json";
 const MAX_INDEX_REDIRECTS: u8 = 2;
@@ -79,6 +84,8 @@ struct HubStateFile {
     health_records: BTreeMap<String, SourceHealthRecord>,
     #[serde(default)]
     cookies: BTreeMap<String, PersistedCookieSite>,
+    #[serde(default)]
+    network_config: NetworkConfig,
 }
 
 enum SourceRef {
@@ -144,6 +151,9 @@ impl UnifiedSourceHub {
                 set_site_user_agent(&site.url, ua);
             }
         }
+
+        // Sync persisted split-routing proxy, CF solver & dedup ranking config globally.
+        set_active_network_config(state.network_config.clone());
 
         let mut clients = HashMap::new();
         for cfg in &state.suwayomi_servers {
@@ -682,7 +692,7 @@ impl UnifiedSourceHub {
     // -----------------------------------------------------------------------
 
     pub fn get_listings(&self, source_id: &str) -> Result<Vec<UnifiedListing>> {
-        let res = match parse_source_ref(source_id)? {
+        let res = with_source_context(source_id, || match parse_source_ref(source_id)? {
             SourceRef::Aidoku(raw_id) => {
                 let engine = self.get_aidoku_engine(&raw_id)?;
                 let listings = block_on_future(engine.listings())
@@ -710,12 +720,12 @@ impl UnifiedSourceHub {
                 let client = self.get_opds_client(&server_id)?;
                 client.get_listings()
             }
-        };
+        });
         self.record_outcome(source_id, res)
     }
 
     pub fn get_filters(&self, source_id: &str) -> Result<Vec<UnifiedFilterSpec>> {
-        let res = match parse_source_ref(source_id)? {
+        let res = with_source_context(source_id, || match parse_source_ref(source_id)? {
             SourceRef::Aidoku(raw_id) => {
                 let engine = self.get_aidoku_engine(&raw_id)?;
                 let filters = block_on_future(engine.filters())
@@ -734,7 +744,7 @@ impl UnifiedSourceHub {
                 runtime.get_filters()
             }
             SourceRef::Opds(_) => Ok(Vec::new()),
-        };
+        });
         self.record_outcome(source_id, res)
     }
 
@@ -747,7 +757,7 @@ impl UnifiedSourceHub {
         page: u32,
     ) -> Result<UnifiedMangaPage> {
         let page = page.max(1);
-        let res = match parse_source_ref(source_id)? {
+        let res = with_source_context(source_id, || match parse_source_ref(source_id)? {
             SourceRef::Aidoku(raw_id) => {
                 let engine = self.get_aidoku_engine(&raw_id)?;
                 let trimmed_q = query.map(str::trim).filter(|q| !q.is_empty());
@@ -794,12 +804,12 @@ impl UnifiedSourceHub {
                 let client = self.get_opds_client(&server_id)?;
                 client.browse(source_id, query, listing_id, page)
             }
-        };
+        });
         self.record_outcome(source_id, res)
     }
 
     pub fn get_manga_details(&self, source_id: &str, manga_key: &str) -> Result<UnifiedManga> {
-        let res = match parse_source_ref(source_id)? {
+        let res = with_source_context(source_id, || match parse_source_ref(source_id)? {
             SourceRef::Aidoku(raw_id) => {
                 let engine = self.get_aidoku_engine(&raw_id)?;
                 let manga = block_on_future(engine.manga_details(manga_key))
@@ -818,12 +828,12 @@ impl UnifiedSourceHub {
                 let client = self.get_opds_client(&server_id)?;
                 client.get_manga_details(source_id, manga_key)
             }
-        };
+        });
         self.record_outcome(source_id, res)
     }
 
     pub fn get_chapters(&self, source_id: &str, manga_key: &str) -> Result<Vec<UnifiedChapter>> {
-        let res = match parse_source_ref(source_id)? {
+        let res = with_source_context(source_id, || match parse_source_ref(source_id)? {
             SourceRef::Aidoku(raw_id) => {
                 let engine = self.get_aidoku_engine(&raw_id)?;
                 let chapters = block_on_future(engine.chapters(manga_key))
@@ -842,7 +852,7 @@ impl UnifiedSourceHub {
                 let client = self.get_opds_client(&server_id)?;
                 client.get_chapters(manga_key)
             }
-        };
+        });
         self.record_outcome(source_id, res)
     }
 
@@ -852,7 +862,7 @@ impl UnifiedSourceHub {
         manga_key: &str,
         chapter_key: &str,
     ) -> Result<Vec<UnifiedPage>> {
-        let res = match parse_source_ref(source_id)? {
+        let res = with_source_context(source_id, || match parse_source_ref(source_id)? {
             SourceRef::Aidoku(raw_id) => {
                 let engine = self.get_aidoku_engine(&raw_id)?;
                 let pages = block_on_future(engine.pages_for(manga_key, chapter_key))
@@ -875,7 +885,7 @@ impl UnifiedSourceHub {
                 let client = self.get_opds_client(&server_id)?;
                 client.get_pages(manga_key, chapter_key)
             }
-        };
+        });
         self.record_outcome(source_id, res)
     }
 
@@ -918,7 +928,7 @@ impl UnifiedSourceHub {
             return Ok((resp.body, content_type));
         }
 
-        let res = match parse_source_ref(source_id)? {
+        let res = with_source_context(source_id, || match parse_source_ref(source_id)? {
             SourceRef::Aidoku(raw_id) => {
                 let engine = self.get_aidoku_engine(&raw_id)?;
                 let mut target_url = url.to_string();
@@ -977,7 +987,7 @@ impl UnifiedSourceHub {
                 let client = self.get_opds_client(&server_id)?;
                 client.fetch_image(url, headers)
             }
-        };
+        });
         self.record_outcome(source_id, res)
     }
 
@@ -1411,6 +1421,90 @@ impl UnifiedSourceHub {
             .lock()
             .insert(server_id.to_string(), client.clone());
         Ok(client)
+    }
+
+    // -----------------------------------------------------------------------
+    // Split Proxy Routing, Auto-CF Solver & Aggregation Ranking Config
+    // -----------------------------------------------------------------------
+
+    pub fn get_network_config(&self) -> NetworkConfig {
+        self.inner.state.lock().network_config.clone()
+    }
+
+    pub fn get_network_runtime_status(&self) -> NetworkRuntimeStatus {
+        get_network_runtime_status()
+    }
+
+    pub fn update_network_config(&self, mut cfg: NetworkConfig) -> Result<NetworkConfig> {
+        cfg.normalize();
+        {
+            let mut state = self.inner.state.lock();
+            state.network_config = cfg.clone();
+        }
+        set_active_network_config(cfg.clone());
+        self.persist_state()?;
+        Ok(cfg)
+    }
+
+    pub fn build_dedup_rank_context(&self) -> DedupRankContext {
+        let cfg = self.get_network_config();
+        let sources = self.list_sources();
+        let mut source_health = HashMap::with_capacity(sources.len());
+        for s in sources {
+            source_health.insert(s.id, s.health);
+        }
+        DedupRankContext {
+            strategy: cfg.rank_strategy,
+            source_health,
+            source_telemetry: get_all_source_telemetry(),
+            source_priorities: cfg.source_priorities,
+        }
+    }
+
+    /// Probes every enabled source concurrently (bounded) and returns latency,
+    /// health state, and resolved route metadata for the Network Center UI.
+    pub fn benchmark_sources(&self) -> Vec<Value> {
+        let sources: Vec<UnifiedSourceInfo> = self
+            .list_sources()
+            .into_iter()
+            .filter(|s| s.enabled)
+            .collect();
+        let mut out = Vec::with_capacity(sources.len());
+        for s in sources {
+            let started = Instant::now();
+            let probe = self.get_listings(&s.id);
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let telem = get_all_source_telemetry().remove(&s.id);
+            match probe {
+                Ok(listings) => {
+                    out.push(json!({
+                        "source_id": s.id,
+                        "name": s.name,
+                        "ecosystem": s.ecosystem,
+                        "ok": true,
+                        "health": SourceHealthState::Healthy,
+                        "latency_ms": elapsed_ms,
+                        "listings_count": listings.len(),
+                        "route_used": telem.and_then(|t| t.last_route_used),
+                    }));
+                }
+                Err(err) => {
+                    let diag = SourceDiagnosis::from_anyhow(&err);
+                    out.push(json!({
+                        "source_id": s.id,
+                        "name": s.name,
+                        "ecosystem": s.ecosystem,
+                        "ok": false,
+                        "health": diag.to_health_state(),
+                        "latency_ms": elapsed_ms,
+                        "error_kind": diag.kind,
+                        "error": diag.message,
+                        "route_used": telem.and_then(|t| t.last_route_used),
+                    }));
+                }
+            }
+        }
+        out
     }
 }
 

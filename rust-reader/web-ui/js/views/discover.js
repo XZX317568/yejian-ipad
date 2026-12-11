@@ -16,6 +16,10 @@ import {
   healthBadge,
   formatRelativeTime,
 } from '../state.js';
+import {
+  openNetworkCenterModal,
+  quickPinSourcePriority,
+} from './discover-network.js';
 
 const viewState = {
   ecosystem: 'all', // all | aidoku_wasm | suwayomi_mihon | js_extension
@@ -143,30 +147,71 @@ export async function openWebVerifyDialog(diag = {}, sourceId = '', onDone = nul
 }
 
 /**
- * 在线作品详情 Modal（支持直接在线阅读或加入离线下载队列）
+ * 在线作品详情 Modal（支持直接在线阅读、离线下载、同作品多源切换与首选源故障自动转移）
  */
-export function openOnlineMangaModal(sourceId, mangaSummary, actions) {
+export function openOnlineMangaModal(
+  sourceId,
+  mangaSummary,
+  actions,
+  { backupCandidates = [], primaryMeta = null } = {},
+) {
+  const candidates = [
+    {
+      source_id: sourceId,
+      source_name: primaryMeta?.source_name || mangaSummary.source_name || sourceId,
+      score: Number(primaryMeta?.score) || 0,
+      manga: mangaSummary,
+    },
+    ...(Array.isArray(backupCandidates) ? backupCandidates : []).filter(
+      (c) => c && c.source_id && c.manga && (c.source_id !== sourceId || c.manga.key !== mangaSummary.key),
+    ),
+  ];
+
   openModal({
     title: mangaSummary.title || '在线漫画详情',
     wide: true,
     bodyHtml: `<div id="online-manga-body"><div class="empty-state" style="padding:36px 16px;"><div class="spinner"></div><p class="empty-desc" style="margin:12px 0 0;">正在拉取作品详情与章节…</p></div></div>`,
     onMount: async (panel, close) => {
       const body = panel.querySelector('#online-manga-body');
-      const load = async () => {
+      let activeIdx = 0;
+
+      const renderCandidateSwitcher = () => {
+        if (candidates.length <= 1) return '';
+        return `
+          <div class="online-backup-bar" aria-label="同作品其他可用源">
+            <span class="text-muted" style="font-size:12px;flex-shrink:0;">同作品多源（按综合评分）：</span>
+            <div class="online-backup-chips">
+              ${candidates.map((c, idx) => `
+                <button type="button"
+                        class="chip ${idx === activeIdx ? 'active' : ''}"
+                        data-switch-candidate="${idx}">
+                  <span>${esc(c.source_name || c.source_id)}${c.score ? ` · ${c.score}分` : ''}</span>
+                </button>
+              `).join('')}
+            </div>
+          </div>
+        `;
+      };
+
+      const load = async (allowAutoFailover = true) => {
+        const cur = candidates[activeIdx] || candidates[0];
+        const curSourceId = cur.source_id;
+        const curSummary = cur.manga;
         try {
           const [detailRes, chaptersRes] = await Promise.all([
-            api.getSourceManga(sourceId, mangaSummary.key, { silent: true }).catch(() => mangaSummary),
-            api.getSourceChapters(sourceId, mangaSummary.key, { silent: true }),
+            api.getSourceManga(curSourceId, curSummary.key, { silent: true }).catch(() => curSummary),
+            api.getSourceChapters(curSourceId, curSummary.key, { silent: true }),
           ]);
-          const manga = detailRes?.manga || detailRes || mangaSummary;
+          const manga = detailRes?.manga || detailRes || curSummary;
           const chapters = Array.isArray(chaptersRes?.chapters)
             ? chaptersRes.chapters
             : (Array.isArray(chaptersRes) ? chaptersRes : []);
-          const cover = manga.cover_url ? api.proxyImageUrl(sourceId, manga.cover_url) : '';
+          const cover = manga.cover_url ? api.proxyImageUrl(curSourceId, manga.cover_url) : '';
           const authors = Array.isArray(manga.authors) ? manga.authors.join(' / ') : (manga.author || '');
           const tags = Array.isArray(manga.tags) ? manga.tags : [];
 
           body.innerHTML = `
+            ${renderCandidateSwitcher()}
             <div class="detail-layout" style="grid-template-columns: 160px minmax(0,1fr); gap: 20px;">
               <div>
                 <div class="book-cover">
@@ -176,7 +221,7 @@ export function openOnlineMangaModal(sourceId, mangaSummary, actions) {
               </div>
               <div style="min-width:0;">
                 <h3 style="margin:0 0 6px;font-size:20px;line-height:1.25;word-break:break-word;">${esc(manga.title)}</h3>
-                <div class="detail-author" style="margin-bottom:8px;">${esc(authors || '未知作者')} · ${esc(sourceId)}</div>
+                <div class="detail-author" style="margin-bottom:8px;">${esc(authors || '未知作者')} · ${esc(curSourceId)}</div>
                 <div class="detail-tags" style="margin-bottom:10px;">
                   ${manga.status ? `<span class="badge badge-neutral">${esc(manga.status)}</span>` : ''}
                   ${manga.viewer && manga.viewer !== 'unknown' ? `<span class="badge badge-accent">${esc(manga.viewer.toUpperCase())}</span>` : ''}
@@ -230,12 +275,12 @@ export function openOnlineMangaModal(sourceId, mangaSummary, actions) {
             close();
             actions.openReader({
               online: true,
-              sourceId,
-              mangaKey: manga.key || mangaSummary.key,
+              sourceId: curSourceId,
+              mangaKey: manga.key || curSummary.key,
               chapterKey: ch.key,
               title: manga.title,
               chapterTitle: ch.title || (ch.chapter_number != null ? `第 ${ch.chapter_number} 话` : ''),
-              workId: `${sourceId}:${manga.key || mangaSummary.key}`,
+              workId: `${curSourceId}:${manga.key || curSummary.key}`,
               chapters,
               chapterIndex: idx,
               viewerHint: manga.viewer || '',
@@ -244,8 +289,8 @@ export function openOnlineMangaModal(sourceId, mangaSummary, actions) {
 
           const enqueue = async (ch, priority = false) => {
             await api.enqueueDownload({
-              source_id: sourceId,
-              manga_key: manga.key || mangaSummary.key,
+              source_id: curSourceId,
+              manga_key: manga.key || curSummary.key,
               manga_title: manga.title,
               chapter_key: ch.key,
               chapter_title: ch.title || (ch.chapter_number != null ? `第 ${ch.chapter_number} 话` : ch.key),
@@ -263,8 +308,8 @@ export function openOnlineMangaModal(sourceId, mangaSummary, actions) {
             const subset = chapters.slice(0, 5);
             for (const ch of subset) {
               await api.enqueueDownload({
-                source_id: sourceId,
-                manga_key: manga.key || mangaSummary.key,
+                source_id: curSourceId,
+                manga_key: manga.key || curSummary.key,
                 manga_title: manga.title,
                 chapter_key: ch.key,
                 chapter_title: ch.title || ch.key,
@@ -276,7 +321,17 @@ export function openOnlineMangaModal(sourceId, mangaSummary, actions) {
             showToast(`已将 ${subset.length} 话加入下载队列`, 'success');
           });
 
-          body.addEventListener('click', async (ev) => {
+          body.onclick = async (ev) => {
+            const swBtn = ev.target.closest('[data-switch-candidate]');
+            if (swBtn) {
+              const nextIdx = Number(swBtn.getAttribute('data-switch-candidate'));
+              if (nextIdx !== activeIdx && candidates[nextIdx]) {
+                activeIdx = nextIdx;
+                body.innerHTML = `<div class="empty-state" style="padding:36px 16px;"><div class="spinner"></div><p class="empty-desc" style="margin:12px 0 0;">正在切换至 ${esc(candidates[activeIdx].source_name || candidates[activeIdx].source_id)}…</p></div>`;
+                load(false);
+              }
+              return;
+            }
             const rBtn = ev.target.closest('[data-online-read-idx]');
             if (rBtn) {
               startRead(Number(rBtn.getAttribute('data-online-read-idx')));
@@ -292,10 +347,21 @@ export function openOnlineMangaModal(sourceId, mangaSummary, actions) {
                 dBtn.disabled = false;
               }
             }
-          });
+          };
         } catch (err) {
+          // 自动故障转移：首选源失效/撞盾时自动尝试下一个排名最高的备选源
+          const failoverEnabled = store.networkConfig?.cf_solver?.auto_failover_on_cf !== false;
+          if (allowAutoFailover && failoverEnabled && activeIdx + 1 < candidates.length) {
+            const failedName = cur.source_name || curSourceId;
+            activeIdx += 1;
+            const nextCand = candidates[activeIdx];
+            showToast(`「${failedName}」暂不可用，已自动切至次优源「${nextCand.source_name || nextCand.source_id}」`, 'info', 2400);
+            return load(true);
+          }
+
           const isCf = err.code === 'cloudflare' || /cloudflare|verify|挑战/i.test(err.message);
           body.innerHTML = `
+            ${renderCandidateSwitcher()}
             <div class="diag-card is-error">
               <div class="diag-copy">
                 <div class="diag-title">获取在线章节失败</div>
@@ -307,6 +373,16 @@ export function openOnlineMangaModal(sourceId, mangaSummary, actions) {
               </div>
             </div>
           `;
+          body.onclick = (ev) => {
+            const swBtn = ev.target.closest('[data-switch-candidate]');
+            if (swBtn) {
+              const nextIdx = Number(swBtn.getAttribute('data-switch-candidate'));
+              if (candidates[nextIdx]) {
+                activeIdx = nextIdx;
+                load(false);
+              }
+            }
+          };
           body.querySelector('#online-retry')?.addEventListener('click', load);
           body.querySelector('#online-cf-verify')?.addEventListener('click', () => {
             openWebVerifyDialog({ kind: 'cloudflare', message: err.message, action_url: mangaSummary.url || '' }, sourceId, load);
@@ -1331,11 +1407,17 @@ function buildDedupGroups(report) {
       source_name: sourceName,
       ecosystem,
       eco_short: ecoShort,
+      score: Number(rawItem?.score) || 0,
+      is_recommended: Boolean(rawItem?.is_recommended),
+      reasons: Array.isArray(rawItem?.reasons) ? rawItem.reasons : [],
+      health: rawItem?.health || 'healthy',
+      avg_latency_ms: rawItem?.avg_latency_ms ?? null,
+      route_used: rawItem?.route_used || '',
       manga,
     });
   };
 
-  // 1. 优先消费后端返回的 dedup_groups（若存在）
+  // 1. 优先消费后端返回的 dedup_groups（已由 Rust 引擎自动综合评分并最优置顶）
   const backendGroups = Array.isArray(report?.dedup_groups) ? report.dedup_groups : [];
   for (const bg of backendGroups) {
     const rawItems = Array.isArray(bg.items)
@@ -1345,6 +1427,10 @@ function buildDedupGroups(report) {
     const normKey = bg.normalized_title || normalizeDiscoverTitle(canonicalTitle);
     if (!normKey || !rawItems.length) continue;
     const g = ensureGroup(normKey, canonicalTitle);
+    if (bg.best_source_id) g.best_source_id = bg.best_source_id;
+    if (bg.best_source_name) g.best_source_name = bg.best_source_name;
+    if (bg.best_score != null) g.best_score = Number(bg.best_score) || 0;
+    if (Array.isArray(bg.best_reasons)) g.best_reasons = bg.best_reasons;
     if (bg.cover_url && !g.cover_url) {
       g.cover_url = bg.cover_url;
       g.cover_source_id = bg.cover_source_id || rawItems[0]?.source_id || '';
@@ -1443,6 +1529,11 @@ function renderGlobalSearchResults() {
           const cover = g.cover_url && g.cover_source_id
             ? api.proxyImageUrl(g.cover_source_id, g.cover_url)
             : '';
+          const bestItem = g.items[0] || null;
+          const bestScore = g.best_score || bestItem?.score || 0;
+          const bestReasons = (Array.isArray(g.best_reasons) && g.best_reasons.length)
+            ? g.best_reasons
+            : (bestItem?.reasons || []);
           return `
             <article class="dedup-card ${g.isDuplicate ? 'is-duplicate' : ''}" role="listitem">
               <div class="dedup-card-main" data-dedup-toggle="${gIdx}" role="button" tabindex="0" aria-expanded="${expanded}">
@@ -1455,13 +1546,20 @@ function renderGlobalSearchResults() {
                 <div class="dedup-card-body">
                   <h3 class="dedup-card-title" title="${esc(g.title)}">${esc(g.title)}</h3>
                   <div class="dedup-eco-badges">
+                    ${bestScore > 0 ? `<span class="badge badge-green">智能选优 · ${esc(g.best_source_name || bestItem?.source_name || '')} (${bestScore}分)</span>` : ''}
                     ${g.ecosystems.map((eco) => `<span class="badge badge-neutral">${esc(eco)}</span>`).join('')}
                     <span class="badge ${g.isDuplicate ? 'badge-accent' : 'badge-neutral'}">共 ${g.sourceCount} 个可用源</span>
                   </div>
+                  ${bestReasons.length ? `<div class="dedup-reasons-line">${bestReasons.map((r) => `<span>${esc(r)}</span>`).join(' · ')}</div>` : ''}
                   <div class="dedup-card-foot">
-                    <span class="text-ellipsis">${esc(g.items[0]?.source_name || '')}${g.items.length > 1 ? ` 等 ${g.items.length} 条` : ''}</span>
+                    <button type="button"
+                            class="btn btn-primary btn-sm dedup-best-btn"
+                            data-dedup-open-best="${gIdx}"
+                            title="直接打开综合评分第一的源，若该源不可用将自动切换次优源">
+                      <span>最优直达</span>
+                    </button>
                     <span class="dedup-expand-hint">
-                      <span>${g.items.length > 1 ? (expanded ? '收起来源' : '展开来源') : '查看详情'}</span>
+                      <span>${g.items.length > 1 ? (expanded ? '收起来源' : `全部 ${g.items.length} 源`) : '查看详情'}</span>
                       ${iconHtml(g.items.length > 1 ? 'chevron-down' : 'chevron-right', 'icon-sm')}
                     </span>
                   </div>
@@ -1473,19 +1571,30 @@ function renderGlobalSearchResults() {
                     <div class="dedup-source-row">
                       <div class="dedup-source-row-info">
                         <div class="dedup-source-row-name">
+                          ${item.is_recommended ? '<span class="badge badge-green">最优</span>' : ''}
                           <span class="text-ellipsis">${esc(item.source_name)}</span>
                           <span class="badge badge-neutral">${esc(item.eco_short)}</span>
+                          ${item.score > 0 ? `<span class="badge badge-accent">${item.score}分</span>` : ''}
+                          ${item.avg_latency_ms != null ? `<span class="text-muted" style="font-size:11px;">${item.avg_latency_ms}ms</span>` : ''}
                         </div>
-                        ${item.manga?.title && item.manga.title !== g.title ? `
+                        ${item.reasons?.length ? `<div class="dedup-source-row-title">${esc(item.reasons.join(' · '))}</div>` : (item.manga?.title && item.manga.title !== g.title ? `
                           <div class="dedup-source-row-title" title="${esc(item.manga.title)}">${esc(item.manga.title)}</div>
-                        ` : ''}
+                        ` : '')}
                       </div>
-                      <button type="button"
-                              class="btn btn-primary btn-sm"
-                              data-dedup-open-group="${gIdx}"
-                              data-dedup-open-item="${iIdx}">
-                        直达详情
-                      </button>
+                      <div style="display:flex;gap:6px;flex-shrink:0;">
+                        <button type="button"
+                                class="btn btn-ghost btn-sm"
+                                data-dedup-pin-source="${esc(item.source_id)}"
+                                title="将该源设为全局聚合首选置顶源">
+                          设为首选
+                        </button>
+                        <button type="button"
+                                class="btn btn-primary btn-sm"
+                                data-dedup-open-group="${gIdx}"
+                                data-dedup-open-item="${iIdx}">
+                          直达
+                        </button>
+                      </div>
                     </div>
                   `).join('')}
                 </div>
@@ -1702,6 +1811,9 @@ export async function renderDiscoverView(container, actions, { skipFetch = false
           <p class="page-subtitle">四大漫画源生态统一中心 · Aidoku / Mihon (Suwayomi) / JS 扩展源 / OPDS (Komga·Kavita)</p>
         </div>
         <div class="page-actions">
+          <button type="button" class="btn btn-secondary" data-action="open-network-center" title="配置代理分流、自动过盾与聚合选优策略">
+            ${iconHtml('server', 'icon-sm')}<span>网络与选优</span>
+          </button>
           <button type="button" class="btn btn-secondary discover-guide-btn" data-action="open-onboarding-guide">
             ${iconHtml('info', 'icon-sm')}<span>生态接入指南</span>
           </button>
@@ -1936,12 +2048,43 @@ export async function renderDiscoverView(container, actions, { skipFetch = false
       return;
     }
 
+    const dedupBestBtn = e.target.closest('[data-dedup-open-best]');
+    if (dedupBestBtn) {
+      e.stopPropagation();
+      const gIdx = Number(dedupBestBtn.getAttribute('data-dedup-open-best'));
+      const group = currentDedupGroups[gIdx];
+      const first = group?.items?.[0];
+      if (first) {
+        openOnlineMangaModal(first.source_id, first.manga, actions, {
+          primaryMeta: first,
+          backupCandidates: group.items.slice(1),
+        });
+      }
+      return;
+    }
+
+    const pinSrcBtn = e.target.closest('[data-dedup-pin-source]');
+    if (pinSrcBtn) {
+      e.stopPropagation();
+      const sid = pinSrcBtn.getAttribute('data-dedup-pin-source');
+      await quickPinSourcePriority(sid, 30);
+      showToast('已设为聚合首选源，下次搜索自动优先推荐', 'success', 1800);
+      return;
+    }
+
     const dedupOpenBtn = e.target.closest('[data-dedup-open-group]');
     if (dedupOpenBtn) {
       const gIdx = Number(dedupOpenBtn.getAttribute('data-dedup-open-group'));
       const iIdx = Number(dedupOpenBtn.getAttribute('data-dedup-open-item'));
-      const item = currentDedupGroups[gIdx]?.items?.[iIdx];
-      if (item) openOnlineMangaModal(item.source_id, item.manga, actions);
+      const group = currentDedupGroups[gIdx];
+      const item = group?.items?.[iIdx];
+      if (item) {
+        const backups = (group.items || []).filter((_, idx) => idx !== iIdx);
+        openOnlineMangaModal(item.source_id, item.manga, actions, {
+          primaryMeta: item,
+          backupCandidates: backups,
+        });
+      }
       return;
     }
 
@@ -2064,6 +2207,14 @@ export async function renderDiscoverView(container, actions, { skipFetch = false
         showToast(`已收藏搜索「${q}」`, 'success', 1500);
         renderDiscoverView(container, actions, { skipFetch: true });
       }
+      return;
+    }
+    if (act === 'open-network-center') {
+      openNetworkCenterModal({
+        onUpdated: () => {
+          if (viewState.query) executeGlobalSearch(viewState.query);
+        },
+      });
       return;
     }
     if (act === 'open-onboarding-guide') {

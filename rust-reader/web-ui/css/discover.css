@@ -673,3 +673,177 @@
     justify-content: center;
   }
 }
+
+/* ==========================================================================
+   v7.1 网络分流 · 代理 · 自动过盾与聚合选优中心样式
+   ========================================================================== */
+
+.net-center-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px;
+  border-radius: var(--r-lg);
+  background: var(--bg-secondary);
+  margin-bottom: 14px;
+  flex-wrap: wrap;
+}
+.net-tab-btn {
+  flex: 1 1 0;
+  min-width: 110px;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border: none;
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--t-fast) var(--ease-apple), color var(--t-fast) var(--ease-apple);
+}
+.net-tab-btn.is-active {
+  background: var(--surface, var(--bg));
+  color: var(--ink);
+  box-shadow: var(--shadow-xs);
+}
+
+.net-strategy-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 8px;
+}
+.net-strategy-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+  gap: 4px;
+  min-height: 44px;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border-subtle, var(--sep));
+  background: var(--bg-secondary);
+  color: var(--ink);
+  cursor: pointer;
+  transition: border-color var(--t-fast) ease, background var(--t-fast) ease;
+}
+.net-strategy-card.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.net-strategy-name {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.net-strategy-desc {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--ink-2);
+}
+
+.net-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.net-source-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+.net-source-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-subtle, var(--sep));
+}
+.net-source-meta {
+  min-width: 0;
+  flex: 1 1 200px;
+}
+.net-source-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.net-source-id {
+  font-size: 11px;
+  color: var(--ink-3);
+  margin-top: 2px;
+  word-break: break-all;
+}
+.net-route-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.net-route-select {
+  min-height: 36px;
+  padding: 4px 10px;
+  width: auto;
+  min-width: 148px;
+}
+.net-domain-add-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.net-domain-add-row .input {
+  flex: 1 1 200px;
+}
+.net-cf-stats {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* 聚合选优卡片增强 + 在线详情多源切换条 */
+.dedup-reasons-line {
+  font-size: 11px;
+  color: var(--ink-2);
+  margin-top: 4px;
+  line-height: 1.4;
+}
+.dedup-best-btn {
+  min-height: 34px;
+  padding: 4px 12px;
+}
+.online-backup-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+  padding: 8px 12px;
+  border-radius: var(--r-md);
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-subtle, var(--sep));
+}
+.online-backup-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+

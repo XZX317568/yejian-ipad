@@ -25,6 +25,7 @@ mod engine;
 mod error;
 mod filters;
 mod http;
+pub mod network;
 pub mod repo;
 mod settings;
 pub mod unified;

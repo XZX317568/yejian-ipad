@@ -485,4 +485,24 @@ export const api = {
   testOpdsServer(id, opts) {
     return request('POST', `/api/sources/opds/servers/${enc(id)}/test`, { silent: true, ...opts });
   },
+
+  // ── 9. v7.1 分流代理、自动过盾与聚合选优中心 ──
+  getNetworkConfig(opts) {
+    return request('GET', '/api/sources/network', { silent: true, ...opts });
+  },
+  putNetworkConfig(cfg, opts) {
+    return request('PUT', '/api/sources/network', { body: cfg, ...opts });
+  },
+  testProxy(payload, opts) {
+    return request('POST', '/api/sources/network/test-proxy', { body: payload, silent: true, ...opts });
+  },
+  testCfSolver(payload = {}, opts) {
+    return request('POST', '/api/sources/network/test-cf-solver', { body: payload, silent: true, ...opts });
+  },
+  clearNetworkCache(payload = { scope: 'all' }, opts) {
+    return request('POST', '/api/sources/network/clear-cache', { body: payload, silent: true, ...opts });
+  },
+  benchmarkSources(opts) {
+    return request('POST', '/api/sources/network/benchmark', { silent: true, ...opts });
+  },
 };

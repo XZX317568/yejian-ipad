@@ -1354,7 +1354,9 @@ pub async fn handle_global_search(
 
     match res {
         Ok(report) => {
-            let dedup_groups = yejian_sources::dedup::group_global_search_duplicates(&report.results);
+            let rank_ctx = state.sources.build_dedup_rank_context();
+            let dedup_groups =
+                yejian_sources::dedup::group_and_rank_global_search(&report.results, &rank_ctx);
             let duplicate_group_count = dedup_groups.iter().filter(|g| g.is_duplicate).count();
             ok_json(&serde_json::json!({
                 "generation": report.generation,
@@ -1362,6 +1364,7 @@ pub async fn handle_global_search(
                 "results": report.results,
                 "dedup_groups": dedup_groups,
                 "duplicate_group_count": duplicate_group_count,
+                "rank_strategy": rank_ctx.strategy,
             }))
         }
         Err(err) => error_response(
@@ -1802,4 +1805,271 @@ fn parse_cookies_value(val: &serde_json::Value) -> Vec<(String, String)> {
         _ => {}
     }
     out
+}
+
+// -----------------------------------------------------------------------------
+// v7.1 Split Proxy Routing, Auto-CF Solver & Source Aggregation Ranking Center
+// -----------------------------------------------------------------------------
+
+fn sanitize_network_config(cfg: &yejian_sources::network::NetworkConfig) -> serde_json::Value {
+    let proxies: Vec<serde_json::Value> = cfg
+        .proxies
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "id": p.id,
+                "name": p.name,
+                "url": p.url,
+                "username": p.username,
+                "password_masked": p.password.as_deref().map(mask_secret).unwrap_or_default(),
+                "has_auth": p.password.as_deref().is_some_and(|s| !s.is_empty()),
+                "enabled": p.enabled,
+            })
+        })
+        .collect();
+
+    serde_json::json!({
+        "default_mode": cfg.default_mode,
+        "default_proxy_id": cfg.default_proxy_id,
+        "auto_fallback_timeout_ms": cfg.auto_fallback_timeout_ms,
+        "proxies": proxies,
+        "source_routes": cfg.source_routes,
+        "domain_rules": cfg.domain_rules,
+        "cf_solver": cfg.cf_solver,
+        "rank_strategy": cfg.rank_strategy,
+        "source_priorities": cfg.source_priorities,
+    })
+}
+
+/// `GET / PUT /api/sources/network`
+pub async fn handle_network_config(
+    state: Arc<AppState>,
+    method: &http::Method,
+    req: Request<Incoming>,
+) -> Response<ServerBody> {
+    if *method == http::Method::GET {
+        let cfg = state.sources.get_network_config();
+        let runtime = state.sources.get_network_runtime_status();
+        return ok_json(&serde_json::json!({
+            "config": sanitize_network_config(&cfg),
+            "runtime": runtime,
+        }));
+    }
+
+    if *method != http::Method::PUT && *method != http::Method::POST {
+        return error_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "expected GET, PUT, or POST",
+        );
+    }
+
+    let incoming: yejian_sources::network::NetworkConfig = match read_json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let hub = state.sources.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let existing = hub.get_network_config();
+        let mut merged = incoming;
+        // Preserve existing proxy passwords if omitted or masked (E06).
+        for p in &mut merged.proxies {
+            let keep_old = match p.password.as_deref().map(str::trim) {
+                Some(pw) if !pw.is_empty() && !pw.contains('•') => false,
+                _ => true,
+            };
+            if keep_old {
+                p.password = existing
+                    .proxies
+                    .iter()
+                    .find(|old| old.id == p.id)
+                    .and_then(|old| old.password.clone());
+            }
+        }
+        hub.update_network_config(merged)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(saved)) => {
+            let runtime = state.sources.get_network_runtime_status();
+            ok_json(&serde_json::json!({
+                "ok": true,
+                "config": sanitize_network_config(&saved),
+                "runtime": runtime,
+            }))
+        }
+        Ok(Err(err)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "network_config_save_failed",
+            format!("{err:#}"),
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "network_config_save_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TestProxyRequest {
+    #[serde(default)]
+    proxy_id: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    probe_url: Option<String>,
+}
+
+/// `POST /api/sources/network/test-proxy`
+pub async fn handle_test_proxy(
+    state: Arc<AppState>,
+    req: Request<Incoming>,
+) -> Response<ServerBody> {
+    let body: TestProxyRequest = match read_json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let hub = state.sources.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let cfg = hub.get_network_config();
+        let profile = if let Some(pid) = body.proxy_id.as_deref().filter(|s| !s.trim().is_empty())
+        {
+            cfg.proxies
+                .into_iter()
+                .find(|p| p.id == pid)
+                .ok_or_else(|| format!("proxy '{pid}' not found"))?
+        } else {
+            let url = body
+                .url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "provide `proxy_id` or `url`".to_string())?;
+            yejian_sources::network::ProxyProfile {
+                id: "adhoc".into(),
+                name: "Ad-hoc".into(),
+                url: url.to_string(),
+                username: body.username,
+                password: body.password,
+                enabled: true,
+            }
+        };
+        Ok::<serde_json::Value, String>(yejian_sources::network::test_proxy_profile(
+            &profile,
+            body.probe_url.as_deref(),
+        ))
+    })
+    .await;
+
+    match res {
+        Ok(Ok(report)) => ok_json(&report),
+        Ok(Err(msg)) => error_response(StatusCode::BAD_REQUEST, "proxy_test_invalid", msg),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "proxy_test_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TestCfSolverRequest {
+    #[serde(default)]
+    solver_url: Option<String>,
+}
+
+/// `POST /api/sources/network/test-cf-solver`
+pub async fn handle_test_cf_solver(
+    state: Arc<AppState>,
+    req: Request<Incoming>,
+) -> Response<ServerBody> {
+    let body: TestCfSolverRequest = match read_optional_json_body(req).await {
+        Ok(Some(v)) => v,
+        Ok(None) => TestCfSolverRequest { solver_url: None },
+        Err(resp) => return resp,
+    };
+    let url = body
+        .solver_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| state.sources.get_network_config().cf_solver.solver_url);
+    if url.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "missing_solver_url",
+            "provide `solver_url` (e.g. http://127.0.0.1:8191/v1)",
+        );
+    }
+    let res = tokio::task::spawn_blocking(move || {
+        yejian_sources::network::test_cf_solver_endpoint(&url)
+    })
+    .await;
+    match res {
+        Ok(report) => ok_json(&report),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "cf_solver_test_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ClearNetworkCacheRequest {
+    #[serde(default)]
+    scope: String, // "routes" | "cf" | "all"
+    #[serde(default)]
+    host: Option<String>,
+}
+
+/// `POST /api/sources/network/clear-cache`
+pub async fn handle_clear_network_cache(
+    state: Arc<AppState>,
+    req: Request<Incoming>,
+) -> Response<ServerBody> {
+    let body: ClearNetworkCacheRequest = match read_optional_json_body(req).await {
+        Ok(Some(v)) => v,
+        Ok(None) => ClearNetworkCacheRequest {
+            scope: "all".into(),
+            host: None,
+        },
+        Err(resp) => return resp,
+    };
+    match body.scope.trim().to_ascii_lowercase().as_str() {
+        "routes" => yejian_sources::network::clear_auto_route_cache(),
+        "cf" => yejian_sources::network::clear_cf_host(body.host.as_deref()),
+        _ => {
+            yejian_sources::network::clear_auto_route_cache();
+            yejian_sources::network::clear_cf_host(body.host.as_deref());
+        }
+    }
+    ok_json(&serde_json::json!({
+        "ok": true,
+        "runtime": state.sources.get_network_runtime_status(),
+    }))
+}
+
+/// `POST /api/sources/network/benchmark`
+pub async fn handle_benchmark_sources(state: Arc<AppState>) -> Response<ServerBody> {
+    let hub = state.sources.clone();
+    let res = tokio::task::spawn_blocking(move || hub.benchmark_sources()).await;
+    match res {
+        Ok(results) => ok_json(&serde_json::json!({
+            "ok": true,
+            "results": results,
+            "runtime": state.sources.get_network_runtime_status(),
+        })),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "benchmark_failed",
+            format!("{err}"),
+        ),
+    }
 }

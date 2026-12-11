@@ -266,17 +266,7 @@ impl NativeHttp {
         max_body_bytes: usize,
         jar: Option<Arc<SharedJar>>,
     ) -> Result<Self, crate::SourceError> {
-        let client = Client::builder()
-            .user_agent(user_agent)
-            .tls_backend_preconfigured(build_tls_config()?)
-            .redirect(reqwest::redirect::Policy::limited(10))
-            .connect_timeout(Duration::from_secs(20));
-        let client = match jar {
-            Some(jar) => client.cookie_provider(jar),
-            None => client,
-        }
-        .build()
-        .map_err(|e| crate::SourceError::Network(format!("HTTP client setup failed: {e}")))?;
+        let client = build_client_with_proxy(user_agent, None, jar.is_some())?;
         Ok(Self {
             client: Arc::new(client),
             max_body_bytes,
@@ -284,6 +274,13 @@ impl NativeHttp {
     }
 
     /// Executes a source request. Never panics for bad source input.
+    ///
+    /// Automatically applies:
+    /// 1. Per-source / domain / global split routing (`direct` | `proxy` | `auto_fallback`),
+    /// 2. Transparent proxy fallback & host route learning when `auto_fallback` direct probe fails,
+    /// 3. Automatic Cloudflare challenge solving (FlareSolverr `/v1`) with same-proxy passthrough
+    ///    and transparent retry,
+    /// 4. Per-source EMA latency and reliability telemetry.
     pub fn send(&self, request: NetRequestData) -> NetResponseData {
         match self.try_send(request) {
             Ok(response) => response,
@@ -294,27 +291,15 @@ impl NativeHttp {
         }
     }
 
-    fn try_send(&self, request: NetRequestData) -> Result<NetResponseData, String> {
-        let parsed = url::Url::parse(&request.url)
-            .map_err(|e| format!("invalid request URL \"{}\": {e}", request.url))?;
-        if !matches!(parsed.scheme(), "http" | "https") {
-            return Err(format!(
-                "unsupported URL scheme \"{}\" (only http/https are allowed)",
-                parsed.scheme()
-            ));
-        }
-
-        let method = match request.method.to_ascii_uppercase().as_str() {
-            "GET" => Method::GET,
-            "POST" => Method::POST,
-            "PUT" => Method::PUT,
-            "PATCH" => Method::PATCH,
-            "HEAD" => Method::HEAD,
-            "DELETE" => Method::DELETE,
-            other => return Err(format!("unsupported HTTP method \"{other}\"")),
-        };
-
-        let mut builder: RequestBuilder = self.client.request(method, parsed.clone());
+    fn execute_once(
+        &self,
+        client: &Client,
+        parsed: &url::Url,
+        method: Method,
+        request: &NetRequestData,
+        timeout_ms_override: Option<u64>,
+    ) -> Result<NetResponseData, String> {
+        let mut builder: RequestBuilder = client.request(method, parsed.clone());
         for (name, value) in &request.headers {
             let header_name = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|e| format!("invalid request header name \"{name}\": {e}"))?;
@@ -339,15 +324,18 @@ impl NativeHttp {
         {
             builder = builder.header(reqwest::header::USER_AGENT, value);
         }
-        if let Some(body) = request.body {
-            builder = builder.body(body);
+        if let Some(body) = &request.body {
+            builder = builder.body(body.clone());
         }
 
-        let timeout_ms = if request.timeout_ms == 0 {
+        let base_timeout = if request.timeout_ms == 0 {
             DEFAULT_TIMEOUT_MS
         } else {
             request.timeout_ms.min(MAX_TIMEOUT_MS)
         };
+        let timeout_ms = timeout_ms_override
+            .map(|o| o.min(base_timeout))
+            .unwrap_or(base_timeout);
         builder = builder.timeout(Duration::from_millis(timeout_ms));
 
         let response = builder.send().map_err(|e| describe_transport_error(&e))?;
@@ -375,14 +363,6 @@ impl NativeHttp {
             ));
         }
 
-        if is_challenge(status_code, &headers, &body) {
-            if let (Ok(mut slot), Some(url)) = (CHALLENGE.lock(), final_url.as_deref()) {
-                if let Ok(url) = url::Url::parse(url) {
-                    *slot = Some(url.origin().ascii_serialization());
-                }
-            }
-        }
-
         Ok(NetResponseData {
             status_code,
             headers,
@@ -391,6 +371,207 @@ impl NativeHttp {
             error: None,
         })
     }
+
+    fn try_send(&self, request: NetRequestData) -> Result<NetResponseData, String> {
+        let parsed = url::Url::parse(&request.url)
+            .map_err(|e| format!("invalid request URL \"{}\": {e}", request.url))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(format!(
+                "unsupported URL scheme \"{}\" (only http/https are allowed)",
+                parsed.scheme()
+            ));
+        }
+
+        let method = match request.method.to_ascii_uppercase().as_str() {
+            "GET" => Method::GET,
+            "POST" => Method::POST,
+            "PUT" => Method::PUT,
+            "PATCH" => Method::PATCH,
+            "HEAD" => Method::HEAD,
+            "DELETE" => Method::DELETE,
+            other => return Err(format!("unsupported HTTP method \"{other}\"")),
+        };
+
+        let source_id = crate::network::current_source_id();
+        let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+        let plan = crate::network::resolve_route_plan(source_id.as_deref(), &parsed);
+        let started = std::time::Instant::now();
+
+        let (active_client, active_proxy, route_label, result) = match plan {
+            crate::network::RoutePlan::Direct => {
+                let res = self.execute_once(&self.client, &parsed, method.clone(), &request, None);
+                (Arc::clone(&self.client), None, "direct".to_string(), res)
+            }
+            crate::network::RoutePlan::Proxy(profile) => {
+                let pclient = crate::network::get_pooled_client(Some(&profile))?;
+                let label = format!("proxy:{}", profile.id);
+                let res = self.execute_once(&pclient, &parsed, method.clone(), &request, None);
+                (pclient, Some(profile), label, res)
+            }
+            crate::network::RoutePlan::AutoFallback {
+                proxy,
+                probe_timeout_ms,
+            } => {
+                // Step 1: Fast direct probe
+                match self.execute_once(
+                    &self.client,
+                    &parsed,
+                    method.clone(),
+                    &request,
+                    Some(probe_timeout_ms),
+                ) {
+                    Ok(resp) => (
+                        Arc::clone(&self.client),
+                        None,
+                        "direct".to_string(),
+                        Ok(resp),
+                    ),
+                    Err(_direct_err) => {
+                        // Step 2: Transparent proxy fallback + learn winning route for host
+                        let pclient = crate::network::get_pooled_client(Some(&proxy))?;
+                        let res = self.execute_once(
+                            &pclient,
+                            &parsed,
+                            method.clone(),
+                            &request,
+                            None,
+                        );
+                        if res.is_ok() {
+                            crate::network::learn_host_proxy_route(&host, &proxy.id);
+                        }
+                        let label = format!("auto->proxy:{}", proxy.id);
+                        (pclient, Some(proxy), label, res)
+                    }
+                }
+            }
+        };
+
+        // If a learned/configured proxy fails completely, forget cached host route
+        if result.is_err() && active_proxy.is_some() {
+            crate::network::forget_host_proxy_route(&host);
+            let elapsed = started.elapsed().as_millis() as u64;
+            crate::network::record_request_telemetry(
+                source_id.as_deref(),
+                elapsed,
+                false,
+                None,
+                &route_label,
+                false,
+                false,
+            );
+            return result;
+        }
+
+        let mut resp = match result {
+            Ok(r) => r,
+            Err(err) => {
+                let elapsed = started.elapsed().as_millis() as u64;
+                crate::network::record_request_telemetry(
+                    source_id.as_deref(),
+                    elapsed,
+                    false,
+                    None,
+                    &route_label,
+                    false,
+                    false,
+                );
+                return Err(err);
+            }
+        };
+
+        let mut hit_cf = false;
+        let mut cf_solved = false;
+
+        if is_challenge(resp.status_code, &resp.headers, &resp.body) {
+            hit_cf = true;
+            let challenge_url = resp
+                .final_url
+                .clone()
+                .unwrap_or_else(|| request.url.clone());
+            let cf_cfg = crate::network::get_active_network_config().cf_solver;
+            let max_retries = cf_cfg.max_auto_retries;
+            if cf_cfg.enabled && !cf_cfg.solver_url.is_empty() && max_retries > 0 {
+                for _ in 0..max_retries {
+                    match crate::network::try_auto_solve_cloudflare(
+                        &challenge_url,
+                        active_proxy.as_ref(),
+                    ) {
+                        Ok(Some(_solved)) => {
+                            // Retry original request transparently with newly injected cf_clearance + UA
+                            if let Ok(retried) = self.execute_once(
+                                &active_client,
+                                &parsed,
+                                method.clone(),
+                                &request,
+                                None,
+                            ) {
+                                resp = retried;
+                                if !is_challenge(resp.status_code, &resp.headers, &resp.body) {
+                                    cf_solved = true;
+                                    break;
+                                }
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            }
+
+            if !cf_solved {
+                if let (Ok(mut slot), Some(url)) = (CHALLENGE.lock(), resp.final_url.as_deref()) {
+                    if let Ok(url) = url::Url::parse(url) {
+                        *slot = Some(url.origin().ascii_serialization());
+                    }
+                }
+            }
+        }
+
+        let elapsed = started.elapsed().as_millis() as u64;
+        let ok = (200..=399).contains(&resp.status_code) && (!hit_cf || cf_solved);
+        crate::network::record_request_telemetry(
+            source_id.as_deref(),
+            elapsed,
+            ok,
+            Some(resp.status_code),
+            &route_label,
+            hit_cf,
+            cf_solved,
+        );
+
+        Ok(resp)
+    }
+}
+
+/// Builds a `reqwest::blocking::Client` configured with Mozilla webpki roots
+/// and either forced Direct (`no_proxy`) or an explicit HTTP/HTTPS/SOCKS5 proxy.
+pub(crate) fn build_client_with_proxy(
+    user_agent: &str,
+    proxy: Option<(&str, Option<&str>, Option<&str>)>,
+    share_jar: bool,
+) -> Result<Client, crate::SourceError> {
+    let mut builder = Client::builder()
+        .user_agent(user_agent)
+        .tls_backend_preconfigured(build_tls_config()?)
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .connect_timeout(Duration::from_secs(20));
+    builder = match proxy {
+        Some((proxy_url, user, pass)) => {
+            let mut p = reqwest::Proxy::all(proxy_url).map_err(|e| {
+                crate::SourceError::Network(format!("invalid proxy URL \"{proxy_url}\": {e}"))
+            })?;
+            if let Some(u) = user.map(str::trim).filter(|s| !s.is_empty()) {
+                p = p.basic_auth(u, pass.unwrap_or(""));
+            }
+            builder.proxy(p)
+        }
+        None => builder.no_proxy(),
+    };
+    if share_jar {
+        builder = builder.cookie_provider(JAR.clone());
+    }
+    builder
+        .build()
+        .map_err(|e| crate::SourceError::Network(format!("HTTP client setup failed: {e}")))
 }
 
 /// Sends one HTTPS request **without** the shared source cookie jar — the
