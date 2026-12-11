@@ -2,14 +2,16 @@
    页间 v6 · 书库、作品详情与追更视图样式（彻底零物理书脊 / 零 3D 书架）
    ========================================================================== */
 
-/* ── 继续阅读 Hero 卡（仅存在已读记录时展示） ── */
+/* ── 继续阅读 Hero 卡（仅存在已读记录时展示 · Apple Books × Panels 柔焦封面微光） ── */
 .hero-resume {
+  position: relative;
+  overflow: hidden;
   display: grid;
   grid-template-columns: 112px minmax(0, 1fr) auto;
   align-items: center;
   gap: var(--sp-5);
   padding: var(--sp-5);
-  margin-bottom: var(--sp-6);
+  margin-bottom: var(--sp-5);
   border-radius: var(--r-xl);
   background: var(--bg-elevated);
   border: 1px solid var(--border-hairline);
@@ -18,6 +20,25 @@
   transition: transform var(--t-fast) var(--ease-spring),
               box-shadow var(--t-base) var(--ease-apple),
               border-color var(--t-fast) var(--ease-apple);
+}
+.hero-resume > *:not(.hero-resume-ambient) {
+  position: relative;
+  z-index: 1;
+}
+.hero-resume-ambient {
+  position: absolute;
+  inset: -24px;
+  z-index: 0;
+  background-size: cover;
+  background-position: center;
+  filter: blur(42px) saturate(1.45);
+  opacity: 0.14;
+  pointer-events: none;
+  transform: scale(1.12);
+}
+[data-theme="oled_black"] .hero-resume-ambient,
+[data-night-override="1"] .hero-resume-ambient {
+  opacity: 0.22;
 }
 
 .hero-resume:hover {
@@ -2070,3 +2091,88 @@
     justify-content: center;
   }
 }
+
+/* ==========================================================================
+   v7.3 Apple Books × Panels 画作优先静谧 UI 精修
+   - 封面 100% 纯画作（移除左上角黑圆点，菜单按钮优雅移至封面下方标题右侧）
+   - 合并书库过滤与快捷工具条，收束头部噪声，让漫画封面第一时间占满视线
+   - 封面增加 1px 光学内描边与柔和悬浮上浮手感
+   ========================================================================== */
+
+.library-unified-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: var(--sp-3);
+}
+.library-unified-strip .smart-collections-bar {
+  margin: 0;
+  flex: 1 1 auto;
+}
+.library-flow-bar.is-compact {
+  margin: 0;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.library-flow-bar.is-compact .series-toggle-pill,
+.library-flow-bar.is-compact .flow-badge {
+  min-height: 34px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+/* 纯画作封面卡片（零黑圆点遮挡 + 精致微光边 + Panels 式轻柔上浮） */
+.book-card .book-cover {
+  border-radius: var(--r-cover-lg);
+  box-shadow: var(--shadow-cover), inset 0 0 0 1px var(--cover-rim);
+  transition: transform var(--t-base) var(--ease-spring),
+              box-shadow var(--t-base) var(--ease-apple);
+}
+.book-card:hover .book-cover {
+  transform: translateY(-3px);
+  box-shadow: var(--shadow-cover-hover), inset 0 0 0 1px var(--cover-rim);
+}
+
+/* 封面下方标题行：左侧书名 + 右侧克制 ··· 菜单热区（Apple Books iPad 同款布局） */
+.book-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 4px;
+  margin-top: 8px;
+}
+.book-card-head .book-card-title {
+  margin-top: 0;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.book-card-inline-menu {
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  margin: -3px -6px 0 0;
+  border-radius: var(--r-pill);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-3);
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  transition: background-color var(--t-fast) var(--ease-apple),
+              color var(--t-fast) var(--ease-apple);
+}
+.book-card-inline-menu:hover,
+.book-card-inline-menu:focus-visible {
+  background: var(--fill);
+  color: var(--ink);
+}
+
+@media (max-width: 560px) {
+  .library-unified-strip {
+    gap: 8px;
+  }
+}
+

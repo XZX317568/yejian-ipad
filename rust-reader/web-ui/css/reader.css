@@ -1181,6 +1181,37 @@
   .reader-bottombar {
     width: calc(100vw - 16px);
     padding: 8px 12px;
+    border-radius: 22px;
+  }
+  /* 375px 分屏底栏瘦身：工具按钮转紧凑纯图标单行，高度从 198px 降至 ~100px，多释放 ~98px 漫画画布 */
+  .reader-bottom-actions {
+    flex-wrap: nowrap;
+    gap: 2px;
+    justify-content: space-between;
+  }
+  .reader-quick-group {
+    gap: 2px;
+    flex-wrap: nowrap;
+  }
+  .reader-bottombar .btn-ghost {
+    padding: 0 6px;
+    min-width: 34px;
+    min-height: 40px;
+    justify-content: center;
+  }
+  .reader-bottombar .icon-btn {
+    width: 34px;
+    height: 40px;
+    min-width: 34px;
+    min-height: 40px;
+  }
+  .reader-bottombar .btn-ghost > span {
+    display: none;
+  }
+  .reader-bottombar .btn-secondary.btn-sm {
+    padding: 0 8px;
+    min-height: 36px;
+    font-size: 12px;
   }
   .reader-chapter-end-card {
     flex-direction: column;
@@ -1307,7 +1338,7 @@ body:has(#reader-root:not([hidden])) {
 }
 @media (max-width: 560px) {
   .reader-root.hud-visible .reader-split-pill {
-    bottom: calc(228px + var(--safe-bottom));
+    bottom: calc(144px + var(--safe-bottom));
   }
 }
 

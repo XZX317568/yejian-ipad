@@ -188,9 +188,11 @@ function renderHeroCard(book) {
     ? `第 ${(Number(book.current_page) || 0) + 1} / ${book.page_count} 页 · ${pct}%`
     : `${pct}%`;
   const lastRead = book.last_read_at ? `上次阅读 ${formatRelativeTime(book.last_read_at)}` : '正在阅读';
+  const coverUrl = book.has_cover ? api.coverUrl(book.id) : '';
 
   return `
-    <article class="hero-resume" data-hero-open="${esc(book.id)}" tabindex="0" role="button" aria-label="继续阅读 ${esc(book.title)}">
+    <article class="hero-resume ${coverUrl ? 'has-ambient' : ''}" data-hero-open="${esc(book.id)}" tabindex="0" role="button" aria-label="继续阅读 ${esc(book.title)}">
+      ${coverUrl ? `<div class="hero-resume-ambient" aria-hidden="true" style="background-image:url('${esc(coverUrl)}');"></div>` : ''}
       <div class="hero-cover">${renderCover(book)}</div>
       <div class="hero-meta">
         <div class="hero-kicker">继续阅读</div>
@@ -293,7 +295,7 @@ function renderBookGrid(items) {
           : (pct > 0 ? `<span class="book-cover-badge">${pct}%</span>` : '');
         const selectDot = selecting
           ? `<span class="book-select-dot" aria-hidden="true">${selected ? iconHtml('check', 'icon-sm') : ''}</span>`
-          : `<button type="button" class="book-card-menu-btn" data-action="book-menu" data-book-id="${esc(book.id)}" aria-label="更多操作 ${esc(book.title)}" title="更多操作">${iconHtml('more', 'icon-sm')}</button>`;
+          : '';
         const progressBar = pct > 0 && !book.completed
           ? `<div class="book-cover-progress"><div class="book-cover-progress-fill" style="width:${pct}%"></div></div>`
           : '';
@@ -302,7 +304,10 @@ function renderBookGrid(items) {
           <article class="book-card ${selected ? 'is-selected' : ''}" role="listitem"
                    data-book-card="${esc(book.id)}" tabindex="0" aria-label="${esc(book.title)}">
             ${renderCover(book, `${selectDot}${badgeHtml}${progressBar}`)}
-            <div class="book-card-title">${esc(book.title)}</div>
+            <div class="book-card-head">
+              <div class="book-card-title" title="${esc(book.title)}">${esc(book.title)}</div>
+              ${!selecting ? `<button type="button" class="book-card-inline-menu" data-action="book-menu" data-book-id="${esc(book.id)}" aria-label="更多操作 ${esc(book.title)}" title="更多操作">${iconHtml('more', 'icon-sm')}</button>` : ''}
+            </div>
             <div class="book-card-meta">
               <span class="book-card-author">${esc(book.author || book.category || '默认分类')}</span>
               <span>${esc(pageMeta)}</span>
@@ -771,7 +776,9 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
     ? pickHeroBook(baseBooks)
     : null;
   const hasFilter = Boolean(store.libraryQuery || store.libraryCategory || activeSmartCollection !== 'all');
-  const categories = ['', ...store.categories.filter((c) => c && c !== '全部')];
+  const activeBookCats = new Set(baseBooks.map((b) => String(b.category || '').trim()).filter(Boolean));
+  const usedCategories = store.categories.filter((c) => c && c !== '全部' && (activeBookCats.has(c) || store.libraryCategory === c));
+  const categories = usedCategories.length >= 2 || store.libraryCategory ? ['', ...usedCategories] : [];
   const selecting = store.librarySelectionMode;
   const selectedCount = store.selectedBookIds.size;
   const seriesMode = getSeriesGroupingEnabled();
@@ -834,32 +841,37 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
             </button>
           </div>
         </div>
-      ` : `
-        <div class="library-flow-bar">
-          <button type="button"
-                  class="series-toggle-pill ${seriesMode ? 'is-active' : ''}"
-                  data-action="toggle-series-mode"
-                  aria-pressed="${seriesMode}"
-                  title="自动将同系列多卷漫画合集展示">
-            ${iconHtml('folder', 'icon-sm')}
-            <span>系列合集</span>
-          </button>
-          ${renderMomentsEntryPillHtml()}
-          ${currentDuplicateGroups.length > 0 ? `
-            <button type="button"
-                    class="series-toggle-pill"
-                    data-action="open-library-dedup"
-                    style="color:var(--amber);border-color:var(--amber);"
-                    title="查看书库中标题重复的作品">
-              ${iconHtml('alert', 'icon-sm')}
-              <span>发现 ${currentDuplicateGroups.length} 组重复</span>
-            </button>
-          ` : ''}
-          ${renderFlowBadgeHtml()}
-        </div>
-      `}
+      ` : ''}
 
       ${renderHeroCard(hero)}
+
+      <div class="library-unified-strip">
+        ${renderSmartCollectionsBar(smartCounts, activeSmartCollection)}
+        ${!vaultMode ? `
+          <div class="library-flow-bar is-compact">
+            <button type="button"
+                    class="series-toggle-pill ${seriesMode ? 'is-active' : ''}"
+                    data-action="toggle-series-mode"
+                    aria-pressed="${seriesMode}"
+                    title="自动将同系列多卷漫画合集展示">
+              ${iconHtml('folder', 'icon-sm')}
+              <span>合集</span>
+            </button>
+            ${renderMomentsEntryPillHtml()}
+            ${currentDuplicateGroups.length > 0 ? `
+              <button type="button"
+                      class="series-toggle-pill"
+                      data-action="open-library-dedup"
+                      style="color:var(--amber);border-color:var(--amber);"
+                      title="查看书库中标题重复的作品">
+                ${iconHtml('alert', 'icon-sm')}
+                <span>${currentDuplicateGroups.length} 组重复</span>
+              </button>
+            ` : ''}
+            ${renderFlowBadgeHtml()}
+          </div>
+        ` : ''}
+      </div>
 
       <div class="library-toolbar">
         <label class="search-field" aria-label="检索本地书库">
@@ -884,8 +896,6 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
           </div>
         </div>
       </div>
-
-      ${renderSmartCollectionsBar(smartCounts, activeSmartCollection)}
 
       ${categories.length > 1 ? `
         <div class="chip-row library-categories" role="tablist" aria-label="分类筛选">

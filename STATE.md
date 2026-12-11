@@ -116,6 +116,11 @@
   - **追更死源自动换源续追 + OPDS 系列目录优先**（`crates/yejian-server/src/updates.rs` + `crates/source-engine/src/dedup.rs` + `opds.rs`）：新增 `clean_search_query_title()` 剥离 `[完整版]`/`(全彩)`/`Vol.N` 等干扰词；追更刷新时若原源失效/撞盾且开启自动故障转移，自动检索其他启用源并无缝切换至综合评分第一的健康备选源继续追更；修复 OPDS `get_chapters` 同时含 `nav_url` 与 `pse_url` 时优先拉取实时系列章节目录。
   - **AI 翻译条漫空白切片零费预筛 + 切片内滚动术语/角色表透传**（`crates/translator/src/preprocess.rs` + `scheduler.rs`）：`< 1ms` 双阈值像素预筛（`is_textless_uniform_region`）在真实含画稿条漫中自动跳过纯空白过场切片节省 VLM 费用（新增单测，强制重译绕过）；长条漫多切片翻译时自动把前序切片新发现的术语表与角色画像增量透传给后续切片，防止长篇译名漂移。
   - **独立证伪证据（`evaluator`，Round 1 捕获 OPDS `nav_url` 优先级与换源检索词清洗 2 项真缺陷 → 修复后 Round 2 100% `PASS`，0 P0 / 0 P1 / 0 P2）**：离线 4-crate Rust 单测 **204 passed / 0 failed / 3 ignored**（EXIT=0）；`yejian-desktop.exe` 重建 EXIT=0；真实本地 Socket 实测 4 页下载 `maxInFlight=4` + 第 2 页首跳 503 自动重试 `page1Hits=2` 完整打包入库（`page_count=4`），原源 500 时追更刷新以清洗词 `?q=Frieren` 自动无缝换源至 `opds:backup_src`（`health="healthy"`）。报告：`reports/2026-12-12-v72-falsifier-report.md`。
+- ✅ **v7.3 · Apple Books × Panels 画作优先静谧 UI 升维（2026-12-12，两轮独立证伪 + 3 张高清真图目检 `PASS`）**
+  - **封面 100% 纯画作零遮挡**（`library.js` + `library.css`）：移除原贴在每张封面左上角的黑圆点 `···`，将菜单热区优雅移至封面下方标题右侧（`.book-card-head` / `.book-card-inline-menu`，同款 Apple Books iPad 布局），并为封面增加 `1px` 光学微光内描边与柔和悬浮上浮手感。
+  - **书库头部降噪 + Hero 封面柔焦微光**（`library.js` + `library.css`）：合并状态筛选与快捷工具条（`.library-unified-strip`），无多分类时不重复铺空分类条；「继续阅读」Hero 卡接入封面主色柔焦背景微光（`.hero-resume-ambient`）；浮岛导航栏 `.bottom-nav-item.active` 升级暖琥珀玻璃激活态（`shell.css`）。
+  - **阅读器 375px 分屏底栏极限瘦身**（`reader.css`）：小屏分屏下 `.reader-bottom-actions` 切为单行纯图标精简模式，底栏总高由 `198px` 降至 **`96px`**（释放 **`+102px`** 漫画画布），`.reader-split-pill` 在 `820×1180`（`+32px`）与 `375×1180`（`+34px`）均留出清晰呼吸间距。
+  - **独立证伪与真图目检证据（`evaluator`，Round 2 100% `PASS`，0 P0 / 0 P1 / 0 P2）**：29/29 JS `node --check` EXIT=0；3 套 iPad 视口（`820×1180` / `1180×820` / `375×1180`）零溢出、0 `console.error`、0 `pageerror`、0 失败 HTTP；3 张 `@2x` 真图已肉眼目检确认。报告：`reports/2026-12-12-v73-falsifier-report.md`。
 - ⏳ **待核实 / 待用户授权项**
   - **待核实**：GitHub Actions `ipad-sim.yml` iPad 模拟器真跑 `YejianUITests/IPadRotationTests.swift`，以及 **iPad Air 5 真机**安装/触控手势/原生分享与文件选择面板实测。macOS 真机目标编译链接已由下述 IPA 构建验证。
   - **已获打包授权（2026-12-08 09:02 +08:00）**：用户确认推送 `work/v6-books-reader` 至公开仓库并触发云端 macOS IPA 构建；不推主线、不改写历史。
