@@ -1098,15 +1098,20 @@ pub async fn handle_browse(
     }
 }
 
-/// `GET /api/sources/:id/manga?key=`
+/// `GET /api/sources/:id/manga?key=` (also accepts `manga_key=` alias)
 pub async fn handle_get_manga_details(
     state: Arc<AppState>,
     source_id: &str,
     query: Option<&str>,
 ) -> Response<ServerBody> {
     let qmap = parse_query(query);
-    let Some(key) = qmap.get("key").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
-        return error_response(StatusCode::BAD_REQUEST, "missing_key", "query param `key` is required");
+    let Some(key) = qmap
+        .get("key")
+        .or_else(|| qmap.get("manga_key"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return error_response(StatusCode::BAD_REQUEST, "missing_key", "query param `key` (or `manga_key`) is required");
     };
     let hub = state.sources.clone();
     let sid = source_id.to_string();
@@ -1126,15 +1131,20 @@ pub async fn handle_get_manga_details(
     }
 }
 
-/// `GET /api/sources/:id/chapters?key=`
+/// `GET /api/sources/:id/chapters?key=` (also accepts `manga_key=` alias)
 pub async fn handle_get_chapters(
     state: Arc<AppState>,
     source_id: &str,
     query: Option<&str>,
 ) -> Response<ServerBody> {
     let qmap = parse_query(query);
-    let Some(key) = qmap.get("key").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
-        return error_response(StatusCode::BAD_REQUEST, "missing_key", "query param `key` is required");
+    let Some(key) = qmap
+        .get("key")
+        .or_else(|| qmap.get("manga_key"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return error_response(StatusCode::BAD_REQUEST, "missing_key", "query param `key` (or `manga_key`) is required");
     };
     let hub = state.sources.clone();
     let sid = source_id.to_string();

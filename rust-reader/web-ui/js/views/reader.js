@@ -477,6 +477,9 @@ export async function openReader(opts = {}, actions = {}) {
         showToast('已滚到本话底部，自动阅读已暂停', 'info', 1800);
       } else if (state.reason === 'reached_end') {
         showToast('已读到末页，自动阅读已暂停', 'info', 1800);
+      } else if (state.reason === 'sleep_timer') {
+        bridge.haptic('light');
+        showToast('睡前定时已到，自动阅读已静默暂停', 'info', 2200);
       } else if (state.reason === 'user') {
         showToast('已暂停自动阅读', 'info', 1200);
       }
@@ -604,12 +607,9 @@ function getImageFilterCss(session) {
 }
 
 function applyVisualPrefs(session, root) {
-  applyEnhanceToRoot(root, session.enhance);
   const pro = session.proPrefs || DEFAULT_PRO_PREFS;
-  const sharpenCss = getImageFilterCss(session);
-  root.querySelectorAll('.reader-page-img, .strip-page-img').forEach((img) => {
-    img.style.filter = sharpenCss;
-  });
+  root.dataset.extraFilter = ensureSharpenSvgFilter(pro.sharpen || 0);
+  applyEnhanceToRoot(root, session.enhance);
   const isWebtoon = session.prefs.direction === 'webtoon';
   if (isWebtoon) {
     root.style.setProperty('--webtoon-width', `${pro.webtoonWidth}%`);
@@ -790,8 +790,8 @@ function mountReaderShell(session, root) {
     bridge.haptic('light');
   });
 
-  root.querySelector('[data-rd="prev-page"]')?.addEventListener('click', () => stepPage(session, root, -1));
-  root.querySelector('[data-rd="next-page"]')?.addEventListener('click', () => stepPage(session, root, 1));
+  root.querySelector('[data-rd="prev-page"]')?.addEventListener('click', () => stepPage(session, root, -1, { fromHudButton: true }));
+  root.querySelector('[data-rd="next-page"]')?.addEventListener('click', () => stepPage(session, root, 1, { fromHudButton: true }));
   root.querySelector('[data-rd="prev-chapter"]')?.addEventListener('click', () => switchChapter(session, -1));
   root.querySelector('[data-rd="next-chapter"]')?.addEventListener('click', () => switchChapter(session, 1));
 
@@ -838,7 +838,11 @@ function updateHud(session) {
   if (!root) return;
 
   const visible = getVisiblePages(session);
-  const rangeText = formatPageRange(visible, session.pages.length);
+  const baseRange = formatPageRange(visible, session.pages.length);
+  const splitMeta = session.splitHalf
+    ? resolveSplitHalfSide(session.splitHalf, session.prefs.direction === 'rtl')
+    : null;
+  const rangeText = splitMeta ? `${baseRange} · ${splitMeta.side === 'right' ? '右半' : '左半'}` : baseRange;
 
   const label = root.querySelector('#reader-page-label');
   if (label) label.textContent = rangeText;
@@ -1667,6 +1671,8 @@ function estimateSlotHeight(session, pageIdx, trackWidth) {
 }
 
 function renderWebtoonStage(session, root, stage, { restoreAnchor = false } = {}) {
+  // 切换至条漫时清除分页模式残留的动态页缘底色
+  stage.style.background = '';
   const trackWidth = Math.min(860, stage.clientWidth || window.innerWidth || 820);
   stage.innerHTML = `
     <div class="reader-strip-track" id="reader-strip-track">
@@ -1849,13 +1855,13 @@ function refreshVisibleOverlays(session) {
   });
 }
 
-function stepPage(session, root, delta, { fromAutoRead = false } = {}) {
+function stepPage(session, root, delta, { fromAutoRead = false, fromHudButton = false } = {}) {
   if (!session.pages.length) return false;
   if (!fromAutoRead && session.autoRead?.isRunning()) {
     session.autoRead.notifyUserInteraction('manual');
   }
-  // 翻页时自动收起 HUD 工具栏（Aidoku v0.8.2）
-  if (session.proPrefs?.hideHudOnTurn && session.hudVisible && !session.aaOpen) {
+  // 翻页时自动收起 HUD 工具栏（Aidoku v0.8.2；点击底栏自身翻页按钮时保持展开方便连点）
+  if (!fromHudButton && !fromAutoRead && session.proPrefs?.hideHudOnTurn && session.hudVisible && !session.aaOpen) {
     setHudVisible(session, root, false);
   }
   const stage = root.querySelector('#reader-stage');
@@ -1925,6 +1931,8 @@ function jumpToPage(session, root, targetPage, { recordJumpBackFrom = null } = {
   }
   const clamped = clamp(Number(targetPage) || 0, 0, Math.max(0, session.pages.length - 1));
   session.currentPage = clamped;
+  session.splitHalf = 'first';
+  session.fullSpreadBypassPage = null;
   session.pageFraction = 0;
   session.etaTracker?.recordPageChange(clamped);
   if (recordJumpBackFrom !== null && recordJumpBackFrom !== undefined) {
@@ -2514,10 +2522,30 @@ async function openBookmarksDrawer(session, root) {
     `).join('');
   };
 
+  const tocEntries = Array.isArray(session.comicInfoToc) ? session.comicInfoToc : [];
+  const syncBookmarkTicks = () => {
+    session.bookmarkPages = list
+      .map((b) => Number(b.page ?? b.page_index))
+      .filter((n) => Number.isFinite(n) && n >= 0);
+    session.scrubberPreview?.updateTicks();
+  };
+
   openModal({
     title: '书签与摘录',
     sheet: true,
     bodyHtml: `
+      ${tocEntries.length ? `
+        <div style="padding:12px;border-radius:var(--r-md);background:var(--bg-secondary);margin-bottom:14px;">
+          <div style="font-size:12px;font-weight:700;color:var(--ink-2);margin-bottom:8px;">卷内目录（ComicInfo.xml）</div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;">
+            ${tocEntries.map((t) => `
+              <button type="button" class="btn btn-secondary btn-sm" data-bm-jump="${Number(t.page) || 0}">
+                <span>${esc(t.title)} · P${(Number(t.page) || 0) + 1}</span>
+              </button>
+            `).join('')}
+          </div>
+        </div>
+      ` : ''}
       <div style="padding:12px;border-radius:var(--r-md);background:var(--bg-secondary);margin-bottom:14px;">
         <div style="font-size:13px;font-weight:700;margin-bottom:8px;">收藏当前页（第 ${session.currentPage + 1} 页）</div>
         <div class="field-group" style="margin-bottom:8px;">
@@ -2546,6 +2574,7 @@ async function openBookmarksDrawer(session, root) {
             const id = btn.dataset.bmDel;
             await api.deleteBookmark(id);
             list = list.filter((b) => String(b.id) !== String(id));
+            syncBookmarkTicks();
             panel.querySelector('#bm-list-host').innerHTML = renderListHtml();
             bindRows();
             showToast('已删除书签', 'info');
@@ -2572,6 +2601,7 @@ async function openBookmarksDrawer(session, root) {
           excerpt,
           created_at: Date.now(),
         });
+        syncBookmarkTicks();
         panel.querySelector('#bm-excerpt').value = '';
         panel.querySelector('#bm-note').value = '';
         panel.querySelector('#bm-list-host').innerHTML = renderListHtml();

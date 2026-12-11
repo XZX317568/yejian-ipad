@@ -1815,6 +1815,15 @@ export function createTranslateController(ctx) {
           bubble: b,
           isVertical,
           renderStyle: effectiveRenderStyle,
+          isStudy: false,
+        });
+      } else if (isStudy) {
+        bubbleEntries.push({
+          el,
+          bubble: { ...b, translated: String(b.original || b.translated || '') },
+          isVertical,
+          renderStyle: 'soft_patch',
+          isStudy: true,
         });
       }
     });
@@ -1831,9 +1840,9 @@ export function createTranslateController(ctx) {
           const fit = fitBubbleLayout(item.el, item.bubble, {
             isVertical: item.isVertical,
             renderStyle: item.renderStyle,
-            fontScale: state.fontScale,
+            fontScale: item.isStudy ? 1.0 : state.fontScale,
           });
-          if (fit.needsCompact) {
+          if (!item.isStudy && fit.needsCompact) {
             overflowItems.push({
               id: item.bubble.id,
               original: String(item.bubble.original || ''),

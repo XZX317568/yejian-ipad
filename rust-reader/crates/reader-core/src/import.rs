@@ -106,10 +106,12 @@ impl Library {
             atomic_write(&cover_path, &cover)?;
             created.push(cover_path.clone());
 
+            let (title, author) = resolve_import_title_author(path, &final_path);
+
             let prepared = PreparedImport {
                 content_hash,
-                title: display_title(path),
-                author: String::new(),
+                title,
+                author,
                 kind,
                 archive_path: final_path.clone(),
                 cover_path: Some(cover_path),
@@ -163,10 +165,12 @@ impl Library {
             atomic_write(&cover_path, &cover)?;
             created.push(cover_path.clone());
 
+            let (title, author) = resolve_import_title_author(path, &final_path);
+
             let prepared = PreparedImport {
                 content_hash,
-                title: display_title(path),
-                author: String::new(),
+                title,
+                author,
                 kind: SourceKind::Directory,
                 archive_path: final_path.clone(),
                 cover_path: Some(cover_path),
@@ -506,4 +510,86 @@ fn detect_archive_kind(path: &Path) -> Result<SourceKind> {
         "unsupported archive format: {} (supported: CBZ, ZIP, CBT, TAR, CBR, RAR)",
         path.display()
     )
+}
+
+/// Extracts preferred title & author from embedded `ComicInfo.xml` if present,
+/// gracefully falling back to the archive/directory filename stem.
+fn resolve_import_title_author(original_path: &Path, stored_path: &Path) -> (String, String) {
+    let fallback_title = display_title(original_path);
+    let Some(info) = crate::comicinfo::read_comic_info(stored_path) else {
+        return (fallback_title, String::new());
+    };
+
+    let title = info
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let series = info
+                .localized_series
+                .as_deref()
+                .or(info.series.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            if let Some(vol) = info.volume {
+                Some(format!("{series} Vol.{vol:02}"))
+            } else if let Some(num) = info.number.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(format!("{series} #{num}"))
+            } else {
+                Some(series.to_string())
+            }
+        })
+        .unwrap_or(fallback_title);
+
+    let writer = info.writer.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let penciller = info
+        .penciller
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let author = match (writer, penciller) {
+        (Some(w), Some(p)) if !w.eq_ignore_ascii_case(p) => format!("{w} / {p}"),
+        (Some(w), _) => w.to_string(),
+        (None, Some(p)) => p.to_string(),
+        (None, None) => String::new(),
+    };
+
+    (title, author)
+}
+
+#[cfg(test)]
+mod comicinfo_import_tests {
+    use super::*;
+    use image::{ImageBuffer, Rgb};
+    use std::io::Write;
+
+    #[test]
+    fn import_prepopulates_title_and_author_from_comicinfo() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(&dir.path().join("lib")).unwrap();
+        let cbz = dir.path().join("opaque_filename_001.cbz");
+
+        let mut png_bytes = Vec::new();
+        let img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_pixel(32, 48, Rgb([245, 240, 232]));
+        img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+
+        let f = File::create(&cbz).unwrap();
+        let mut zip = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("ComicInfo.xml", opts).unwrap();
+        zip.write_all(
+            r#"<ComicInfo><Title>葬送的芙莉莲 Vol.01</Title><Writer>山田钟人</Writer><Penciller>阿部司</Penciller></ComicInfo>"#.as_bytes(),
+        )
+        .unwrap();
+        zip.start_file("001.png", opts).unwrap();
+        zip.write_all(&png_bytes).unwrap();
+        zip.finish().unwrap();
+
+        let book = lib.import(&cbz).unwrap();
+        assert_eq!(book.title, "葬送的芙莉莲 Vol.01");
+        assert_eq!(book.author, "山田钟人 / 阿部司");
+    }
 }

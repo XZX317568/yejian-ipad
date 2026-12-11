@@ -418,10 +418,16 @@ export function applyEnhanceToRoot(root, state) {
       : 'rgba(22, 19, 16, 0)';
   }
 
-  const filterCss = buildEnhanceFilterCss(s);
-  root.querySelectorAll('.reader-page-img').forEach((img) => {
+  const baseFilter = buildEnhanceFilterCss(s);
+  const extraFilter = String(root.dataset.extraFilter || '').trim();
+  const filterCss = extraFilter
+    ? (baseFilter === 'none' ? extraFilter : `${baseFilter} ${extraFilter}`)
+    : baseFilter;
+  root.querySelectorAll('.reader-page-img, .strip-page-img').forEach((img) => {
     img.style.filter = filterCss;
-    applyCropToImage(img, s.autoCrop);
+    if (!img.closest('.is-split-half')) {
+      applyCropToImage(img, s.autoCrop);
+    }
   });
 }
 

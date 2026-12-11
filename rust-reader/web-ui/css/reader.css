@@ -1148,9 +1148,35 @@
   white-space: nowrap;
 }
 
-@media (max-width: 520px) {
+@media (max-width: 560px) {
   .reader-topbar {
+    flex-wrap: wrap;
+    row-gap: 6px;
     padding: calc(8px + var(--safe-top)) 8px 8px 8px;
+  }
+  .reader-top-left {
+    order: 1;
+    flex: 1 1 0;
+    min-width: 0;
+  }
+  .reader-top-right {
+    display: contents;
+  }
+  .reader-top-right > .icon-btn {
+    order: 2;
+    flex-shrink: 0;
+  }
+  #reader-tr-pill-host {
+    order: 3;
+    flex: 1 0 100%;
+    display: flex;
+    justify-content: center;
+  }
+  .reader-book-title,
+  .reader-chapter-sub {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .reader-bottombar {
     width: calc(100vw - 16px);
@@ -1180,6 +1206,12 @@
   .reader-autoread-bar {
     max-width: calc(100vw - 16px);
   }
+}
+
+/* 阅读器全屏打开时隐藏底层主页面滚动条，防止右侧出现多余白条 */
+html:has(#reader-root:not([hidden])),
+body:has(#reader-root:not([hidden])) {
+  overflow: hidden !important;
 }
 
 /* ==========================================================================
@@ -1217,40 +1249,44 @@
   gap: 14px;
 }
 
-/* 竖屏/分屏宽跨页虚拟拆页（零额外内存 CSS 半幅视口） */
+/* 竖屏/分屏宽跨页虚拟拆页（零额外内存；移动 .page-media-frame 保证原图与 AI 翻译叠层 100% 像素级同步对齐） */
 .reader-page-slot.is-split-half {
   overflow: hidden;
   width: 100%;
   height: 100%;
-}
-.page-media-frame.is-split-half {
-  width: 100%;
-  height: 100%;
-  overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: center;
 }
-.reader-page-img.is-split-half {
-  width: 200% !important;
-  max-width: none !important;
-  max-height: 100% !important;
-  height: auto;
-  object-fit: contain;
+.page-media-frame.is-split-half {
+  width: 200%;
+  max-width: none;
+  max-height: 100%;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
-.reader-page-img.is-split-right {
+.page-media-frame.is-split-right {
   transform: translateX(-25%);
 }
-.reader-page-img.is-split-left {
+.page-media-frame.is-split-left {
   transform: translateX(25%);
+}
+.reader-page-img.is-split-half {
+  width: 100% !important;
+  max-width: none !important;
+  max-height: 100dvh !important;
+  height: auto;
+  object-fit: contain;
 }
 
 .reader-split-pill {
   position: absolute;
   left: 50%;
-  bottom: calc(96px + var(--safe-bottom));
+  bottom: calc(22px + var(--safe-bottom));
   transform: translateX(-50%);
-  z-index: calc(var(--z-reader-hud) - 1);
+  z-index: calc(var(--z-reader-hud) + 1);
   min-height: 36px;
   padding: 6px 14px;
   border-radius: var(--r-pill);
@@ -1261,8 +1297,18 @@
   color: var(--ink);
   font-size: 12px;
   font-weight: 600;
+  white-space: nowrap;
   box-shadow: var(--shadow-sm);
   cursor: pointer;
+  transition: bottom var(--t-base) var(--ease-apple);
+}
+.reader-root.hud-visible .reader-split-pill {
+  bottom: calc(146px + var(--safe-bottom));
+}
+@media (max-width: 560px) {
+  .reader-root.hud-visible .reader-split-pill {
+    bottom: calc(228px + var(--safe-bottom));
+  }
 }
 
 /* 条漫内容宽度与无缝间距（严守 E21，仅条漫挂载） */
