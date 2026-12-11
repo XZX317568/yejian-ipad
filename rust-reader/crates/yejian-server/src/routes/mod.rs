@@ -323,6 +323,9 @@ async fn dispatch_api(
         ["api", "translate", "explain"] if method == Method::POST => {
             translate::handle_explain_bubble(state, req).await
         }
+        ["api", "translate", "recap"] if method == Method::POST => {
+            translate::handle_work_recap(state, req).await
+        }
         ["api", "translate", "prefetch"] if method == Method::POST => {
             translate::handle_prefetch(state, req).await
         }

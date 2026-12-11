@@ -2291,3 +2291,188 @@ async fn style_preset_isolates_cache_and_explain_bubble_supports_both_protocols(
         stats_after_gemini.total_completion_tokens + 40
     );
 }
+
+#[tokio::test]
+async fn work_recap_zero_upstream_on_empty_and_accumulates_tokens_for_both_protocols() {
+    use yejian_translator::{CharacterProfile, WorkRecapRequest};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&upstream_hits);
+
+    let server = MockServer::start(move |req| {
+        let hits_clone = Arc::clone(&hits_clone);
+        async move {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let path = req.uri.clone();
+            let body = req.json_body();
+            let body_str = body.to_string();
+            if path.contains(":generateContent") {
+                assert!(
+                    !body_str.contains("inline_data"),
+                    "Gemini recap must be text-only without inline_data"
+                );
+                assert!(
+                    body_str.contains("防剧透"),
+                    "Gemini recap prompt should enforce anti-spoiler instructions"
+                );
+                let recap_json = json!({
+                    "story_recap": "主角在雨夜车站与搭档重逢，两人决定潜入旧图书馆寻找失落的徽章。",
+                    "key_events": ["雨夜车站重逢", "发现旧图书馆线索"],
+                    "characters": [
+                        { "name": "小林", "role": "冷静沉着的侦探主角", "relation_note": "与阿明是多年搭档" }
+                    ],
+                    "last_cliffhanger": "旧图书馆大门后传来了陌生脚步声。"
+                });
+                (StatusCode::OK, gemini_ok_response(recap_json, 61, 49))
+            } else if path.contains("/chat/completions") {
+                assert!(
+                    !body_str.contains("image_url"),
+                    "OpenAI recap must be text-only without image_url"
+                );
+                let recap_json = json!({
+                    "story_recap": "根据已读记录，小林与阿明正站在旧图书馆门前准备调查。",
+                    "key_events": ["雨夜会合", "锁定徽章下落"],
+                    "characters": [
+                        { "name": "小林", "role": "主角侦探", "relation_note": "与阿明合作调查" },
+                        { "name": "阿明", "role": "情报搭档", "relation_note": "协助小林分析线索" }
+                    ],
+                    "last_cliffhanger": "门后脚步声越来越近。"
+                });
+                (
+                    StatusCode::OK,
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": format!("```json\n{}\n```", recap_json)
+                            }
+                        }],
+                        "usage": {
+                            "prompt_tokens": 72,
+                            "completion_tokens": 58
+                        }
+                    })
+                    .to_string(),
+                )
+            } else {
+                (
+                    StatusCode::NOT_FOUND,
+                    json!({ "error": "unexpected path" }).to_string(),
+                )
+            }
+        }
+    })
+    .await;
+
+    let svc = TranslatorService::open(tmp.path()).unwrap();
+    svc.save_config(TranslatorConfig {
+        enabled: true,
+        provider: ProviderKind::GeminiNative,
+        base_url: server.base_url(),
+        api_key: "AIza-recap-test".to_string(),
+        model: "gemini-2.5-flash".to_string(),
+        ..TranslatorConfig::default()
+    })
+    .unwrap();
+
+    // 1. Empty work_id returns has_data=false with ZERO upstream LLM calls.
+    let empty_recap = svc
+        .generate_work_recap(&WorkRecapRequest {
+            work_id: "work-no-history".to_string(),
+            work_title: Some("未读漫画".to_string()),
+            read_summary_limit: None,
+        })
+        .await
+        .unwrap();
+    assert!(!empty_recap.has_data);
+    assert!(empty_recap.story_recap.is_empty());
+    assert!(empty_recap.key_events.is_empty());
+    assert!(empty_recap.characters.is_empty());
+    assert!(empty_recap.message.as_deref().unwrap_or("").contains("暂无已读翻译记录"));
+    assert_eq!(
+        upstream_hits.load(Ordering::SeqCst),
+        0,
+        "empty work recap must not call upstream LLM"
+    );
+
+    // 2. Seed glossary + character profile for work-recap-1 and test Gemini Native recap.
+    svc.save_glossary(
+        "work-recap-1",
+        vec![GlossaryEntry {
+            source: "紋章".to_string(),
+            target: "徽章".to_string(),
+            note: "关键道具".to_string(),
+            locked: true,
+        }],
+    )
+    .unwrap();
+    svc.save_characters(
+        "work-recap-1",
+        vec![CharacterProfile {
+            name: "小林".to_string(),
+            aliases: vec!["林侦探".to_string()],
+            first_person: "我".to_string(),
+            speech_style: "冷静克制".to_string(),
+            relations: "阿明的搭档".to_string(),
+            locked: true,
+        }],
+    )
+    .unwrap();
+
+    let stats_before = svc.stats().unwrap();
+    let gem_recap = svc
+        .generate_work_recap(&WorkRecapRequest {
+            work_id: "work-recap-1".to_string(),
+            work_title: Some("雨夜侦探录".to_string()),
+            read_summary_limit: Some(12),
+        })
+        .await
+        .unwrap();
+    assert!(gem_recap.has_data);
+    assert!(gem_recap.story_recap.contains("旧图书馆"));
+    assert_eq!(gem_recap.key_events.len(), 2);
+    assert_eq!(gem_recap.characters.len(), 1);
+    assert_eq!(gem_recap.characters[0].name, "小林");
+    assert!(gem_recap.message.is_none());
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+    let stats_after_gem = svc.stats().unwrap();
+    assert_eq!(
+        stats_after_gem.total_prompt_tokens,
+        stats_before.total_prompt_tokens + 61
+    );
+    assert_eq!(
+        stats_after_gem.total_completion_tokens,
+        stats_before.total_completion_tokens + 49
+    );
+
+    // 3. Switch to OpenAI Compatible and verify fenced JSON parsing + token accumulation.
+    let mut cfg_oai = svc.get_config();
+    cfg_oai.provider = ProviderKind::OpenAiCompatible;
+    cfg_oai.model = "gpt-4o-mini".to_string();
+    svc.save_config(cfg_oai).unwrap();
+
+    let oai_recap = svc
+        .generate_work_recap(&WorkRecapRequest {
+            work_id: "work-recap-1".to_string(),
+            work_title: Some("雨夜侦探录".to_string()),
+            read_summary_limit: Some(5),
+        })
+        .await
+        .unwrap();
+    assert!(oai_recap.has_data);
+    assert_eq!(oai_recap.characters.len(), 2);
+    assert_eq!(oai_recap.last_cliffhanger, "门后脚步声越来越近。");
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 2);
+
+    let stats_after_oai = svc.stats().unwrap();
+    assert_eq!(
+        stats_after_oai.total_prompt_tokens,
+        stats_after_gem.total_prompt_tokens + 72
+    );
+    assert_eq!(
+        stats_after_oai.total_completion_tokens,
+        stats_after_gem.total_completion_tokens + 58
+    );
+}

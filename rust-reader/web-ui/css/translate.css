@@ -729,13 +729,248 @@
   flex-wrap: wrap;
 }
 
+/* ── AI 防剧透前情提要与角色速览（Apple Books 风格） ── */
+.detail-recap-btn,
+.recap-regenerate-btn,
+.recap-close-btn,
+.recap-retry-btn {
+  min-height: var(--touch-min, 44px);
+}
+
+.recap-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.recap-modal-content {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  animation: translateOverlayFadeIn 180ms var(--ease-apple) both;
+}
+
+.recap-spoiler-banner {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  align-self: flex-start;
+  padding: 5px 12px;
+  border-radius: var(--r-pill);
+  background: var(--accent-soft, rgba(0, 122, 255, 0.10));
+  color: var(--accent-text, var(--accent));
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.recap-spoiler-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+
+.recap-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.recap-section-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--ink-2);
+}
+
+.recap-story-card {
+  padding: 14px 16px;
+  border-radius: var(--r-md);
+  background: var(--bg-secondary);
+  border: 1px solid var(--sep, rgba(128, 128, 128, 0.18));
+}
+
+.recap-story-text {
+  margin: 0;
+  font-size: var(--text-body);
+  line-height: 1.65;
+  color: var(--ink);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.recap-timeline {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.recap-timeline-item {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  background: var(--bg-secondary);
+  border: 1px solid var(--sep, rgba(128, 128, 128, 0.16));
+}
+
+.recap-timeline-dot {
+  width: 8px;
+  height: 8px;
+  margin-top: 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+
+.recap-timeline-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.recap-timeline-heading {
+  font-size: var(--text-footnote);
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.4;
+}
+
+.recap-timeline-text {
+  font-size: var(--text-footnote);
+  line-height: 1.55;
+  color: var(--ink-2);
+  word-break: break-word;
+}
+
+.recap-char-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 10px;
+}
+
+.recap-char-card {
+  padding: 12px 14px;
+  border-radius: var(--r-md);
+  background: var(--bg-secondary);
+  border: 1px solid var(--sep, rgba(128, 128, 128, 0.18));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.recap-char-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.recap-char-name {
+  font-size: var(--text-subhead);
+  font-weight: 700;
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.recap-char-role {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  background: var(--fill-2);
+  color: var(--ink-2);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.recap-char-desc {
+  margin: 0;
+  font-size: var(--text-footnote);
+  line-height: 1.5;
+  color: var(--ink-2);
+  word-break: break-word;
+}
+
+.recap-cliffhanger-card {
+  padding: 13px 16px;
+  border-radius: var(--r-md);
+  background: var(--accent-soft, rgba(0, 122, 255, 0.08));
+  border: 1px solid rgba(0, 122, 255, 0.24);
+}
+
+.recap-cliffhanger-text {
+  margin: 0;
+  font-size: var(--text-footnote);
+  line-height: 1.6;
+  font-weight: 600;
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.recap-state-card {
+  padding: 24px 18px;
+  border-radius: var(--r-md);
+  background: var(--bg-secondary);
+  border: 1px solid var(--sep, rgba(128, 128, 128, 0.18));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+}
+
+.recap-state-card.recap-error {
+  border-color: rgba(215, 0, 21, 0.28);
+}
+
+.recap-state-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.recap-state-title {
+  font-size: var(--text-subhead);
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.recap-state-desc {
+  margin: 0;
+  max-width: 420px;
+  font-size: var(--text-footnote);
+  line-height: 1.55;
+  color: var(--ink-2);
+  word-break: break-word;
+}
+
+.recap-footer-actions {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
 /* ── 遵循系统减少动态效果偏好 ── */
 @media (prefers-reduced-motion: reduce) {
   .translate-overlay-layer.is-entering,
   .translate-page-loading-badge,
   .translate-pulse-dot,
   .bilingual-card,
-  .bilingual-explain-card {
+  .bilingual-explain-card,
+  .recap-modal-content {
     animation: none !important;
   }
 

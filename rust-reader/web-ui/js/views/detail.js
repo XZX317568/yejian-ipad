@@ -19,6 +19,219 @@ import {
   formatRelativeTime,
 } from '../state.js';
 
+// 当前会话按 work_id 缓存 AI 防剧透前情提要，避免重复请求
+const recapSessionCache = new Map();
+
+function createEl(tag, className = '', text = null) {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text !== null && text !== undefined) el.textContent = String(text);
+  return el;
+}
+
+function renderRecapLoading(host) {
+  host.replaceChildren();
+  const wrap = createEl('div', 'recap-state-card recap-loading');
+  wrap.appendChild(createEl('div', 'spinner'));
+  const copy = createEl('div', 'recap-state-copy');
+  copy.appendChild(createEl('div', 'recap-state-title', '正在整理防剧透前情提要…'));
+  copy.appendChild(createEl('p', 'recap-state-desc', '仅汇总你已阅读并翻译过的页面上下文，绝不剧透未读章节。'));
+  wrap.appendChild(copy);
+  host.appendChild(wrap);
+}
+
+function renderRecapError(host, message, onRetry) {
+  host.replaceChildren();
+  const wrap = createEl('div', 'recap-state-card recap-error');
+  wrap.appendChild(createEl('div', 'recap-state-title', '前情提要生成失败'));
+  wrap.appendChild(createEl('p', 'recap-state-desc', message || '无法获取前情提要，请稍后重试。'));
+  const retryBtn = createEl('button', 'btn btn-secondary recap-retry-btn', '重试');
+  retryBtn.type = 'button';
+  retryBtn.addEventListener('click', onRetry);
+  wrap.appendChild(retryBtn);
+  host.appendChild(wrap);
+}
+
+function renderRecapEmpty(host, message) {
+  host.replaceChildren();
+  const wrap = createEl('div', 'recap-state-card recap-empty');
+  wrap.appendChild(createEl('div', 'recap-state-title', '暂无可回顾的已读剧情'));
+  wrap.appendChild(createEl(
+    'p',
+    'recap-state-desc',
+    message || '目前还没有足够的已读 AI 翻译记录。请先开启 AI 翻译阅读若干页后，再来查看防剧透前情提要与已出场角色速览。',
+  ));
+  host.appendChild(wrap);
+}
+
+function renderRecapContent(host, data) {
+  host.replaceChildren();
+  const root = createEl('div', 'recap-modal-content');
+
+  // 防剧透安全提示条
+  const banner = createEl('div', 'recap-spoiler-banner');
+  banner.appendChild(createEl('span', 'recap-spoiler-dot'));
+  banner.appendChild(createEl('span', 'recap-spoiler-text', '防剧透模式 · 仅基于当前已读与已译页面整理'));
+  root.appendChild(banner);
+
+  // 1. 剧情回顾
+  const storyText = typeof data.story_recap === 'string' ? data.story_recap.trim() : '';
+  if (storyText) {
+    const sec = createEl('section', 'recap-section');
+    sec.appendChild(createEl('h3', 'recap-section-title', '剧情回顾'));
+    const card = createEl('div', 'recap-story-card');
+    card.appendChild(createEl('p', 'recap-story-text', storyText));
+    sec.appendChild(card);
+    root.appendChild(sec);
+  }
+
+  // 2. 关键事件时间线
+  const events = Array.isArray(data.key_events) ? data.key_events.filter(Boolean) : [];
+  if (events.length > 0) {
+    const sec = createEl('section', 'recap-section');
+    sec.appendChild(createEl('h3', 'recap-section-title', '关键事件时间线'));
+    const list = createEl('ol', 'recap-timeline');
+    events.forEach((ev) => {
+      const li = createEl('li', 'recap-timeline-item');
+      li.appendChild(createEl('span', 'recap-timeline-dot'));
+      const body = createEl('div', 'recap-timeline-body');
+      if (typeof ev === 'string') {
+        body.appendChild(createEl('div', 'recap-timeline-text', ev));
+      } else if (ev && typeof ev === 'object') {
+        const heading = ev.title || ev.chapter || ev.label || '';
+        const detailText = ev.summary || ev.event || ev.description || ev.text || '';
+        if (heading) body.appendChild(createEl('div', 'recap-timeline-heading', heading));
+        if (detailText) body.appendChild(createEl('div', 'recap-timeline-text', detailText));
+      }
+      li.appendChild(body);
+      list.appendChild(li);
+    });
+    sec.appendChild(list);
+    root.appendChild(sec);
+  }
+
+  // 3. 已出场角色速览
+  const chars = Array.isArray(data.characters) ? data.characters.filter(Boolean) : [];
+  if (chars.length > 0) {
+    const sec = createEl('section', 'recap-section');
+    sec.appendChild(createEl('h3', 'recap-section-title', '已出场角色速览'));
+    const grid = createEl('div', 'recap-char-grid');
+    chars.forEach((ch) => {
+      const card = createEl('div', 'recap-char-card');
+      if (typeof ch === 'string') {
+        card.appendChild(createEl('div', 'recap-char-name', ch));
+      } else if (ch && typeof ch === 'object') {
+        const head = createEl('div', 'recap-char-head');
+        head.appendChild(createEl('div', 'recap-char-name', ch.name || '未命名角色'));
+        const roleTag = ch.role || ch.identity || ch.affiliation || '';
+        if (roleTag) {
+          head.appendChild(createEl('span', 'recap-char-role', roleTag));
+        }
+        card.appendChild(head);
+        const descText = ch.summary || ch.description || ch.status || ch.relationship || '';
+        if (descText) {
+          card.appendChild(createEl('p', 'recap-char-desc', descText));
+        }
+      }
+      grid.appendChild(card);
+    });
+    sec.appendChild(grid);
+    root.appendChild(sec);
+  }
+
+  // 4. 当前悬念
+  const cliffhanger = typeof data.last_cliffhanger === 'string' ? data.last_cliffhanger.trim() : '';
+  if (cliffhanger) {
+    const sec = createEl('section', 'recap-section');
+    sec.appendChild(createEl('h3', 'recap-section-title', '当前悬念'));
+    const card = createEl('div', 'recap-cliffhanger-card');
+    card.appendChild(createEl('p', 'recap-cliffhanger-text', cliffhanger));
+    sec.appendChild(card);
+    root.appendChild(sec);
+  }
+
+  host.appendChild(root);
+}
+
+function openRecapModal({ workId, workTitle }) {
+  let controller = null;
+  let closed = false;
+
+  openModal({
+    title: 'AI 前情提要（防剧透）',
+    sheet: true,
+    wide: true,
+    bodyHtml: '<div class="recap-modal-body" id="recap-modal-body"></div>',
+    footerHtml: `
+      <div class="recap-footer-actions">
+        <button type="button" class="btn btn-secondary recap-regenerate-btn" id="recap-regenerate-btn">
+          ${iconHtml('refresh', 'icon-sm')}<span>重新生成</span>
+        </button>
+        <button type="button" class="btn btn-primary recap-close-btn" data-modal-close>完成</button>
+      </div>
+    `,
+    onClose: () => {
+      closed = true;
+      if (controller) {
+        controller.abort();
+        controller = null;
+      }
+    },
+    onMount: (panel) => {
+      const host = panel.querySelector('#recap-modal-body');
+      const regenBtn = panel.querySelector('#recap-regenerate-btn');
+      if (!host) return;
+
+      const loadRecap = async ({ force = false } = {}) => {
+        if (!force && recapSessionCache.has(workId)) {
+          const cached = recapSessionCache.get(workId);
+          if (cached && cached.has_data) {
+            renderRecapContent(host, cached);
+          } else {
+            renderRecapEmpty(host, cached?.message);
+          }
+          return;
+        }
+
+        if (controller) controller.abort();
+        controller = new AbortController();
+        if (regenBtn) regenBtn.disabled = true;
+        renderRecapLoading(host);
+
+        try {
+          const res = await api.getWorkRecap(
+            {
+              work_id: workId,
+              work_title: workTitle || '',
+              read_summary_limit: 20,
+            },
+            { signal: controller.signal },
+          );
+          if (closed) return;
+          recapSessionCache.set(workId, res);
+          if (res && res.has_data) {
+            renderRecapContent(host, res);
+          } else {
+            renderRecapEmpty(host, res?.message);
+          }
+        } catch (err) {
+          if (closed || err?.name === 'AbortError') return;
+          renderRecapError(host, err?.message, () => loadRecap({ force: true }));
+        } finally {
+          if (!closed && regenBtn) regenBtn.disabled = false;
+        }
+      };
+
+      regenBtn?.addEventListener('click', () => {
+        bridge.haptic('light');
+        loadRecap({ force: true });
+      });
+
+      loadRecap({ force: false });
+    },
+  });
+}
+
 function normalizeChapters(detail) {
   const book = detail.book || {};
   const list = Array.isArray(detail.chapters) ? detail.chapters : [];
@@ -164,6 +377,9 @@ export async function renderDetailView(container, actions, bookId) {
             <button type="button" class="btn btn-secondary" data-action="characters">
               ${iconHtml('users', 'icon-sm')}<span>角色人设</span>
             </button>
+            <button type="button" class="btn btn-secondary detail-recap-btn" data-action="recap">
+              ${iconHtml('sparkles', 'icon-sm')}<span>AI 前情提要（防剧透）</span>
+            </button>
             <button type="button" class="btn btn-danger" data-action="soft-delete">
               ${iconHtml('trash', 'icon-sm')}<span>移入回收站</span>
             </button>
@@ -306,6 +522,9 @@ export async function renderDetailView(container, actions, bookId) {
       actions.openGlossaryDrawer(workId, book.title);
     } else if (act === 'characters') {
       actions.openCharactersDrawer(workId, book.title);
+    } else if (act === 'recap') {
+      bridge.haptic('light');
+      openRecapModal({ workId, workTitle: book.title });
     } else if (act === 'migrate') {
       actions.openMigrationModal({
         fromSourceId: sourceId || 'local',

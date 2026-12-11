@@ -9,7 +9,7 @@ use serde::Deserialize;
 use yejian_translator::{
     BubbleExplainRequest, BubblePatch, CharacterProfile, CompactBubbleRequest, CompactError,
     DialogueTurn, GlossaryEntry, PrefetchEvent, PrefetchPageItem, ProviderKind, TranslatorConfig,
-    compute_page_hash, extract_recent_dialogues, parse_style_preset,
+    WorkRecapRequest, compute_page_hash, extract_recent_dialogues, parse_style_preset,
 };
 
 use crate::http_util::{
@@ -573,6 +573,41 @@ pub async fn handle_explain_bubble(
             _ => error_response(
                 StatusCode::BAD_GATEWAY,
                 "explain_failed",
+                format!("{err:#}"),
+            ),
+        },
+    }
+}
+
+/// `POST /api/translate/recap`
+///
+/// Generates an image-free, strictly spoiler-free story recap and character relationship
+/// overview from already-read cached page summaries, saved glossary, and character profiles.
+pub async fn handle_work_recap(
+    state: Arc<AppState>,
+    req: Request<Incoming>,
+) -> Response<ServerBody> {
+    let body: WorkRecapRequest = match read_json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if body.work_id.trim().is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "empty_work_id",
+            "work_id is required",
+        );
+    }
+
+    match state.translator.generate_work_recap(&body).await {
+        Ok(recap) => ok_json(&recap),
+        Err(err) => match err.downcast_ref::<CompactError>() {
+            Some(CompactError::BadRequest(msg)) => {
+                error_response(StatusCode::BAD_REQUEST, "empty_work_id", msg.clone())
+            }
+            _ => error_response(
+                StatusCode::BAD_GATEWAY,
+                "recap_failed",
                 format!("{err:#}"),
             ),
         },

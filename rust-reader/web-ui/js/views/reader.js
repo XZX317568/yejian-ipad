@@ -31,6 +31,16 @@ import {
   applyEnhanceToRoot,
   applyCropToImage,
 } from './reader-enhance.js';
+import {
+  TAP_ZONE_PRESETS,
+  loadTapZonePreset,
+  saveTapZonePreset,
+  resolveTapZoneAction,
+  showTapZonePreview,
+  startReadingFlowTracker,
+  handleReaderKeyDown,
+  openShortcutsModal,
+} from './reader-controls.js';
 
 const DEFAULT_PREFS = {
   direction: 'rtl',     // rtl | ltr | webtoon
@@ -240,6 +250,7 @@ export async function openReader(opts = {}, actions = {}) {
     pageFraction: 0,
     prefs: { ...DEFAULT_PREFS },
     enhance: loadEnhanceState(),
+    tapZonePreset: loadTapZonePreset(),
     prefsLayers: {},
     prefsExplanations: null,
     activeScope: opts.bookId ? 'book' : (opts.sourceId ? 'source' : 'user_default'),
@@ -274,6 +285,7 @@ export async function openReader(opts = {}, actions = {}) {
     // 事件清理函数集
     cleanups: [],
     translator: null,
+    flowTracker: null,
   };
 
   activeSession = session;
@@ -387,6 +399,10 @@ export async function openReader(opts = {}, actions = {}) {
   updateHud(session);
   bindGlobalListeners(session, root);
 
+  session.flowTracker = startReadingFlowTracker({
+    isActive: () => !session.destroyed && document.visibilityState !== 'hidden',
+  });
+
   // 如果默认开启译文/双语模式，自动触发首屏翻译
   if (session.translator.getMode() !== 'original') {
     session.translator.ensurePagesTranslated(getVisiblePages(session));
@@ -424,6 +440,8 @@ export async function closeReader({ silent = false } = {}) {
     persistProgressNow(session);
   }
 
+  session.flowTracker?.stop();
+  session.flowTracker = null;
   session.translator?.destroy();
   for (const fn of session.cleanups) {
     try { fn(); } catch { /* ignore */ }
@@ -747,6 +765,24 @@ function resetZoom(session, root, { animate = false } = {}) {
   session.panX = 0;
   session.panY = 0;
   applyCanvasTransform(session, root, { animate });
+}
+
+function zoomBy(session, root, delta) {
+  if (session.prefs.direction === 'webtoon') return;
+  const nextZoom = clamp(Number((session.zoom + delta).toFixed(2)), 1, 4);
+  if (nextZoom <= ZOOM_ACTIVE_THRESHOLD) {
+    resetZoom(session, root, { animate: true });
+    return;
+  }
+  session.zoom = nextZoom;
+  const stage = root.querySelector('#reader-stage');
+  if (stage) {
+    const maxX = Math.max(0, (stage.clientWidth * (session.zoom - 1)) / 2 + 40);
+    const maxY = Math.max(0, (stage.clientHeight * (session.zoom - 1)) / 2 + 40);
+    session.panX = clamp(session.panX, -maxX, maxX);
+    session.panY = clamp(session.panY, -maxY, maxY);
+  }
+  applyCanvasTransform(session, root, { animate: true });
 }
 
 function applyCanvasTransform(session, root, { animate = false, dragOffsetX = 0 } = {}) {
@@ -1103,10 +1139,12 @@ function bindPagedGestures(session, root, stage) {
       return;
     }
 
-    // 单击：短延迟等待双击判定，左 30% / 中 40% / 右 30%
+    // 单击：短延迟等待双击判定，按当前热区预设解析动作
     const tapX = e.clientX;
+    const tapY = e.clientY;
     const rect = stage.getBoundingClientRect();
     const relX = (tapX - rect.left) / Math.max(1, rect.width);
+    const relY = (tapY - rect.top) / Math.max(1, rect.height);
 
     singleTapTimer = setTimeout(() => {
       singleTapTimer = null;
@@ -1121,10 +1159,11 @@ function bindPagedGestures(session, root, stage) {
         setHudVisible(session, root, !session.hudVisible);
         return;
       }
-      if (relX < 0.30) {
-        stepPage(session, root, session.prefs.direction === 'rtl' ? 1 : -1);
-      } else if (relX > 0.70) {
-        stepPage(session, root, session.prefs.direction === 'rtl' ? -1 : 1);
+      const action = resolveTapZoneAction(relX, relY, session.tapZonePreset, session.prefs.direction === 'rtl');
+      if (action === 'prev') {
+        stepPage(session, root, -1);
+      } else if (action === 'next') {
+        stepPage(session, root, 1);
       } else {
         setHudVisible(session, root, !session.hudVisible);
       }
@@ -1354,6 +1393,7 @@ function stepPage(session, root, delta) {
     return;
   }
   if (nextSpreadIdx >= spreads.length) {
+    session.flowTracker?.recordChapterFinished();
     if (session.chapters.length > 1 && session.chapterIndex >= 0 && session.chapterIndex < session.chapters.length - 1) {
       switchChapter(session, 1);
     } else {
@@ -1629,6 +1669,21 @@ function renderAaPopover(session, root) {
         </div>
       </div>
 
+      <div class="pop-section">
+        <div class="pop-row">
+          <span class="pop-label">操控与热区</span>
+          <button type="button" class="pop-enhance-reset" id="aa-shortcuts-btn" title="查看外接键盘与蓝牙翻页器快捷键 (?)">快捷键 ?</button>
+        </div>
+        <div class="segmented" style="width:100%;" id="aa-tapzone-seg">
+          ${TAP_ZONE_PRESETS.map((preset) => `
+            <button type="button" class="segmented-item ${session.tapZonePreset === preset.id ? 'active' : ''}" data-tap-zone="${preset.id}" style="flex:1;">${esc(preset.label)}</button>
+          `).join('')}
+        </div>
+        <div class="text-muted" style="font-size:11px;">
+          ${esc((TAP_ZONE_PRESETS.find((item) => item.id === session.tapZonePreset) || TAP_ZONE_PRESETS[0]).desc)}
+        </div>
+      </div>
+
       <div class="pop-row">
         <button type="button" class="btn btn-secondary btn-sm" id="aa-reset-btn">
           ${iconHtml('restore', 'icon-sm')}<span>恢复默认</span>
@@ -1716,6 +1771,21 @@ function renderAaPopover(session, root) {
     applyVisualPrefs(session, root);
     renderAaPopover(session, root);
     showToast('已恢复默认画面与护眼设置', 'info');
+  });
+
+  pop?.querySelectorAll('#aa-tapzone-seg [data-tap-zone]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      session.tapZonePreset = saveTapZonePreset(btn.dataset.tapZone);
+      renderAaPopover(session, root);
+      showTapZonePreview(root, session.tapZonePreset, session.prefs.direction === 'rtl', 1600);
+      bridge.haptic('light');
+    });
+  });
+
+  pop?.querySelector('#aa-shortcuts-btn')?.addEventListener('click', () => {
+    session.aaOpen = false;
+    renderAaPopover(session, root);
+    openShortcutsModal();
   });
 
   pop?.querySelector('#aa-reset-btn')?.addEventListener('click', async () => {
@@ -1876,36 +1946,25 @@ function bindGlobalListeners(session, root) {
       return;
     }
 
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      if (session.aaOpen) {
-        session.aaOpen = false;
-        renderAaPopover(session, root);
-      } else {
-        closeReader();
-      }
-      return;
-    }
-
-    if (e.key === 'ArrowLeft') {
-      e.preventDefault();
-      stepPage(session, root, session.prefs.direction === 'rtl' ? 1 : -1);
-    } else if (e.key === 'ArrowRight') {
-      e.preventDefault();
-      stepPage(session, root, session.prefs.direction === 'rtl' ? -1 : 1);
-    } else if (e.key === ' ') {
-      e.preventDefault();
-      stepPage(session, root, e.shiftKey ? -1 : 1);
-    } else if (e.key === 'g' || e.key === 'G') {
-      e.preventDefault();
-      openThumbsDrawer(session, root);
-    } else if (e.key === 't' || e.key === 'T') {
-      e.preventDefault();
-      session.translator?.cycleMode();
-    } else if ((e.key === 'b' || e.key === 'B') && !session.online) {
-      e.preventDefault();
-      openBookmarksDrawer(session, root);
-    }
+    handleReaderKeyDown(e, {
+      isRtl: session.prefs.direction === 'rtl',
+      online: session.online,
+      onEscape: () => {
+        if (session.aaOpen) {
+          session.aaOpen = false;
+          renderAaPopover(session, root);
+        } else {
+          closeReader();
+        }
+      },
+      stepPage: (delta) => stepPage(session, root, delta),
+      zoomBy: (delta) => zoomBy(session, root, delta),
+      resetZoom: () => resetZoom(session, root, { animate: true }),
+      toggleHud: () => setHudVisible(session, root, !session.hudVisible),
+      openThumbs: () => openThumbsDrawer(session, root),
+      cycleTranslate: () => session.translator?.cycleMode(),
+      openBookmarks: () => openBookmarksDrawer(session, root),
+    });
   };
 
   // 旋转与 iPad 分屏切换监听：条漫按页内锚点精确恢复(E05)，双页自动模式重新计算单/双页

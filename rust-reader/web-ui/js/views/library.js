@@ -23,9 +23,18 @@ import {
   bookProgressPercent,
   formatRelativeTime,
 } from '../state.js';
+import {
+  getSeriesGroupingEnabled,
+  setSeriesGroupingEnabled,
+  groupBooksIntoSeries,
+  openSeriesModal,
+  renderFlowBadgeHtml,
+  openReadingFlowModal,
+} from './library-flow.js';
 
 let searchDebounce = null;
 let isComposing = false;
+let currentSeriesMap = new Map();
 
 export async function refreshLibraryData() {
   const data = await api.getLibrary({
@@ -120,11 +129,36 @@ function renderEmptyState(hasFilter) {
   `;
 }
 
-function renderBookGrid(books) {
+function renderBookGrid(items) {
   const selecting = store.librarySelectionMode;
   return `
     <div class="book-grid" role="list">
-      ${books.map((book) => {
+      ${items.map((item) => {
+        if (item.kind === 'series') {
+          const pct = item.progressPercent;
+          const badgeHtml = `<span class="book-cover-badge is-series-count ${item.allCompleted ? 'is-done' : ''}">共 ${item.volumeCount} 卷</span>`;
+          const progressBar = pct > 0
+            ? `<div class="book-cover-progress"><div class="book-cover-progress-fill" style="width:${pct}%"></div></div>`
+            : '';
+          const metaRight = item.allCompleted
+            ? '全部已读'
+            : (pct > 0 ? `整体 ${pct}%` : `${item.volumeCount} 卷`);
+          return `
+            <article class="book-card is-series" role="listitem"
+                     data-series-card="${esc(item.id)}" tabindex="0" aria-label="${esc(item.title)}，共 ${item.volumeCount} 卷">
+              <div class="series-cover-stack">
+                ${renderCover(item.coverBook, `${badgeHtml}${progressBar}`)}
+              </div>
+              <div class="book-card-title">${esc(item.title)}</div>
+              <div class="book-card-meta">
+                <span class="book-card-author">${esc(item.author || item.category || '系列合集')}</span>
+                <span>${esc(metaRight)}</span>
+              </div>
+            </article>
+          `;
+        }
+
+        const book = item.book;
         const selected = store.selectedBookIds.has(book.id);
         const pct = bookProgressPercent(book);
         const badgeHtml = book.completed
@@ -153,11 +187,31 @@ function renderBookGrid(books) {
   `;
 }
 
-function renderBookList(books) {
+function renderBookList(items) {
   const selecting = store.librarySelectionMode;
   return `
     <div class="book-list" role="list">
-      ${books.map((book) => {
+      ${items.map((item) => {
+        if (item.kind === 'series') {
+          const statusText = item.allCompleted
+            ? '全部已读完'
+            : (item.progressPercent > 0 ? `整体进度 ${item.progressPercent}%` : '未开始');
+          return `
+            <div class="book-list-row is-series" role="listitem" data-series-card="${esc(item.id)}">
+              <div class="book-list-thumb">${renderCover(item.coverBook)}</div>
+              <div class="book-list-info">
+                <div class="book-list-title">${esc(item.title)}</div>
+                <div class="book-list-sub">系列合集 · 共 ${item.volumeCount} 卷 · ${esc(statusText)}</div>
+              </div>
+              <div class="book-list-right">
+                <span class="badge badge-neutral">共 ${item.volumeCount} 卷</span>
+                <span class="series-list-chevron" aria-hidden="true">${iconHtml('chevron-right', 'icon-sm')}</span>
+              </div>
+            </div>
+          `;
+        }
+
+        const book = item.book;
         const selected = store.selectedBookIds.has(book.id);
         const pct = bookProgressPercent(book);
         const statusText = book.completed
@@ -426,6 +480,13 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
   const categories = ['', ...store.categories.filter((c) => c && c !== '全部')];
   const selecting = store.librarySelectionMode;
   const selectedCount = store.selectedBookIds.size;
+  const seriesMode = getSeriesGroupingEnabled();
+  const displayItems = (!selecting && seriesMode)
+    ? groupBooksIntoSeries(books)
+    : books.map((book) => ({ kind: 'book', book }));
+  currentSeriesMap = new Map(
+    displayItems.filter((item) => item.kind === 'series').map((item) => [item.id, item]),
+  );
 
   container.innerHTML = `
     <section class="library-view">
@@ -450,6 +511,18 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
           </button>
         </div>
       </header>
+
+      <div class="library-flow-bar">
+        <button type="button"
+                class="series-toggle-pill ${seriesMode ? 'is-active' : ''}"
+                data-action="toggle-series-mode"
+                aria-pressed="${seriesMode}"
+                title="自动将同系列多卷漫画合集展示">
+          ${iconHtml('folder', 'icon-sm')}
+          <span>系列合集</span>
+        </button>
+        ${renderFlowBadgeHtml()}
+      </div>
 
       ${renderHeroCard(hero)}
 
@@ -502,7 +575,7 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
 
       ${books.length === 0
         ? renderEmptyState(hasFilter)
-        : (store.libraryViewMode === 'list' ? renderBookList(books) : renderBookGrid(books))}
+        : (store.libraryViewMode === 'list' ? renderBookList(displayItems) : renderBookGrid(displayItems))}
     </section>
   `;
 
@@ -570,6 +643,18 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
       }
       if (act === 'wifi-transfer') {
         openWifiTransferModal();
+        return;
+      }
+      if (act === 'toggle-series-mode') {
+        setSeriesGroupingEnabled(!getSeriesGroupingEnabled());
+        bridge.haptic('light');
+        renderLibraryView(container, actions, { skipFetch: true });
+        return;
+      }
+      if (act === 'open-reading-flow') {
+        openReadingFlowModal({
+          onGoalChanged: () => renderLibraryView(container, actions, { skipFetch: true }),
+        });
         return;
       }
       if (act === 'goto-discover') {
@@ -645,6 +730,24 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
       const bookId = heroEl.getAttribute('data-hero-open');
       const b = store.books.find((x) => x.id === bookId);
       actions.openReader({ bookId, title: b?.title || '' });
+      return;
+    }
+
+    const seriesCard = e.target.closest('[data-series-card]');
+    if (seriesCard) {
+      const seriesId = seriesCard.getAttribute('data-series-card');
+      const series = currentSeriesMap.get(seriesId);
+      if (series) {
+        bridge.haptic('light');
+        openSeriesModal(series, {
+          onReadBook: (bookId, book) => {
+            actions.openReader({ bookId, title: book?.title || '' });
+          },
+          onOpenDetail: (bookId) => {
+            navigate('detail', { bookId });
+          },
+        });
+      }
       return;
     }
 

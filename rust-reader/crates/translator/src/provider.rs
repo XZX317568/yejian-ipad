@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::glossary::PromptBundle;
 use crate::models::{
     BubbleExplanation, BubbleTranslation, CharacterProfile, GlossaryEntry, ProviderKind,
-    TranslatorConfig, is_loopback_url,
+    RecapCharacterEntry, TranslatorConfig, WorkRecapResult, is_loopback_url,
 };
 
 /// Minimum box width/height (in `0..=1000` normalized units) accepted as a real bubble.
@@ -44,6 +44,14 @@ pub struct CompactInferenceOutput {
 #[derive(Debug, Clone)]
 pub struct ExplainInferenceOutput {
     pub explanation: BubbleExplanation,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+}
+
+/// Text-only spoiler-free work recap output returned by any provider (no image upload).
+#[derive(Debug, Clone)]
+pub struct RecapInferenceOutput {
+    pub recap: WorkRecapResult,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
 }
@@ -125,6 +133,18 @@ pub async fn call_provider_explain_bubble(
     match cfg.provider {
         ProviderKind::GeminiNative => gemini_explain_bubble(cfg, prompts).await,
         ProviderKind::OpenAiCompatible => openai_explain_bubble(cfg, prompts).await,
+    }
+}
+
+/// Dispatches an image-free, text-only spoiler-free work recap request.
+pub async fn call_provider_work_recap(
+    cfg: &TranslatorConfig,
+    prompts: &PromptBundle,
+) -> Result<RecapInferenceOutput> {
+    validate_provider_config(cfg)?;
+    match cfg.provider {
+        ProviderKind::GeminiNative => gemini_work_recap(cfg, prompts).await,
+        ProviderKind::OpenAiCompatible => openai_work_recap(cfg, prompts).await,
     }
 }
 
@@ -278,6 +298,33 @@ fn gemini_explain_response_schema() -> Value {
             "tone": { "type": "STRING" }
         },
         "required": ["literal", "nuance", "cultural_note", "tone"]
+    })
+}
+
+fn gemini_recap_response_schema() -> Value {
+    json!({
+        "type": "OBJECT",
+        "properties": {
+            "story_recap": { "type": "STRING" },
+            "key_events": {
+                "type": "ARRAY",
+                "items": { "type": "STRING" }
+            },
+            "characters": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "name": { "type": "STRING" },
+                        "role": { "type": "STRING" },
+                        "relation_note": { "type": "STRING" }
+                    },
+                    "required": ["name", "role", "relation_note"]
+                }
+            },
+            "last_cliffhanger": { "type": "STRING" }
+        },
+        "required": ["story_recap", "key_events", "characters", "last_cliffhanger"]
     })
 }
 
@@ -795,6 +842,127 @@ async fn openai_explain_bubble(
     Ok(parsed)
 }
 
+async fn gemini_work_recap(
+    cfg: &TranslatorConfig,
+    prompts: &PromptBundle,
+) -> Result<RecapInferenceOutput> {
+    let base_url = cfg.normalized_base_url();
+    let model = cfg.effective_model();
+    let url = gemini_generate_content_url(&base_url, &model);
+    let client = build_http_client(&base_url, cfg.effective_timeout_secs())?;
+
+    let payload = json!({
+        "system_instruction": {
+            "parts": [
+                { "text": prompts.system_prompt }
+            ]
+        },
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    { "text": prompts.user_prompt }
+                ]
+            }
+        ],
+        "generationConfig": {
+            "temperature": 0.25,
+            "responseMimeType": "application/json",
+            "responseSchema": gemini_recap_response_schema()
+        }
+    });
+
+    let body_bytes =
+        serde_json::to_vec(&payload).context("serialize Gemini work recap request")?;
+    let resp = client
+        .post(&url)
+        .header(CONTENT_TYPE, "application/json")
+        .header("x-goog-api-key", cfg.api_key.trim())
+        .body(body_bytes)
+        .send()
+        .await
+        .map_err(|err| {
+            anyhow!(
+                "Gemini 前情提要请求失败 ({}): {}",
+                cfg.redacted_summary(),
+                redact_secret(&err.to_string(), &cfg.api_key)
+            )
+        })?;
+
+    let status = resp.status();
+    let raw_body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format_http_error(
+            "Gemini",
+            status.as_u16(),
+            &raw_body,
+            &cfg.api_key,
+        ));
+    }
+
+    let root: Value = serde_json::from_str(&raw_body)
+        .context("parse Gemini work recap HTTP response envelope as JSON")?;
+    let (prompt_tokens, completion_tokens) = extract_gemini_usage(&root);
+    let content_text = extract_gemini_text(&root)?;
+    let mut parsed = parse_work_recap_output(&content_text)?;
+    parsed.prompt_tokens = prompt_tokens;
+    parsed.completion_tokens = completion_tokens;
+    Ok(parsed)
+}
+
+async fn openai_work_recap(
+    cfg: &TranslatorConfig,
+    prompts: &PromptBundle,
+) -> Result<RecapInferenceOutput> {
+    let base_url = cfg.normalized_base_url();
+    let model = cfg.effective_model();
+    let url = openai_chat_completions_url(&base_url);
+    let client = build_http_client(&base_url, cfg.effective_timeout_secs())?;
+
+    let build_payload = |with_response_format: bool| -> Value {
+        let mut obj = json!({
+            "model": model,
+            "temperature": 0.25,
+            "messages": [
+                { "role": "system", "content": prompts.system_prompt },
+                { "role": "user", "content": prompts.user_prompt }
+            ]
+        });
+        if with_response_format {
+            obj["response_format"] = json!({ "type": "json_object" });
+        }
+        obj
+    };
+
+    let (status, raw_body) =
+        send_openai_post(&client, &url, cfg, &build_payload(true)).await?;
+    let (final_status, final_body) = if status == 400
+        && raw_body.to_ascii_lowercase().contains("response_format")
+    {
+        send_openai_post(&client, &url, cfg, &build_payload(false)).await?
+    } else {
+        (status, raw_body)
+    };
+
+    if !(200..300).contains(&final_status) {
+        return Err(format_http_error(
+            "OpenAI-compatible",
+            final_status,
+            &final_body,
+            &cfg.api_key,
+        ));
+    }
+
+    let root: Value = serde_json::from_str(&final_body)
+        .context("parse OpenAI-compatible work recap HTTP response envelope as JSON")?;
+    let (prompt_tokens, completion_tokens) = extract_openai_usage(&root);
+    let content_text = extract_openai_text(&root)?;
+    let mut parsed = parse_work_recap_output(&content_text)?;
+    parsed.prompt_tokens = prompt_tokens;
+    parsed.completion_tokens = completion_tokens;
+    Ok(parsed)
+}
+
 async fn send_openai_post(
     client: &Client,
     url: &str,
@@ -1172,6 +1340,98 @@ pub fn parse_explain_bubble_output(raw_text: &str) -> Result<ExplainInferenceOut
             nuance,
             cultural_note,
             tone,
+        },
+        prompt_tokens: 0,
+        completion_tokens: 0,
+    })
+}
+
+/// Fault-tolerant parser for text-only spoiler-free work recap JSON output.
+pub fn parse_work_recap_output(raw_text: &str) -> Result<RecapInferenceOutput> {
+    let root = extract_json_object_value(raw_text)
+        .context("模型返回内容不包含合法的前情提要 JSON 对象")?;
+    let obj = root
+        .as_object()
+        .ok_or_else(|| anyhow!("前情提要 JSON 根节点必须是对象"))?;
+
+    let get_str = |keys: &[&str]| -> String {
+        for key in keys {
+            if let Some(s) = obj.get(*key).and_then(Value::as_str) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+        String::new()
+    };
+
+    let story_recap = get_str(&["story_recap", "recap", "summary"]);
+    let last_cliffhanger = get_str(&["last_cliffhanger", "cliffhanger", "current_status"]);
+
+    let key_events: Vec<String> = obj
+        .get("key_events")
+        .or_else(|| obj.get("events"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let characters: Vec<RecapCharacterEntry> = obj
+        .get("characters")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let item_obj = item.as_object()?;
+                    let name = item_obj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?
+                        .to_string();
+                    let role = item_obj
+                        .get("role")
+                        .or_else(|| item_obj.get("description"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_string();
+                    let relation_note = item_obj
+                        .get("relation_note")
+                        .or_else(|| item_obj.get("relations"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_string();
+                    Some(RecapCharacterEntry {
+                        name,
+                        role,
+                        relation_note,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if story_recap.is_empty() && key_events.is_empty() && characters.is_empty() {
+        bail!("前情提要 JSON 缺少有效的剧情或角色总结内容");
+    }
+
+    Ok(RecapInferenceOutput {
+        recap: WorkRecapResult {
+            has_data: true,
+            story_recap,
+            key_events,
+            characters,
+            last_cliffhanger,
+            message: None,
         },
         prompt_tokens: 0,
         completion_tokens: 0,

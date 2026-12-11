@@ -1347,8 +1347,8 @@ impl TranslationCache {
         Ok(removed as u64)
     }
 
-    /// Records standalone non-page token usage (such as text-only bubble deep explanations)
-    /// into `translations.sqlite3` so aggregate `stats()` stays accurate.
+    /// Records standalone non-page token usage (such as text-only bubble deep explanations
+    /// or spoiler-free work recaps) into `translations.sqlite3` so aggregate `stats()` stays accurate.
     pub fn record_extra_token_usage(
         &self,
         kind: &str,
@@ -1376,6 +1376,53 @@ impl TranslationCache {
         )
         .context("record extra_token_usage")?;
         Ok(())
+    }
+
+    /// Reads up to `limit` most recent non-empty `page_summary` entries from cached
+    /// translations owned by `work_id`, deduplicated by `page_hash` (keeping the latest
+    /// summary per page) and returned in chronological order (oldest -> newest).
+    pub fn list_recent_work_page_summaries(
+        &self,
+        work_id: &str,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        let trimmed_work_id = work_id.trim();
+        if trimmed_work_id.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT page_hash, result_json FROM page_translations
+                 WHERE work_id = ?1
+                 ORDER BY created_at DESC, id DESC",
+            )
+            .context("prepare list_recent_work_page_summaries query")?;
+        let rows = stmt
+            .query_map(params![trimmed_work_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .context("query recent work page summaries")?;
+
+        let mut seen_hashes = std::collections::HashSet::new();
+        let mut summaries = Vec::new();
+        for row in rows {
+            let (page_hash, result_json) = row.context("read page_translations summary row")?;
+            if !seen_hashes.insert(page_hash) {
+                continue;
+            }
+            if let Ok(parsed) = serde_json::from_str::<PageTranslationResult>(&result_json) {
+                let summary = parsed.page_summary.trim();
+                if !summary.is_empty() {
+                    summaries.push(summary.to_string());
+                    if summaries.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        summaries.reverse();
+        Ok(summaries)
     }
 
     /// Computes aggregate translation cache and token usage statistics.

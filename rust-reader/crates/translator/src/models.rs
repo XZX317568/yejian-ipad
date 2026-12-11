@@ -413,6 +413,43 @@ pub struct BubbleExplanation {
     pub tone: String,
 }
 
+/// Request payload for image-free, spoiler-free story recap & character relationship overview.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkRecapRequest {
+    pub work_id: String,
+    #[serde(default)]
+    pub work_title: Option<String>,
+    #[serde(default)]
+    pub read_summary_limit: Option<usize>,
+}
+
+/// One character entry in the spoiler-free recap overview.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecapCharacterEntry {
+    pub name: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub relation_note: String,
+}
+
+/// Structured spoiler-free story recap generated strictly from already-read translated pages,
+/// saved glossary terms, and character profiles.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkRecapResult {
+    pub has_data: bool,
+    #[serde(default)]
+    pub story_recap: String,
+    #[serde(default)]
+    pub key_events: Vec<String>,
+    #[serde(default)]
+    pub characters: Vec<RecapCharacterEntry>,
+    #[serde(default)]
+    pub last_cliffhanger: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
 /// Full translation result for a single manga page.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PageTranslationResult {

@@ -16,13 +16,15 @@ use tokio::sync::{Notify, Semaphore};
 use crate::cache::TranslationCache;
 use crate::glossary::{
     SlicePromptHint, build_compact_retranslate_prompts, build_explain_bubble_prompts,
-    build_translation_prompts_with_context, compute_context_hash_with_style_and_options,
+    build_translation_prompts_with_context, build_work_recap_prompts,
+    compute_context_hash_with_style_and_options,
 };
 use crate::hanzi_skip::apply_hanzi_equivalence_skip;
 use crate::models::{
     BubbleExplainRequest, BubbleExplanation, BubblePatch, BubbleTranslation, CharacterProfile,
     CompactBubbleRequest, DialogueTurn, GlossaryEntry, PageTranslationResult, TranslationStats,
-    TranslatorConfig, compute_page_hash, extract_recent_dialogues,
+    TranslatorConfig, WorkRecapRequest, WorkRecapResult, compute_page_hash,
+    extract_recent_dialogues,
 };
 use crate::preprocess::{
     SlicedBubble, box_iou, deduplicate_single_page_bubbles, deduplicate_slice_bubbles,
@@ -30,7 +32,7 @@ use crate::preprocess::{
 };
 use crate::provider::{
     call_provider_compact_bubbles, call_provider_explain_bubble, call_provider_test_connection,
-    call_provider_translate_slice,
+    call_provider_translate_slice, call_provider_work_recap,
 };
 use crate::visual::refine_bubbles_visually;
 
@@ -489,6 +491,60 @@ impl TranslatorService {
             output.completion_tokens,
         );
         Ok(output.explanation)
+    }
+
+    /// Generates a strictly spoiler-free story recap and character relationship overview
+    /// from already-read cached page summaries, saved glossary terms, and character profiles.
+    ///
+    /// When the work has neither cached page summaries nor glossary/character entries,
+    /// returns `has_data: false` immediately without calling any upstream LLM.
+    pub async fn generate_work_recap(&self, req: &WorkRecapRequest) -> Result<WorkRecapResult> {
+        let work_id = req.work_id.trim();
+        if work_id.is_empty() {
+            return Err(anyhow::Error::new(CompactError::BadRequest(
+                "work_id is required".to_string(),
+            )));
+        }
+
+        let limit = req.read_summary_limit.unwrap_or(12).clamp(1, 50);
+        let summaries = self
+            .inner
+            .cache
+            .list_recent_work_page_summaries(work_id, limit)?;
+        let glossary = self.inner.cache.get_glossary(work_id)?;
+        let characters = self.inner.cache.get_characters(work_id)?;
+
+        if summaries.is_empty() && glossary.is_empty() && characters.is_empty() {
+            return Ok(WorkRecapResult {
+                has_data: false,
+                story_recap: String::new(),
+                key_events: Vec::new(),
+                characters: Vec::new(),
+                last_cliffhanger: String::new(),
+                message: Some(
+                    "暂无已读翻译记录，阅读并翻译几页后即可生成防剧透前情提要。".to_string(),
+                ),
+            });
+        }
+
+        let cfg = self.get_config();
+        let prompts = build_work_recap_prompts(
+            &cfg,
+            req.work_title.as_deref(),
+            &summaries,
+            &glossary,
+            &characters,
+        );
+        let output = call_provider_work_recap(&cfg, &prompts).await?;
+
+        let _ = self.inner.cache.record_extra_token_usage(
+            "recap",
+            work_id,
+            "",
+            output.prompt_tokens,
+            output.completion_tokens,
+        );
+        Ok(output.recap)
     }
 
     /// Returns all glossary terms saved for `work_id` (locked terms first).

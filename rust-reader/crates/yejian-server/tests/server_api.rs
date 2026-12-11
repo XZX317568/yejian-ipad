@@ -3529,3 +3529,198 @@ async fn translate_style_preset_and_explain_endpoint_work() {
     let _ = mock_stop.send(());
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn translate_recap_endpoint_handles_empty_validation_and_both_protocols() {
+    use http_body_util::{BodyExt as _, Full};
+    use hyper::body::{Bytes, Incoming};
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mock_hits = Arc::new(AtomicUsize::new(0));
+    let mock_hits_srv = Arc::clone(&mock_hits);
+
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let (mock_stop, mut mock_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut mock_rx => break,
+                accepted = mock_listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
+                    let hits_conn = Arc::clone(&mock_hits_srv);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |req: hyper::Request<Incoming>| {
+                            let hits_req = Arc::clone(&hits_conn);
+                            async move {
+                                hits_req.fetch_add(1, Ordering::SeqCst);
+                                let path = req.uri().path().to_string();
+                                let body_bytes = req.into_body().collect().await.unwrap().to_bytes();
+                                let body_str = String::from_utf8_lossy(&body_bytes);
+                                assert!(
+                                    !body_str.contains("inline_data") && !body_str.contains("image_url"),
+                                    "recap endpoint must send zero images"
+                                );
+                                let recap_json = json!({
+                                    "story_recap": "主角在雪山旅馆与神秘访客对峙，目前正核对失窃钥匙的线索。",
+                                    "key_events": ["暴风雪封山", "发现失窃钥匙"],
+                                    "characters": [
+                                        { "name": "白川", "role": "旅馆住客", "relation_note": "掌握关键证词" }
+                                    ],
+                                    "last_cliffhanger": "停电瞬间走廊传来敲门声。"
+                                });
+                                let resp_json = if path.contains(":generateContent") {
+                                    json!({
+                                        "candidates": [{
+                                            "content": { "parts": [{ "text": recap_json.to_string() }] },
+                                            "finishReason": "STOP"
+                                        }],
+                                        "usageMetadata": { "promptTokenCount": 55, "candidatesTokenCount": 41 }
+                                    })
+                                } else {
+                                    json!({
+                                        "choices": [{
+                                            "message": { "role": "assistant", "content": recap_json.to_string() }
+                                        }],
+                                        "usage": { "prompt_tokens": 64, "completion_tokens": 36 }
+                                    })
+                                };
+                                Ok::<_, std::convert::Infallible>(
+                                    hyper::Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(Bytes::from(resp_json.to_string())))
+                                        .unwrap(),
+                                )
+                            }
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(io, svc)
+                            .await;
+                    });
+                }
+            }
+        }
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let server = start_test_server(tmp.path().join("data"), tmp.path().join("ui"), false).await;
+    let client = http_client();
+    let base = server.base_url();
+
+    // 1. Empty work_id returns 400 empty_work_id.
+    let (st, empty_err) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/recap"),
+        &server.token,
+        &json!({ "work_id": "   " }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(empty_err["code"], "empty_work_id");
+
+    // 2. Configure Gemini Native.
+    let (st, _) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/config"),
+        &server.token,
+        &json!({
+            "enabled": true,
+            "provider": "gemini_native",
+            "base_url": format!("http://{mock_addr}"),
+            "api_key": "AIza-recap-route-test",
+            "model": "gemini-2.5-flash"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 3. Work with no cached summaries/glossary/characters returns has_data=false with 0 upstream calls.
+    let (st, no_data) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/recap"),
+        &server.token,
+        &json!({ "work_id": "work-empty-recap", "work_title": "空记录作品" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(no_data["has_data"], false);
+    assert_eq!(mock_hits.load(Ordering::SeqCst), 0);
+
+    // 4. Save character profile for work-snow-1 and call recap via Gemini Native.
+    let (st, _) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/characters/work-snow-1"),
+        &server.token,
+        &json!({
+            "characters": [{
+                "name": "白川",
+                "aliases": [],
+                "first_person": "我",
+                "speech_style": "沉稳",
+                "relations": "住客",
+                "locked": true
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, gem_recap) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/recap"),
+        &server.token,
+        &json!({ "work_id": "work-snow-1", "work_title": "雪山旅馆", "read_summary_limit": 12 }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(gem_recap["has_data"], true);
+    assert_eq!(gem_recap["characters"][0]["name"], "白川");
+    assert_eq!(mock_hits.load(Ordering::SeqCst), 1);
+
+    // 5. Switch to OpenAI Compatible and call recap again.
+    let (st, _) = send_json(
+        &client,
+        reqwest::Method::PUT,
+        &format!("{base}/api/translate/config"),
+        &server.token,
+        &json!({
+            "provider": "open_ai_compatible",
+            "base_url": format!("http://{mock_addr}/v1"),
+            "model": "gpt-4o-mini"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, oai_recap) = send_json(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/api/translate/recap"),
+        &server.token,
+        &json!({ "work_id": "work-snow-1" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(oai_recap["has_data"], true);
+    assert_eq!(oai_recap["last_cliffhanger"], "停电瞬间走廊传来敲门声。");
+    assert_eq!(mock_hits.load(Ordering::SeqCst), 2);
+
+    // 6. Verify both calls accumulated token usage in /api/translate/stats.
+    let (st, stats) = get_json(&client, &format!("{base}/api/translate/stats"), &server.token).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(stats["total_prompt_tokens"], 55 + 64);
+    assert_eq!(stats["total_completion_tokens"], 41 + 36);
+
+    let _ = mock_stop.send(());
+    server.shutdown().await;
+}

@@ -676,6 +676,98 @@ pub fn build_explain_bubble_prompts(
     }
 }
 
+/// Builds a text-only, strictly spoiler-free prompt to summarize already-read story progress
+/// and character relationships from cached page summaries, work glossary, and character profiles.
+pub fn build_work_recap_prompts(
+    cfg: &TranslatorConfig,
+    work_title: Option<&str>,
+    summaries: &[String],
+    glossary: &[GlossaryEntry],
+    characters: &[CharacterProfile],
+) -> PromptBundle {
+    let target_lang = cfg.effective_target_lang();
+
+    let system_prompt = format!(
+        "你是严谨、克制的漫画阅读助手，负责为读者生成【绝对防剧透】的前情提要与角色关系速览（输出语言：{target_lang}）。\n\n\
+         【防剧透铁律（最高优先级）】\n\
+         1. 你只能基于用户本次提供的“已读页面摘要”“已保存术语表”与“已出现角色人设表”进行整理归纳。\n\
+         2. 严禁动用你自身记忆中关于该漫画的后续剧情、未出场角色、隐藏身份、未来伏笔或结局反转；哪怕你认出了作品名，也绝不能剧透任何未在输入材料中出现的内容。\n\
+         3. 如果输入信息有限，请如实概括已知内容，不要编造未发生的情节。\n\n\
+         【严格输出规范】\n\
+         1. 仅输出合法 JSON 对象，绝对不要附加 Markdown 代码块、解释文字或多余前后缀。\n\
+         2. 必须包含以下 4 个字段：\n\
+            - `story_recap` (string): 120~260 字左右的连贯前情提要，按时间顺序回顾目前读到的主线进展。\n\
+            - `key_events` (string[]): 3~6 条简明关键事件列表，按先后顺序排列。\n\
+            - `characters` (object[]): 已出场核心角色速览数组，每项包含 `name` (string)、`role` (string，一句话定位/性格)、`relation_note` (string，与主角或其他角色的关系备注)。\n\
+            - `last_cliffhanger` (string): 一句话概括最近一页停下的悬念、冲突或当前状态；若无明显悬念可简述当前所处场景。"
+    );
+
+    let mut user = String::with_capacity(1024);
+    if let Some(title) = work_title.map(str::trim).filter(|s| !s.is_empty()) {
+        user.push_str(&format!("作品名称：{title}\n"));
+    }
+    user.push_str(&format!(
+        "请严格基于以下已读资料，用 {target_lang} 生成防剧透前情提要与角色关系速览：\n\n"
+    ));
+
+    if !summaries.is_empty() {
+        user.push_str("【已读页面摘要（按阅读时间从早到晚）】\n");
+        for (idx, s) in summaries.iter().enumerate() {
+            user.push_str(&format!("{}. {}\n", idx + 1, s.trim()));
+        }
+        user.push('\n');
+    }
+
+    if !characters.is_empty() {
+        user.push_str("【已保存角色人设表】\n");
+        for ch in characters.iter().take(24) {
+            let mut line = format!("- {}", ch.name.trim());
+            if !ch.aliases.is_empty() {
+                line.push_str(&format!("（别名：{}）", ch.aliases.join(" / ")));
+            }
+            if !ch.speech_style.trim().is_empty() {
+                line.push_str(&format!("；口癖/性格：{}", ch.speech_style.trim()));
+            }
+            if !ch.relations.trim().is_empty() {
+                line.push_str(&format!("；关系：{}", ch.relations.trim()));
+            }
+            user.push_str(&line);
+            user.push('\n');
+        }
+        user.push('\n');
+    }
+
+    if !glossary.is_empty() {
+        user.push_str("【已保存专有名词/术语表】\n");
+        for entry in glossary.iter().take(32) {
+            if entry.note.trim().is_empty() {
+                user.push_str(&format!(
+                    "- {} => {}\n",
+                    entry.source.trim(),
+                    entry.target.trim()
+                ));
+            } else {
+                user.push_str(&format!(
+                    "- {} => {}（{}）\n",
+                    entry.source.trim(),
+                    entry.target.trim(),
+                    entry.note.trim()
+                ));
+            }
+        }
+        user.push('\n');
+    }
+
+    user.push_str(
+        "请直接返回 JSON 对象：`{\"story_recap\":\"...\",\"key_events\":[\"...\"],\"characters\":[{\"name\":\"...\",\"role\":\"...\",\"relation_note\":\"...\"}],\"last_cliffhanger\":\"...\"}`。",
+    );
+
+    PromptBundle {
+        system_prompt,
+        user_prompt: user,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

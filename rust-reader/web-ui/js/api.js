@@ -382,6 +382,13 @@ export const api = {
       ...opts,
     });
   },
+  getWorkRecap(payload, opts) {
+    return request('POST', '/api/translate/recap', {
+      body: payload,
+      silent: true,
+      ...opts,
+    });
+  },
   getGlossary(workId, opts) {
     return request('GET', `/api/translate/glossary/${enc(workId)}`, { silent: true, ...opts });
   },

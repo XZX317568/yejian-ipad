@@ -748,3 +748,498 @@
     width: 100%;
   }
 }
+
+/* ── v6.4 系列合集切换胶囊 + Apple Books 级阅读心流轻徽章 ── */
+.library-flow-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  margin: calc(var(--sp-2) * -1) 0 var(--sp-5);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.series-toggle-pill,
+.flow-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--touch-min);
+  padding: 0 14px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  color: var(--ink-2);
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  cursor: pointer;
+  max-width: 100%;
+  transition: background-color var(--t-fast) var(--ease-apple),
+              border-color var(--t-fast) var(--ease-apple),
+              color var(--t-fast) var(--ease-apple),
+              transform var(--t-fast) var(--ease-spring);
+}
+
+.series-toggle-pill:hover,
+.flow-badge:hover {
+  background: var(--fill);
+  color: var(--ink);
+}
+
+.series-toggle-pill:active,
+.flow-badge:active {
+  transform: scale(var(--press-scale));
+}
+
+.series-toggle-pill.is-active {
+  background: var(--accent-soft);
+  border-color: transparent;
+  color: var(--accent-text);
+}
+
+.flow-badge.is-reached {
+  border-color: rgba(48, 164, 108, 0.35);
+  color: var(--ink);
+}
+
+.flow-badge-ring {
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+  transform: rotate(-90deg);
+}
+
+.flow-badge-track {
+  fill: none;
+  stroke: var(--fill-2);
+  stroke-width: 2.5;
+}
+
+.flow-badge-progress {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  transition: stroke-dashoffset var(--t-base) var(--ease-apple);
+}
+
+.flow-badge.is-reached .flow-badge-progress {
+  stroke: #2e9e5b;
+}
+
+.flow-badge-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── 系列叠卡视觉与卷册弹窗 ── */
+.series-cover-stack {
+  position: relative;
+  padding-top: 4px;
+}
+
+.series-cover-stack::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 8px;
+  right: 8px;
+  height: 8px;
+  border-radius: 6px 6px 0 0;
+  background: var(--fill-2);
+  border: 1px solid var(--border-hairline);
+  border-bottom: none;
+  pointer-events: none;
+}
+
+.book-cover-badge.is-series-count {
+  background: rgba(20, 20, 24, 0.84);
+  letter-spacing: 0.01em;
+}
+
+.series-list-chevron {
+  color: var(--ink-3);
+  display: inline-flex;
+  align-items: center;
+}
+
+.series-modal {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  min-width: 0;
+}
+
+.series-modal-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border-radius: var(--r-lg);
+  background: var(--fill);
+  border: 1px solid var(--border-hairline);
+}
+
+.series-modal-stats {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.series-modal-stat-text {
+  font-size: var(--text-caption);
+  color: var(--ink-2);
+}
+
+.series-modal-progress {
+  height: 5px;
+  border-radius: var(--r-pill);
+  background: var(--fill-2);
+  overflow: hidden;
+}
+
+.series-modal-progress-fill {
+  height: 100%;
+  border-radius: var(--r-pill);
+  background: var(--accent);
+  transition: width var(--t-base) var(--ease-apple);
+}
+
+.series-modal-resume {
+  width: 100%;
+  justify-content: center;
+  min-height: var(--touch-min);
+}
+
+.series-vol-list {
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--r-lg);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.series-vol-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+
+.series-vol-row:last-child {
+  border-bottom: none;
+}
+
+.series-vol-thumb {
+  width: 42px;
+  flex-shrink: 0;
+}
+
+.series-vol-info {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.series-vol-kicker {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent-text);
+  margin-bottom: 2px;
+}
+
+.series-vol-title {
+  font-size: var(--text-subhead);
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.series-vol-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+  font-size: var(--text-caption);
+  color: var(--ink-3);
+}
+
+.series-vol-track {
+  flex: 0 1 72px;
+  height: 4px;
+  border-radius: var(--r-pill);
+  background: var(--fill-2);
+  overflow: hidden;
+}
+
+.series-vol-fill {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  border-radius: var(--r-pill);
+}
+
+.series-vol-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.series-vol-btn {
+  min-height: var(--touch-min);
+}
+
+/* ── Apple Books 风格阅读心流统计弹窗 ── */
+.flow-modal {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  min-width: 0;
+}
+
+.flow-ring-card,
+.flow-chart-card,
+.flow-goal-card {
+  padding: 16px;
+  border-radius: var(--r-xl);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+}
+
+.flow-ring-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 12px;
+}
+
+.flow-ring-wrap {
+  position: relative;
+  width: 148px;
+  height: 148px;
+  display: grid;
+  place-items: center;
+}
+
+.flow-ring-svg {
+  width: 148px;
+  height: 148px;
+  transform: rotate(-90deg);
+}
+
+.flow-ring-track {
+  fill: none;
+  stroke: var(--fill-2);
+  stroke-width: 11;
+}
+
+.flow-ring-progress {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 11;
+  stroke-linecap: round;
+  transition: stroke-dashoffset var(--t-base) var(--ease-apple);
+}
+
+.flow-ring-progress.is-reached {
+  stroke: #2e9e5b;
+}
+
+.flow-ring-center {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.flow-ring-value {
+  font-size: 34px;
+  font-weight: 700;
+  line-height: 1.05;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+
+.flow-ring-unit {
+  font-size: var(--text-caption);
+  color: var(--ink-3);
+  margin-top: 2px;
+}
+
+.flow-ring-caption {
+  font-size: var(--text-footnote);
+  color: var(--ink-2);
+}
+
+.flow-metrics-row {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.flow-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.flow-metric-val {
+  font-size: var(--text-subhead);
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.flow-metric-label {
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.flow-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.flow-section-title {
+  font-size: var(--text-subhead);
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.flow-section-sub {
+  font-size: var(--text-caption);
+  color: var(--ink-3);
+}
+
+.flow-chart-stage {
+  position: relative;
+  padding-top: 8px;
+}
+
+.flow-chart-goal-line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  border-top: 1px dashed var(--sep);
+  pointer-events: none;
+  margin-bottom: 24px;
+}
+
+.flow-bars {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 8px;
+  align-items: end;
+}
+
+.flow-bar-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.flow-bar-min {
+  height: 14px;
+  font-size: 11px;
+  color: var(--ink-3);
+  line-height: 14px;
+}
+
+.flow-bar-track {
+  width: 100%;
+  max-width: 28px;
+  height: 92px;
+  border-radius: 8px;
+  background: var(--fill);
+  display: flex;
+  align-items: flex-end;
+  overflow: hidden;
+}
+
+.flow-bar-fill {
+  width: 100%;
+  border-radius: 8px;
+  background: var(--fill-2);
+  transition: height var(--t-base) var(--ease-apple);
+}
+
+.flow-bar-col.is-today .flow-bar-fill {
+  background: var(--accent);
+}
+
+.flow-bar-col.is-reached .flow-bar-fill {
+  background: #2e9e5b;
+}
+
+.flow-bar-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-3);
+}
+
+.flow-bar-col.is-today .flow-bar-label {
+  color: var(--accent-text);
+}
+
+.flow-goal-options {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.flow-goal-pill {
+  min-height: var(--touch-min);
+  border-radius: var(--r-pill);
+  border: 1px solid var(--border-hairline);
+  background: var(--fill);
+  color: var(--ink-2);
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color var(--t-fast) var(--ease-apple),
+              color var(--t-fast) var(--ease-apple),
+              border-color var(--t-fast) var(--ease-apple);
+}
+
+.flow-goal-pill.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+@media (max-width: 480px) {
+  .library-flow-bar {
+    gap: 8px;
+  }
+  .series-vol-row {
+    flex-wrap: wrap;
+  }
+  .series-vol-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+  .flow-goal-options {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
