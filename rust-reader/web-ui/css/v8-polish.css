@@ -1,0 +1,388 @@
+/* ==========================================================================
+   页间 v8.0 · 满书架体检精修层（P0/P1/P2 全覆盖）
+   - P0-4 异形封面双层展示（cover-fit-adaptive）
+   - P0-3 氛围漫射亮度感知（配合 js/ambient.js + css/motion.css）
+   - P1-2 OLED 封面边缘精致感（rim 强化 + 光晕式阴影）
+   - P1-1 hero-collapsed 滚动收起（滞回防抖 72/24px，见 library.js）
+   - P1-5 hero 文字对比度与按钮权重
+   - P2 系列 modal 密度 / 标题两行对齐 / 副标题截断 / 呼吸去同步 / 滚动缓冲
+   ========================================================================== */
+
+/* ── P0-4 · 异形封面双层展示 ───────────────────────────────────────────────
+   .cover-fit-adaptive：底层同图柔和模糊铺满（letterbox 气质），
+   上层 .cover-fit-frame 内 object-fit: contain 完整呈现主图。
+   原 <img> 仅 visibility:hidden（保留布局 + onerror 回退契约 + Hero 捕获链）。 */
+.cover-fit-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+  border-radius: inherit;
+}
+.cover-fit-backdrop > img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transform: scale(1.12);
+  filter: blur(16px) saturate(1.06) brightness(1.02);
+  display: block;
+}
+[data-theme="oled_black"] .cover-fit-backdrop > img,
+[data-night-override="1"] .cover-fit-backdrop > img {
+  /* OLED 深夜：模糊底降亮，绝不让书脊两侧的模糊色带变成发光条 */
+  filter: blur(16px) saturate(1.04) brightness(0.52);
+}
+.cover-fit-frame {
+  position: absolute;
+  inset: 5% 5%;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+.cover-fit-frame > img {
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  display: block;
+  border-radius: calc(var(--r-cover, 8px) * 0.55);
+}
+
+/* 封面内部叠层秩序：
+   0 = .cover-fit-backdrop 模糊底
+   1 = .cover-fit-frame    双层裱框主图
+   2 = .book-cover::after / .cover-sheen 光泽微效（pointer-events: none）
+   4 = 所有封面角标、进度织带、选中点、收藏心、系列册数标 */
+.book-cover::after,
+.book-card .book-cover::after,
+.cover-sheen {
+  z-index: 2;
+  pointer-events: none;
+}
+.book-cover-badge,
+.series-count-badge,
+.book-select-dot,
+.book-cover-progress,
+.book-progress-bar,
+.book-progress,
+.book-fav-btn,
+.cover-ribbon {
+  z-index: 4;
+}
+
+/* ── P1-2 · OLED 深色封面边缘精致感 ───────────────────────────────────────
+   tokens 的 inset rim 在圆角下被吃掉大半，这里用 box-shadow 多层叠加：
+   1.5px 玻璃微高光内描边 + 极克制的上浮光晕（深色阴影的意义是拉开层叠，不是提亮）。 */
+[data-theme="oled_black"] .book-card .book-cover,
+[data-night-override="1"] .book-card .book-cover {
+  border-color: rgba(255, 255, 255, 0.10);
+  box-shadow:
+    inset 0 0 0 1.5px rgba(255, 255, 255, 0.10),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    0 0 0 1px rgba(255, 255, 255, 0.045),
+    0 4px 14px rgba(0, 0, 0, 0.72),
+    0 10px 28px rgba(0, 0, 0, 0.60);
+}
+[data-theme="oled_black"] .book-card:hover .book-cover,
+[data-night-override="1"] .book-card:hover .book-cover {
+  box-shadow:
+    inset 0 0 0 1.5px rgba(255, 255, 255, 0.13),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 0 0 1px rgba(255, 255, 255, 0.05),
+    0 6px 18px rgba(0, 0, 0, 0.78),
+    0 14px 34px rgba(0, 0, 0, 0.66);
+}
+/* 详情页/继续阅读大卡封面同享 OLED 边缘精致感 */
+[data-theme="oled_black"] .detail-hero-cover.book-cover,
+[data-night-override="1"] .detail-hero-cover.book-cover,
+[data-theme="oled_black"] .hero-cover .book-cover,
+[data-night-override="1"] .hero-cover .book-cover {
+  box-shadow:
+    var(--shadow-cover-hover),
+    inset 0 0 0 1.5px rgba(255, 255, 255, 0.12),
+    inset 0 1px 0 rgba(255, 255, 255, 0.09);
+}
+
+/* ── P0-4 · 浅色暖纸纯白封面精致感 ────────────────────────────────────────
+   纯白封面在暖纸/白底上不再融进纸底：细腻 1px 内外微边线 + 内侧高光 + 双层柔影。 */
+[data-theme="warm_paper"] .book-card .book-cover,
+[data-theme="pure_white"] .book-card .book-cover,
+[data-theme="soft_gray"] .book-card .book-cover {
+  box-shadow:
+    inset 0 0 0 1px rgba(72, 54, 32, 0.075),
+    inset 0 1px 0 rgba(255, 255, 255, 0.42),
+    var(--shadow-cover);
+}
+[data-theme="warm_paper"] .book-card:hover .book-cover,
+[data-theme="pure_white"] .book-card:hover .book-cover,
+[data-theme="soft_gray"] .book-card:hover .book-cover {
+  box-shadow:
+    inset 0 0 0 1px rgba(72, 54, 32, 0.085),
+    inset 0 1px 0 rgba(255, 255, 255, 0.46),
+    var(--shadow-cover-hover);
+}
+
+/* ── P1-1 · 继续阅读 Hero 滚动收起（滞回防抖 72/24px + 零坍塌占位，见 library.js） ──
+   关闭书库滚动容器及 Hero 周边 overflow-anchor，配合 .hero-collapse-spacer 补齐 ΔH，
+   彻底消除收起瞬间文档缩短导致的 Scroll Anchoring 回弹与滞回失效。
+   收起为紧凑单行胶囊条：小封面 + 单行省略标题 + 进度 + 主按钮，毛玻璃托底。 */
+html,
+body,
+.main-viewport,
+.library-view,
+.hero-resume,
+.hero-collapse-spacer {
+  overflow-anchor: none;
+}
+.hero-collapse-spacer {
+  height: 0;
+  margin: 0;
+  padding: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+.hero-resume.is-collapsed {
+  position: sticky;
+  top: calc(8px + var(--safe-top));
+  z-index: var(--z-sticky);
+  grid-template-columns: 34px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  min-height: 54px;
+  margin-bottom: var(--sp-3);
+  border-radius: var(--r-pill);
+  background: var(--glass-thick);
+  backdrop-filter: blur(22px) saturate(180%);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  border-color: var(--glass-border);
+  box-shadow: var(--shadow-float);
+  /* 绝不对 padding/height 做延迟过渡，确保切换当帧 offsetHeight 同步精准计算 ΔH */
+  transition: border-radius var(--t-base) var(--ease-apple),
+              background-color var(--t-base) var(--ease-apple),
+              border-color var(--t-base) var(--ease-apple),
+              box-shadow var(--t-base) var(--ease-apple);
+}
+.hero-resume.is-collapsed .hero-cover {
+  width: 34px;
+}
+.hero-resume.is-collapsed .hero-kicker,
+.hero-resume.is-collapsed .hero-sub,
+.hero-resume.is-collapsed .progress-track,
+.hero-resume.is-collapsed .hero-actions .btn-secondary {
+  display: none;
+}
+.hero-resume.is-collapsed .hero-meta {
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  overflow: hidden;
+}
+.hero-resume.is-collapsed .hero-title {
+  display: block;
+  font-size: var(--text-subhead);
+  line-height: 1.3;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hero-resume.is-collapsed .hero-progress-wrap {
+  margin-top: 0;
+  flex: 0 0 auto;
+}
+.hero-resume.is-collapsed .hero-progress-text {
+  font-size: 11px;
+}
+.hero-resume.is-collapsed .hero-actions {
+  grid-column: auto;
+  justify-self: end;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-end;
+  flex-shrink: 0;
+  gap: 8px;
+}
+.hero-resume.is-collapsed .hero-actions .btn-primary {
+  min-height: 36px;
+  padding: 0 14px;
+  font-size: var(--text-footnote);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.hero-resume.is-collapsed .hero-actions .btn-primary .icon {
+  display: none;
+}
+@media (max-width: 680px) {
+  .hero-resume.is-collapsed {
+    grid-template-columns: 30px minmax(0, 1fr) auto;
+    gap: 8px;
+    padding: 6px 10px;
+    min-height: 52px;
+  }
+  .hero-resume.is-collapsed .hero-cover {
+    width: 30px;
+  }
+  .hero-resume.is-collapsed .hero-actions {
+    grid-column: auto;
+    justify-self: end;
+    justify-content: flex-end;
+    flex-shrink: 0;
+  }
+  .hero-resume.is-collapsed .hero-actions .btn-primary {
+    padding: 0 12px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  /* 窄屏收起态只留 书名 + 阅读键，绝不挤爆 */
+  .hero-resume.is-collapsed .hero-progress-wrap {
+    display: none;
+  }
+}
+
+/* ── P1-5 · hero 进度文字对比度与按钮权重（双主题） ── */
+.hero-progress-text {
+  color: var(--ink-2);
+}
+/* 漫射氛围底上的文字：衬一道卡片底色微弱光晕，任何封面色下都保证清晰锐利 */
+.hero-resume .hero-title,
+.hero-resume .hero-sub,
+.hero-resume .hero-progress-text,
+.hero-resume .hero-kicker {
+  text-shadow: 0 1px 8px var(--bg-elevated), 0 0 2px var(--bg-elevated);
+}
+[data-theme="oled_black"] .hero-resume .hero-title,
+[data-theme="oled_black"] .hero-resume .hero-sub,
+[data-theme="oled_black"] .hero-resume .hero-progress-text,
+[data-theme="oled_black"] .hero-resume .hero-kicker,
+[data-night-override="1"] .hero-resume .hero-title,
+[data-night-override="1"] .hero-resume .hero-sub,
+[data-night-override="1"] .hero-resume .hero-progress-text,
+[data-night-override="1"] .hero-resume .hero-kicker {
+  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.55), 0 0 2px rgba(0, 0, 0, 0.45);
+}
+
+/* ── P2-3 · 网格标题两行占位对齐（单行/双行节奏一致，行底 meta 对齐） ── */
+.book-card-title {
+  min-height: calc(var(--text-subhead) * 1.32 * 2);
+}
+
+/* ── P2-1 · 页头副标题截断保护（窄屏一行、宽屏两行） ── */
+.library-view .page-subtitle {
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+}
+@media (min-width: 681px) {
+  .library-view .page-subtitle {
+    -webkit-line-clamp: 2;
+  }
+}
+
+/* ── P2-8 · 智能书单胶囊横向滚动首 chip 缓冲（不再被裁半个字） ── */
+.smart-collections-bar {
+  scroll-padding-inline-start: 12px;
+}
+@media (max-width: 560px) {
+  .smart-collections-bar {
+    scroll-padding-inline-start: 12px;
+    -webkit-mask-image: linear-gradient(to right, transparent 0%, #000 14px, #000 calc(100% - 24px), transparent 100%);
+    mask-image: linear-gradient(to right, transparent 0%, #000 14px, #000 calc(100% - 24px), transparent 100%);
+  }
+}
+
+/* ── P2-10 · 封面呼吸微光去同步化（按网格列序相位错开，杜绝同相闪烁） ── */
+.book-card:nth-child(4n + 2).has-cover-accent::before { animation-delay: -1.3s; }
+.book-card:nth-child(4n + 3).has-cover-accent::before { animation-delay: -2.6s; }
+.book-card:nth-child(4n + 4).has-cover-accent::before { animation-delay: -3.9s; }
+.book-card:nth-child(4n + 5).has-cover-accent::before { animation-delay: -5.2s; }
+.book-card:nth-child(4n + 6).has-cover-accent::before { animation-delay: -6.5s; }
+.book-card:nth-child(4n + 7).has-cover-accent::before { animation-delay: -7.8s; }
+
+/* ── P2-4 · 系列卷册弹层密度精修 ── */
+.series-vol-thumb {
+  width: 44px;
+}
+.series-vol-row {
+  min-height: 64px;
+  padding: 12px 14px;
+}
+/* 「已读完 0/N 卷」的 0 不配强调色——只在 ≥1 时高亮 */
+.series-done-count.is-zero {
+  color: var(--ink-2);
+  font-weight: 500;
+}
+.series-done-count.is-some {
+  color: var(--accent-text);
+  font-weight: 700;
+}
+
+/* ── P2-2 · 详情页标题随宽度缩放 ── */
+.detail-title {
+  font-size: clamp(20px, 2.4vw, 26px);
+}
+
+/* ── P1-3 · 列表缩略图信息保全（跟随 P0-4 双层适配；容器微放宽 0.72） ── */
+.book-list-thumb {
+  width: 48px;
+}
+.book-list-thumb .book-cover {
+  aspect-ratio: 0.72;
+}
+
+/* ── P0-5 · hero 封面自适应高度上限（窄比例封面不再拉高整张卡） ── */
+.hero-cover .book-cover {
+  max-height: 176px;
+}
+@media (max-width: 680px) {
+  .hero-cover .book-cover {
+    max-height: 130px;
+  }
+}
+.hero-resume.is-collapsed .hero-cover .book-cover {
+  max-height: 46px;
+}
+
+/* ── v8.0 · 氛围漫射层与既有卡片共存细则 ─────────────────────────────────
+   js/ambient.js 的 applyAmbientGlow 会在 .hero-resume / .detail-hero-card 内
+   自动补建 .ambient-glow-backdrop（z-index:2 柔光覆层，alpha 亮度感知 0.09–0.32）。
+   文字锐利度由 text-shadow 与强烈衰减后的低 alpha 双重保证。 */
+.hero-resume .ambient-glow-backdrop,
+.detail-hero-card .ambient-glow-backdrop {
+  border-radius: inherit;
+}
+
+/* ── P2 · OLED 分段控件选中态对比度（追更/历史切换不再弱到凑近看） ── */
+[data-theme="oled_black"] .segmented-liquid-pill,
+[data-night-override="1"] .segmented-liquid-pill {
+  background: rgba(140, 140, 152, 0.34);
+  box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.14), 0 1px 3px rgba(0, 0, 0, 0.5);
+}
+[data-theme="oled_black"] .segmented-item[aria-pressed="true"],
+[data-theme="oled_black"] .segmented-item.active,
+[data-night-override="1"] .segmented-item[aria-pressed="true"],
+[data-night-override="1"] .segmented-item.active {
+  color: #FFFFFF;
+  font-weight: 650;
+}
+
+/* ── P2-9 · 详情页编辑铅笔图标描边加粗（暖纸上不再细到消失） ── */
+.detail-backbar [data-action="edit-meta"] .icon svg {
+  stroke-width: 2.1;
+}
+
+/* ── P2-2 · 卡片右下角页数/进度文本防折行 ── */
+.book-card-meta > span:last-child,
+.book-card-pages,
+.book-pages,
+.book-meta-pages {
+  white-space: nowrap;
+  flex-shrink: 0;
+}

@@ -55,8 +55,10 @@ import {
   staggerIn,
   enhanceSegmented,
 } from '../motion.js';
+import { extractCoverAmbient, applyAmbientGlow } from '../ambient.js';
+import { hydrateCoverFitAdaptive } from '../cover-fit.js';
 
-/* ── v7.5 · U8 心形迸发：弹簧跳动 + 粒子 + 轻触觉（取消收藏仅回落变色） ── */
+/* ── v7.5 · U8 心形迸发：弹簧跳动 + 粒子 + 中触觉（取消收藏仅回落变色 + 轻触觉） ── */
 export function playHeartBurst(btn) {
   if (!btn) return;
   if (!prefersReducedMotion()) {
@@ -66,7 +68,8 @@ export function playHeartBurst(btn) {
     iconWrap.classList.add('heart-pop');
     burstParticles(btn, { count: 10, shape: 'dot', spread: 34, duration: 560 });
   }
-  haptic('light');
+  // v8.0：收藏爆破是情感高峰节点，medium 级才配得上粒子绽放
+  haptic('medium');
 }
 
 /* ── v7.5 · U7 封面主色提取（32×32 canvas 缩小采样 + URL 级缓存 + 失败静默） ── */
@@ -138,6 +141,101 @@ function hydrateCoverAccents(container) {
       img.addEventListener('load', apply, { once: true });
     }
   });
+}
+
+/* ── v8.0 · P0-3 继续阅读大卡氛围漫射 ─────────────────────────────────────
+   ambient.js 统一取色管线（亮度感知衰减）：替换掉旧的整图 blur 漫射层，
+   当前正在读的书有自己柔和的氛围气质，白封面/黑白封面绝不泛光洗屏。 */
+function hydrateHeroAmbient(container) {
+  const hero = container.querySelector('.hero-resume');
+  if (!hero) return;
+  const img = hero.querySelector('.hero-cover img');
+  if (!img) return;
+  extractCoverAmbient(img).then((palette) => {
+    if (!hero.isConnected) return;
+    applyAmbientGlow(hero, palette);
+  }).catch(() => { /* 静默 */ });
+}
+
+/* ── v8.0 · P1-1 / P1-4 问候头/继续阅读滚动收起 ────────────────────────────
+   滞回防抖：滚动超过 72px 才收起、回到 24px 以内才展开——临界区间绝不反复横跳。
+   零坍塌占位：收起瞬间由紧邻兄弟 .hero-collapse-spacer 同步补齐 ΔH（展开流高 - 收起流高），
+   配合容器 overflow-anchor: none，保证文档总高度纹丝不动，彻底根治 Scroll Anchoring 回弹。 */
+const HERO_COLLAPSE_ENTER = 72;
+const HERO_COLLAPSE_EXIT = 24;
+
+let heroCollapseCleanup = null;
+
+function bindHeroCollapse(container) {
+  // 先清掉上一张 hero 的监听——重渲染/路由往返绝不累积监听器
+  if (typeof heroCollapseCleanup === 'function') {
+    try { heroCollapseCleanup(); } catch { /* ignore */ }
+    heroCollapseCleanup = null;
+  }
+  const hero = container.querySelector('.hero-resume');
+  if (!hero) return;
+  const spacer = container.querySelector('.hero-collapse-spacer');
+  // 主内容区的真实滚动容器是 window（.main-viewport 无 overflow）——
+  // 同时兼容个别内层滚动的未来形态：双通道监听，取两者较大滚动值
+  const viewport = document.getElementById('main-viewport');
+
+  const measureFlowHeight = (el) => {
+    const cs = window.getComputedStyle(el);
+    const mb = parseFloat(cs.marginBottom) || 0;
+    return Math.max(0, el.offsetHeight + mb);
+  };
+
+  let expandedFlowH = hero.classList.contains('is-collapsed') ? 0 : measureFlowHeight(hero);
+  let ticking = false;
+  const readScrollY = () => Math.max(window.scrollY || 0, viewport?.scrollTop || 0);
+
+  const setCollapsed = (next) => {
+    const currently = hero.classList.contains('is-collapsed');
+    if (next === currently) return;
+    if (next) {
+      expandedFlowH = measureFlowHeight(hero) || expandedFlowH;
+      hero.classList.add('is-collapsed');
+      const collapsedFlowH = measureFlowHeight(hero);
+      const deltaH = Math.max(0, Math.round(expandedFlowH - collapsedFlowH));
+      if (spacer) spacer.style.height = `${deltaH}px`;
+    } else {
+      hero.classList.remove('is-collapsed');
+      if (spacer) spacer.style.height = '0px';
+      expandedFlowH = measureFlowHeight(hero);
+    }
+  };
+
+  const update = () => {
+    ticking = false;
+    if (!hero.isConnected) return;
+    const y = readScrollY();
+    if (!hero.classList.contains('is-collapsed') && y > HERO_COLLAPSE_ENTER) {
+      setCollapsed(true);
+    } else if (hero.classList.contains('is-collapsed') && y < HERO_COLLAPSE_EXIT) {
+      setCollapsed(false);
+    }
+  };
+  const onScroll = () => {
+    if (!ticking) {
+      ticking = true;
+      requestAnimationFrame(update);
+    }
+  };
+  const onResize = () => {
+    if (!hero.isConnected) return;
+    if (!hero.classList.contains('is-collapsed')) {
+      expandedFlowH = measureFlowHeight(hero);
+    }
+  };
+  window.addEventListener('scroll', onScroll, { passive: true });
+  viewport?.addEventListener('scroll', onScroll, { passive: true });
+  window.addEventListener('resize', onResize, { passive: true });
+  heroCollapseCleanup = () => {
+    window.removeEventListener('scroll', onScroll);
+    viewport?.removeEventListener('scroll', onScroll);
+    window.removeEventListener('resize', onResize);
+  };
+  update();
 }
 
 /* ── v7.5 · U6 时间感知问候（纯前端本地时段） ── */
@@ -313,11 +411,9 @@ function renderHeroCard(book) {
     ? `第 ${(Number(book.current_page) || 0) + 1} / ${book.page_count} 页 · ${pct}%`
     : `${pct}%`;
   const lastRead = book.last_read_at ? `上次阅读 ${formatRelativeTime(book.last_read_at)}` : '正在阅读';
-  const coverUrl = book.has_cover ? api.coverUrl(book.id) : '';
 
   return `
-    <article class="hero-resume ${coverUrl ? 'has-ambient' : ''}" data-hero-open="${esc(book.id)}" tabindex="0" role="button" aria-label="继续阅读 ${esc(book.title)}">
-      ${coverUrl ? `<div class="hero-resume-ambient" aria-hidden="true" style="background-image:url('${esc(coverUrl)}');"></div>` : ''}
+    <article class="hero-resume" data-hero-open="${esc(book.id)}" tabindex="0" role="button" aria-label="继续阅读 ${esc(book.title)}">
       <div class="hero-cover">${renderCover(book)}</div>
       <div class="hero-meta">
         <div class="hero-kicker">继续阅读</div>
@@ -469,7 +565,7 @@ function renderBookGrid(items) {
               <div class="book-card-title">${esc(item.title)}</div>
               <div class="book-card-meta">
                 <span class="book-card-author">${esc(item.author || item.category || '系列合集')}</span>
-                <span>${esc(metaRight)}</span>
+                <span class="book-card-pages">${esc(metaRight)}</span>
               </div>
             </article>
           `;
@@ -498,7 +594,7 @@ function renderBookGrid(items) {
             </div>
             <div class="book-card-meta">
               <span class="book-card-author">${esc(book.author || book.category || '默认分类')}</span>
-              <span>${esc(pageMeta)}</span>
+              <span class="book-card-pages">${esc(pageMeta)}</span>
             </div>
           </article>
         `;
@@ -605,7 +701,7 @@ function openTrashDrawer(onChanged) {
           restoreBtn.disabled = true;
           try {
             await api.restoreBook(id);
-            bridge.haptic('light');
+            haptic('light');
             showToast('已恢复至书库', 'success');
             await loadTrash();
             onChanged();
@@ -762,7 +858,7 @@ function openWifiTransferModal() {
         copyBtn?.addEventListener('click', async () => {
           try {
             await copyTextToClipboard(url);
-            bridge.haptic('light');
+            haptic('light');
             showToast('传书网址已复制', 'success');
             const span = copyBtn.querySelector('span');
             if (span) {
@@ -926,7 +1022,7 @@ function openLibraryDedupModal(initialGroups, actions, onChanged) {
               ...g,
               items: g.items.filter((b) => String(b.id) !== String(id)),
             }));
-            bridge.haptic('light');
+            haptic('light');
             showToast('已移入回收站，可随时无损恢复', 'info');
             render();
             if (onChanged) onChanged();
@@ -1046,6 +1142,7 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
       ` : ''}
 
       ${renderHeroCard(hero)}
+      ${hero ? '<div class="hero-collapse-spacer" aria-hidden="true"></div>' : ''}
 
       ${!pureEmptyLibrary ? `
       <div class="library-unified-strip">
@@ -1170,6 +1267,15 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
   // v7.5 · U7：封面主色提取 → 卡片环境光晕
   hydrateCoverAccents(container);
 
+  // v8.0 · P0-4 异形封面双层适配（网格/列表/hero 全部走一遍，幂等）
+  hydrateCoverFitAdaptive(container);
+
+  // v8.0 · P0-3 继续阅读大卡接入氛围漫射取色（亮度感知衰减，白封面绝不泛光）
+  hydrateHeroAmbient(container);
+
+  // v8.0 · P1-1 问候头/继续阅读滚动收起（72px 收起 / 24px 展开，滞回防抖）
+  bindHeroCollapse(container);
+
   // ── 可复用动作（头部按钮与 ··· 溢出菜单共用同一代码路径） ──
   const doToggleSelect = () => {
     store.librarySelectionMode = !store.librarySelectionMode;
@@ -1180,7 +1286,7 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
     openTrashDrawer(() => renderLibraryView(container, actions));
   };
   const doVaultEntry = () => {
-    bridge.haptic('light');
+    haptic('light');
     if (isVaultViewActive()) {
       lockVault();
       store.selectedBookIds.clear();
@@ -1284,7 +1390,7 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
       const nextId = smartBtn.getAttribute('data-smart-collection') || 'all';
       if (nextId !== activeSmartCollection) {
         setActiveSmartCollection(nextId);
-        bridge.haptic('light');
+        haptic('light');
         renderLibraryView(container, actions, { skipFetch: true });
       }
       return;
@@ -1317,7 +1423,7 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
       }
       if (act === 'toggle-series-mode') {
         setSeriesGroupingEnabled(!getSeriesGroupingEnabled());
-        bridge.haptic('light');
+        haptic('light');
         renderLibraryView(container, actions, { skipFetch: true });
         return;
       }
@@ -1328,7 +1434,7 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
         return;
       }
       if (act === 'open-moments-gallery') {
-        bridge.haptic('light');
+        haptic('light');
         openMomentsGalleryModal({
           onOpenMoment: ({ bookId: targetBookId, title, startPage }) => {
             actions.openReader({ bookId: targetBookId, title, startPage });
@@ -1337,7 +1443,7 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
         return;
       }
       if (act === 'open-library-dedup') {
-        bridge.haptic('light');
+        haptic('light');
         openLibraryDedupModal(currentDuplicateGroups, actions, () => renderLibraryView(container, actions));
         return;
       }
@@ -1355,7 +1461,7 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
         return;
       }
       if (act === 'open-library-overflow') {
-        bridge.haptic('light');
+        haptic('light');
         openLibraryOverflowMenu();
         return;
       }
@@ -1372,7 +1478,7 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
         return;
       }
       if (act === 'vault-lock') {
-        bridge.haptic('light');
+        haptic('light');
         lockVault();
         store.selectedBookIds.clear();
         store.librarySelectionMode = false;
@@ -1381,7 +1487,7 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
         return;
       }
       if (act === 'vault-exit-view') {
-        bridge.haptic('light');
+        haptic('light');
         setVaultViewActive(false);
         store.selectedBookIds.clear();
         store.librarySelectionMode = false;
@@ -1441,7 +1547,7 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
               if (anchor) playHeartBurst(anchor);
               showToast(`已收藏「${book.title}」`, 'success');
             } else {
-              bridge.haptic('light');
+              haptic('light');
               showToast(`已取消收藏「${book.title}」`, 'info');
             }
             renderLibraryView(container, actions, { skipFetch: true });
@@ -1449,14 +1555,14 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
           onToggleVault: (book) => {
             if (inVault) {
               removeBooksFromVault([book.id]);
-              bridge.haptic('light');
+              haptic('light');
               showToast(`已将「${book.title}」移出私密书房`, 'info');
               renderLibraryView(container, actions, { skipFetch: true });
               return;
             }
             const commitAdd = () => {
               addBooksToVault([book.id]);
-              bridge.haptic('light');
+              haptic('light');
               showToast(`已将「${book.title}」移入私密书房`, 'success');
               renderLibraryView(container, actions, { skipFetch: true });
             };
@@ -1514,7 +1620,7 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
       } else if (cmd === 'vault-add') {
         const commitBatchAdd = () => {
           const added = addBooksToVault(ids);
-          bridge.haptic('light');
+          haptic('light');
           showToast(`已将 ${added || ids.length} 本移入私密书房`, 'success');
           store.selectedBookIds.clear();
           store.librarySelectionMode = false;
@@ -1533,7 +1639,7 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
         }
       } else if (cmd === 'vault-remove') {
         const removed = removeBooksFromVault(ids);
-        bridge.haptic('light');
+        haptic('light');
         showToast(`已将 ${removed || ids.length} 本移出私密书房`, 'info');
         store.selectedBookIds.clear();
         store.librarySelectionMode = false;
@@ -1563,7 +1669,7 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
       const seriesId = seriesCard.getAttribute('data-series-card');
       const series = currentSeriesMap.get(seriesId);
       if (series) {
-        bridge.haptic('light');
+        haptic('light');
         openSeriesModal(series, {
           onReadBook: (bookId, book) => {
             actions.openReader({ bookId, title: book?.title || '' });
@@ -1582,7 +1688,7 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
       if (store.librarySelectionMode) {
         if (store.selectedBookIds.has(bookId)) store.selectedBookIds.delete(bookId);
         else store.selectedBookIds.add(bookId);
-        bridge.haptic('light');
+        haptic('light');
         renderLibraryView(container, actions, { skipFetch: true });
       } else {
         navigate('detail', { bookId });

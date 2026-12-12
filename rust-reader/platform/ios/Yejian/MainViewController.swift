@@ -22,6 +22,9 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
 /// Full-screen edge-to-edge `WKWebView` host for Yejian v6 on iPad.
 final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
     private static let bridgeHandlerName = "yejianNative"
+    /// Lightweight dedicated haptic channel (fire-and-forget, no callback round-trip).
+    /// JS side: `window.webkit?.messageHandlers?.yejianHaptic?.postMessage({ style })`.
+    private static let hapticHandlerName = "yejianHaptic"
 
     private weak var appDelegate: YejianAppDelegate?
     private let serverQueue = DispatchQueue(
@@ -31,6 +34,7 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     private var webView: WKWebView!
     private var nativeBridge: NativeBridge!
+    private var hapticBridge: HapticBridge!
     private var serverInfo: YejianServerInfo?
     private var statusBarHiddenState = false
     private var isStartingServer = false
@@ -87,6 +91,9 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
         webView?.configuration.userContentController.removeScriptMessageHandler(
             forName: Self.bridgeHandlerName
         )
+        webView?.configuration.userContentController.removeScriptMessageHandler(
+            forName: Self.hapticHandlerName
+        )
     }
 
     override var prefersStatusBarHidden: Bool {
@@ -128,10 +135,16 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
             }
         )
 
+        hapticBridge = HapticBridge()
+
         let userContentController = WKUserContentController()
         userContentController.add(
             WeakScriptMessageHandler(target: nativeBridge),
             name: Self.bridgeHandlerName
+        )
+        userContentController.add(
+            WeakScriptMessageHandler(target: hapticBridge),
+            name: Self.hapticHandlerName
         )
 
         let configuration = WKWebViewConfiguration()

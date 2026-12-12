@@ -16,6 +16,12 @@
   <link rel="stylesheet" href="/css/reader.css" />
   <link rel="stylesheet" href="/css/translate.css" />
   <link rel="stylesheet" href="/css/settings.css" />
+  <!-- v8.0 · 满书架体检精修层（异形封面双层/hero 收起/OLED 边缘精致感） -->
+  <link rel="stylesheet" href="/css/v8-polish.css" />
+  <!-- v8.0 · 运动物理引擎配套样式静态挂载（Hero 飞跃克隆层/氛围漫射/Sheet 两档吸附），
+       避免首屏 FOUC；app.js 的 ensureEngineStylesheet 幂等判断保留，绝不重复注入 -->
+  <link rel="stylesheet" href="/css/motion.css" id="yejian-motion-css" />
+  <link rel="stylesheet" href="/css/modals.css" id="yejian-modals-css" />
 </head>
 <body>
   <div id="app" class="app-shell">

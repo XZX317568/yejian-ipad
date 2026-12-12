@@ -1,0 +1,106 @@
+/* ==========================================================================
+   页间 v8.0 · Sheet 半开 / 全开两档阻尼吸附样式扩展
+   与 js/motion.js 的 attachSheetDrag（v8 snap 模式）配套：
+
+   - 吸附机制本身由 JS 以 transform: translateY(offset) 驱动（bottom 钉死、
+     高度固定为 full 档、位移纯 transform —— 全程零 layout reflow 60fps）；
+   - 本文件只负责：抓取条切换档位的触点暗示、exit 动画与静止档位的衔接、
+     reduced-motion 回退、以及 peek 档位视觉暗示。
+
+   data-sheet-snap 取值（JS 在吸附落定后写入）：
+     peek = 半开（约 52–58vh 透视高度）    full = 全开（约 88–92vh）
+   短小 Sheet（自然高度不超过 peek 档位）根本不会进入吸附模式——
+   保持自然高度，绝不被硬拉成 55vh 空盒子。
+   ========================================================================== */
+
+/* 仅窄屏纵向底部抽屉参与两档吸附（宽屏右侧抽屉维持原有横向拖出语义） */
+@media (max-width: 600px) {
+  /* 短小自然高度 Sheet：严格贴合内容高度，绝不被硬拉成巨型空盒子 */
+  .modal-backdrop.is-sheet .modal-panel[data-sheet-snap="natural"],
+  .modal-backdrop.is-sheet .modal-panel.is-sheet-natural {
+    height: auto;
+    min-height: 0;
+    max-height: min(86vh, 760px);
+  }
+
+  .modal-backdrop.is-sheet .modal-panel[data-sheet-snap="natural"] .modal-body,
+  .modal-backdrop.is-sheet .modal-panel.is-sheet-natural .modal-body {
+    flex: 0 1 auto;
+    min-height: 0;
+  }
+
+  /* 进入两档吸附模式（peek / full）的 Sheet：抓取条加大有效触面 + 明确切档暗示 */
+  .modal-backdrop.is-sheet .modal-panel[data-sheet-snap="peek"] .modal-grabber,
+  .modal-backdrop.is-sheet .modal-panel[data-sheet-snap="full"] .modal-grabber {
+    height: 26px;
+    cursor: grab;
+  }
+
+  .modal-backdrop.is-sheet .modal-panel[data-sheet-snap="peek"] .modal-grabber::before,
+  .modal-backdrop.is-sheet .modal-panel[data-sheet-snap="full"] .modal-grabber::before {
+    top: 9px;
+    width: 40px;
+    height: 5px;
+    opacity: 0.9;
+    transition: opacity var(--t-base, 200ms) ease;
+  }
+
+  .modal-backdrop.is-sheet .modal-panel[data-sheet-snap="peek"] .modal-grabber:hover::before,
+  .modal-backdrop.is-sheet .modal-panel[data-sheet-snap="full"] .modal-grabber:hover::before {
+    opacity: 1;
+  }
+
+  /* peek 档半开：面板顶缘露出一条暖纸色的「上方还有内容」呼吸暗示 */
+  .modal-backdrop.is-sheet .modal-panel[data-sheet-snap="peek"]::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 1px;
+    background: linear-gradient(
+      90deg,
+      transparent 8%,
+      var(--border-hairline, rgba(120, 100, 70, 0.25)) 50%,
+      transparent 92%
+    );
+    pointer-events: none;
+  }
+
+  /* 退场动画与吸附静止档位无缝衔接：
+     JS 在吸附落定后写入 --sheet-rest-y（= 当前档位的 translateY 像素值），
+     退出从这里继续向下滑出，绝不回跳。 */
+  .modal-backdrop.is-closing.is-sheet .modal-panel[data-sheet-snap="peek"],
+  .modal-backdrop.is-closing.is-sheet .modal-panel[data-sheet-snap="full"] {
+    animation-name: sheet-exit-y-snap;
+  }
+}
+
+@media (max-width: 600px) {
+  @keyframes sheet-exit-y-snap {
+    from {
+      opacity: 1;
+      transform: translateY(var(--sheet-rest-y, 0px));
+    }
+    to {
+      opacity: 0;
+      transform: translateY(calc(var(--sheet-rest-y, 0px) + 64px));
+    }
+  }
+}
+
+/* prefers-reduced-motion：切档/退场全部瞬时化，不留任何动画残留 */
+@media (prefers-reduced-motion: reduce) {
+  .modal-backdrop.is-sheet .modal-panel[data-sheet-snap] {
+    transition: none !important;
+    animation-duration: 0.01ms !important;
+  }
+
+  .modal-backdrop.is-sheet .modal-panel[data-sheet-snap] .modal-grabber::before {
+    transition: none;
+  }
+
+  .modal-backdrop.is-closing.is-sheet .modal-panel[data-sheet-snap] {
+    animation-duration: 0.01ms !important;
+  }
+}

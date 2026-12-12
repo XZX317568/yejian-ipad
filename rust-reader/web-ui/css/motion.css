@@ -1,0 +1,133 @@
+/* ==========================================================================
+   页间 v8.0 · 运动物理引擎配套样式层
+   - Hero 封面共享飞跃克隆层（.hero-fly-ghost）
+   - 封面氛围漫射基础层（.ambient-glow-surface / .ambient-glow-backdrop）
+   - prefers-reduced-motion 全量回退
+   约束：克隆层只动 transform / border-radius / box-shadow / opacity，零 layout reflow
+   ========================================================================== */
+
+/* ─────────────────────────────────────────────────────────────
+   1. Hero 封面共享飞跃克隆层
+   js/motion.js 的 playHeroCoverTransition 负责驱动；
+   这里只管它静止时的正确姿态（位置尺寸全部由 JS 内联写入）。
+   ───────────────────────────────────────────────────────────── */
+.hero-fly-ghost {
+  position: fixed;
+  z-index: 160;
+  margin: 0;
+  padding: 0;
+  transform-origin: 0 0;
+  will-change: transform;
+  pointer-events: none;
+  overflow: hidden;
+  border-radius: var(--r-cover, 10px);
+  box-shadow:
+    0 12px 32px rgba(24, 18, 10, 0.28),
+    0 2px 8px rgba(24, 18, 10, 0.18);
+  contain: strict;
+}
+
+.hero-fly-ghost > img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+/* 飞跃期间真实封面藏起但保留布局（visibility，不触发 reflow） */
+.hero-flight-target-hidden {
+  visibility: hidden !important;
+}
+
+/* ─────────────────────────────────────────────────────────────
+   2. 封面氛围漫射层
+   使用方式（js/ambient.js 的 applyAmbientGlow 会自动补建 backdrop）：
+     <div class="surface-card ambient-glow-surface">
+       <div class="ambient-glow-backdrop"></div>  ← 可无，自动补
+       ...原有内容（需要 position:relative / z-index 在 backdrop 之上）...
+     </div>
+   只许 radial-gradient + opacity 过渡——绝不使用大面积 blur() 重滤镜。
+   ───────────────────────────────────────────────────────────── */
+/* 容器定位由 applyAmbientGlow 按需内联补 position:relative（仅当原为 static，
+   绝不覆盖 sticky/fixed/absolute 容器的既有定位语义） */
+.ambient-glow-surface {
+  isolation: isolate;
+}
+
+/* 氛围层作为「柔光覆层」盖在卡片内容之上：
+   - alpha 仅 0.14–0.32，文字区对比度保持在 4.5:1 以上；
+   - pointer-events:none 绝不拦截交互；
+   - 不要求任何子元素改变定位，零布局侵入。
+   （不采用 z-index:-1 垫底层方案：卡片自带实底背景会让光效完全不可见） */
+.ambient-glow-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 420ms ease;
+}
+
+/* 光源 1：左上漫射光团（主色）· 光源 2：右下微弱补光（同族，拉深度）
+   v8.0 P0-3：亮度感知衰减——漫射自身 alpha 已按封面亮度反向缩放，
+   光团尺寸再按 --ambient-lum 轻度收缩（亮封面光域更小，绝不洗屏） */
+.ambient-glow-backdrop::before {
+  content: "";
+  position: absolute;
+  inset: calc(-18% + var(--ambient-lum, 0.5) * 6%);
+  background:
+    radial-gradient(
+      ellipse 78% 62% at 24% 8%,
+      var(--ambient-light, rgba(176, 132, 72, 0.16)) 0%,
+      transparent 68%
+    ),
+    radial-gradient(
+      ellipse 64% 54% at 88% 96%,
+      var(--ambient-light, rgba(176, 132, 72, 0.16)) 0%,
+      transparent 72%
+    );
+}
+
+/* 深色 / OLED 主题切到更克制的微暗氛围光（变量由 applyAmbientGlow 注入）
+   纯白/高亮封面：--ambient-dark 的 alpha 已衰减到 0.09–0.14 区间，
+   亮度再 0.85 折减——双保险，绝不把卡片 2/3 洗成灰雾 */
+[data-theme="oled_black"] .ambient-glow-backdrop::before,
+[data-night-override="1"] .ambient-glow-backdrop::before {
+  filter: brightness(calc(1.1 - var(--ambient-lum, 0.5) * 0.5));
+  background:
+    radial-gradient(
+      ellipse 78% 62% at 24% 8%,
+      var(--ambient-dark, rgba(176, 132, 72, 0.26)) 0%,
+      transparent 68%
+    ),
+    radial-gradient(
+      ellipse 64% 54% at 88% 96%,
+      var(--ambient-dark, rgba(176, 132, 72, 0.26)) 0%,
+      transparent 72%
+    );
+}
+
+/* 启用态：两帧渐显（变量落位 → 加类 → opacity 滑入，绝无闪跳） */
+.has-ambient-glow > .ambient-glow-backdrop,
+.has-ambient-glow.ambient-glow-surface > .ambient-glow-backdrop {
+  opacity: 1;
+}
+
+/* ─────────────────────────────────────────────────────────────
+   3. prefers-reduced-motion 回退：一切氛围/飞跃动效瞬时化
+   ───────────────────────────────────────────────────────────── */
+@media (prefers-reduced-motion: reduce) {
+  .ambient-glow-backdrop {
+    transition: none;
+  }
+
+  .hero-fly-ghost {
+    /* JS 侧 reduced-motion 下根本不会创建克隆层，这里只是双保险 */
+    display: none !important;
+  }
+}

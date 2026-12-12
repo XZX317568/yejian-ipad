@@ -9,6 +9,7 @@
 import { api } from '../api.js';
 import { bridge } from '../bridge.js';
 import { iconHtml } from '../icons.js';
+import { haptic } from '../motion.js';
 import {
   store,
   openModal,
@@ -187,7 +188,7 @@ export function openMomentsGalleryModal({ onOpenMoment = null } = {}) {
         const id = cardEl.getAttribute('data-moment-open');
         const target = moments.find((m) => m.id === id);
         if (!target || !target.bookId) return;
-        bridge.haptic('light');
+        haptic('light');
         close();
         if (typeof onOpenMoment === 'function') {
           onOpenMoment({
@@ -208,7 +209,7 @@ export function openMomentsGalleryModal({ onOpenMoment = null } = {}) {
           try {
             await api.deleteBookmark(id, { silent: true });
             moments = moments.filter((m) => m.id !== id);
-            bridge.haptic('light');
+            haptic('light');
             showToast('已删除该名场面书签', 'info');
             render();
           } catch (err) {

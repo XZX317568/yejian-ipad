@@ -744,27 +744,10 @@
   cursor: pointer;
   flex-shrink: 0;
 }
-/* v7.0 封面主色微光氛围：v7.4 起聚焦浸润 Hero 策展卡内（封面提取色 × 柔焦光斑） */
-.detail-view.has-cover-accent .detail-hero-card {
-  background:
-    radial-gradient(
-      ellipse 84% 300px at 18% -8%,
-      rgba(var(--detail-accent-rgb, 170, 94, 24), 0.13) 0%,
-      rgba(var(--detail-accent-rgb, 170, 94, 24), 0) 74%
-    ),
-    var(--bg-elevated);
-}
-
-[data-theme="oled_black"] .detail-view.has-cover-accent .detail-hero-card,
-[data-night-override="1"] .detail-view.has-cover-accent .detail-hero-card {
-  background:
-    radial-gradient(
-      ellipse 84% 300px at 18% -8%,
-      rgba(var(--detail-accent-rgb, 170, 94, 24), 0.22) 0%,
-      rgba(var(--detail-accent-rgb, 170, 94, 24), 0) 74%
-    ),
-    var(--bg-elevated);
-}
+/* v8.0：detail-view.has-cover-accent 径向渐变浸润层已退役——
+   详情页氛围改由 js/ambient.js 的亮度感知漫射覆层统一承担（亮度反向衰减，
+   OLED 白封面绝不泛光），JS 侧不再输出 has-cover-accent/--detail-accent-rgb。
+   选择器保留为空注释以免后续考古误判「缺失」；如需复活氛围，用 applyAmbientGlow。 */
 .comicinfo-card {
   margin-top: 12px;
   padding: 16px 18px;

@@ -10,6 +10,7 @@
 import { api } from '../api.js';
 import { bridge } from '../bridge.js';
 import { iconHtml } from '../icons.js';
+import { haptic } from '../motion.js';
 import {
   store,
   openModal,
@@ -185,7 +186,7 @@ export async function openGlossaryDrawer(workId, workTitle = '', { suggestedEntr
             locked: true,
           });
         }
-        bridge.haptic('light');
+        haptic('light');
         renderBody(panel, close);
       });
     });
@@ -207,7 +208,7 @@ export async function openGlossaryDrawer(workId, workTitle = '', { suggestedEntr
       } else {
         entries.unshift({ source, target, note, locked });
       }
-      bridge.haptic('light');
+      haptic('light');
       renderBody(panel, close);
     });
 
@@ -259,7 +260,7 @@ export async function openGlossaryDrawer(workId, workTitle = '', { suggestedEntr
           }))
           .filter((e) => e.source && e.target);
         await api.putGlossary(safeWorkId, cleaned);
-        bridge.haptic('success');
+        haptic('success');
         showToast(`已保存 ${cleaned.length} 条术语`, 'success');
         close();
         if (onChanged) onChanged(cleaned);
@@ -389,7 +390,7 @@ export function createTranslateController(ctx) {
     state.regionSelect.active = true;
     state.regionSelect.submitting = false;
     state.regionSelect.targetPage = -1;
-    bridge.haptic('light');
+    haptic('light');
     ctx.onStateChange?.();
     ctx.onReRenderOverlays?.();
   }
@@ -399,7 +400,7 @@ export function createTranslateController(ctx) {
     state.regionSelect.active = false;
     state.regionSelect.submitting = false;
     state.regionSelect.targetPage = -1;
-    if (!silent) bridge.haptic('light');
+    if (!silent) haptic('light');
     ctx.onStateChange?.();
     ctx.onReRenderOverlays?.();
   }
@@ -483,7 +484,7 @@ export function createTranslateController(ctx) {
       }
       syncBatchCounts();
       notifyDrawerProgress();
-      bridge.haptic('success');
+      haptic('success');
       showToast('局部补译已添加', 'success', 1800);
       ctx.onStateChange?.();
       ctx.onReRenderOverlays?.();
@@ -492,7 +493,7 @@ export function createTranslateController(ctx) {
       state.regionSelect.submitting = false;
       state.regionSelect.targetPage = -1;
       boxEl?.remove();
-      bridge.haptic('error');
+      haptic('error');
       showToast(err?.message || '局部补译失败，请重新框选重试', 'error', 2800);
       ctx.onStateChange?.();
     }
@@ -789,7 +790,7 @@ export function createTranslateController(ctx) {
       state.regionSelect.targetPage = -1;
       clearBilingualCard();
     }
-    bridge.haptic('light');
+    haptic('light');
     ctx.onStateChange?.();
     ctx.onReRenderOverlays?.();
     if (nextMode !== 'original') {
@@ -1373,7 +1374,7 @@ export function createTranslateController(ctx) {
         bubble.user_edited = true;
       }
       state.editing = false;
-      bridge.haptic('success');
+      haptic('success');
       showToast('已保存气泡译文微调', 'success');
       ctx.onReRenderOverlays?.();
       renderBilingualCard();
@@ -1421,7 +1422,7 @@ export function createTranslateController(ctx) {
             nextList.unshift({ source, target, note, locked: true });
             await api.putGlossary(workId, nextList);
             close();
-            bridge.haptic('success');
+            haptic('success');
             showToast(`已锁定术语：${source} → ${target}`, 'success');
           });
         },
@@ -1449,7 +1450,7 @@ export function createTranslateController(ctx) {
         }
         bubble.keep_original_overridden = true;
       }
-      bridge.haptic('light');
+      haptic('light');
       showToast(nextKeep ? '该气泡已切回保留原图' : '已恢复译文覆盖', 'info', 1600);
       ctx.onReRenderOverlays?.();
       renderBilingualCard();
@@ -1474,7 +1475,7 @@ export function createTranslateController(ctx) {
         }, { silent: false });
         if (updated && Array.isArray(updated.bubbles)) {
           state.cache.set(pageIndex, updated);
-          bridge.haptic('success');
+          haptic('success');
           showToast('已纯文本精简该气泡译文', 'success', 1800);
           ctx.onReRenderOverlays?.();
           renderBilingualCard();
@@ -1555,7 +1556,7 @@ export function createTranslateController(ctx) {
     };
 
     card.querySelector('[data-bi="explain"]')?.addEventListener('click', () => {
-      bridge.haptic('light');
+      haptic('light');
       if (state.explainExpandedKey === explainKey && state.explainLoadingKey !== explainKey) {
         state.explainExpandedKey = '';
         const explainBtn = card.querySelector('[data-bi="explain"]');
@@ -1785,7 +1786,7 @@ export function createTranslateController(ctx) {
           holdTimer = setTimeout(() => {
             triggeredXray = true;
             setXrayPeeking(true);
-            bridge.haptic('light');
+            haptic('light');
           }, 180);
         });
         el.addEventListener('pointermove', (e) => {
@@ -2174,17 +2175,17 @@ export function createTranslateController(ctx) {
           const card = panel.querySelector('#tr-batch-card');
           if (!card) return;
           card.querySelector('#tr-prefetch-chapter')?.addEventListener('click', () => {
-            bridge.haptic('light');
+            haptic('light');
             state.batchConfirmOpen = true;
             refreshBatchCard();
           });
           card.querySelector('#tr-confirm-next10')?.addEventListener('click', () => {
-            bridge.haptic('light');
+            haptic('light');
             state.batchConfirmOpen = false;
             startChapterPrefetch(currentPage, { maxCount: 10 });
           });
           card.querySelector('#tr-confirm-all')?.addEventListener('click', () => {
-            bridge.haptic('light');
+            haptic('light');
             state.batchConfirmOpen = false;
             startChapterPrefetch(currentPage);
           });
@@ -2193,15 +2194,15 @@ export function createTranslateController(ctx) {
             refreshBatchCard();
           });
           card.querySelector('#tr-batch-pause')?.addEventListener('click', () => {
-            bridge.haptic('light');
+            haptic('light');
             pauseChapterPrefetch();
           });
           card.querySelector('#tr-batch-resume')?.addEventListener('click', () => {
-            bridge.haptic('light');
+            haptic('light');
             resumeChapterPrefetch();
           });
           card.querySelector('#tr-batch-cancel')?.addEventListener('click', () => {
-            bridge.haptic('light');
+            haptic('light');
             state.batchConfirmOpen = false;
             cancelChapterPrefetch();
             showToast('已取消整章后台预译', 'info', 1600);
@@ -2210,7 +2211,7 @@ export function createTranslateController(ctx) {
 
         panel.querySelectorAll('#tr-sfx-mode-seg [data-sfx-mode]').forEach((btn) => {
           btn.addEventListener('click', () => {
-            bridge.haptic('light');
+            haptic('light');
             setSfxMode(btn.dataset.sfxMode);
             panel.querySelectorAll('#tr-sfx-mode-seg [data-sfx-mode]').forEach((b) => {
               b.classList.toggle('active', b.dataset.sfxMode === state.sfxMode);
@@ -2222,17 +2223,17 @@ export function createTranslateController(ctx) {
           if (resetBtn) resetBtn.textContent = `${Math.round(state.fontScale * 100)}%`;
         };
         panel.querySelector('#tr-font-dec')?.addEventListener('click', () => {
-          bridge.haptic('light');
+          haptic('light');
           setFontScale(state.fontScale - 0.1);
           syncFontScaleLabel();
         });
         panel.querySelector('#tr-font-reset')?.addEventListener('click', () => {
-          bridge.haptic('light');
+          haptic('light');
           setFontScale(1.0);
           syncFontScaleLabel();
         });
         panel.querySelector('#tr-font-inc')?.addEventListener('click', () => {
-          bridge.haptic('light');
+          haptic('light');
           setFontScale(state.fontScale + 0.1);
           syncFontScaleLabel();
         });
@@ -2280,7 +2281,7 @@ export function createTranslateController(ctx) {
             const nextPreset = normalizeStylePreset(btn.dataset.stylePreset);
             const presetMeta = STYLE_PRESETS.find((p) => p.id === nextPreset);
             updateDrawerStylePresetUi(nextPreset);
-            bridge.haptic('light');
+            haptic('light');
             try {
               let baseCfg = store.translateConfig;
               if (!baseCfg || typeof baseCfg !== 'object') {

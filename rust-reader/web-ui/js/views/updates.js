@@ -17,7 +17,7 @@ import {
   ensureHistoryBooksLoaded,
   renderReadingHistoryHtml,
 } from './library-history.js';
-import { enhanceSegmented } from '../motion.js';
+import { enhanceSegmented, haptic } from '../motion.js';
 
 let isChecking = false;
 let isAuditingHealth = false;
@@ -386,30 +386,42 @@ export async function renderUpdatesView(container, actions, { skipFetch = false 
 
       ${groups.length === 0 ? `
         <div class="empty-state">
-          <div class="updates-empty-art" role="img" aria-label="一杯冒着热气的茶和一本合上的书">
-            <svg viewBox="0 0 180 150" width="180" height="150" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-              <!-- 茶杯：手绘感双线杯身 -->
-              <path d="M52 78 q-2 26 8 40 q4 6 12 7 l20 0 q8 -1 12 -7 q10 -14 8 -40 z"
-                    fill="var(--bg-secondary, #f2ede4)" stroke="var(--ink-2, #7a7264)" stroke-width="2.5" stroke-linejoin="round"/>
-              <!-- 杯口茶汤 -->
-              <path d="M54 80 q22 6 44 0" stroke="var(--ink-2, #7a7264)" stroke-width="2" stroke-linecap="round" fill="none"/>
-              <path d="M56 82 q20 5 40 0 l-2 6 q-18 5 -36 0 z" fill="var(--accent, #b98a4a)" opacity="0.35"/>
-              <!-- 杯把 -->
-              <path d="M100 84 q18 -2 16 12 q-2 12 -16 10" stroke="var(--ink-2, #7a7264)" stroke-width="2.5" fill="none" stroke-linecap="round"/>
-              <!-- 热气：两缕弯曲蒸汽 -->
-              <path class="updates-empty-steam" d="M68 64 q-4 -8 1 -14 q5 -6 1 -14" stroke="var(--ink-3, #a89f8d)" stroke-width="2.2" stroke-linecap="round" fill="none"/>
-              <path class="updates-empty-steam steam-2" d="M84 66 q-4 -9 1 -15 q5 -7 1 -15" stroke="var(--ink-3, #a89f8d)" stroke-width="2.2" stroke-linecap="round" fill="none" opacity="0.7"/>
-              <!-- 合上的书：手绘斜放 -->
-              <g transform="rotate(-7 130 118)">
-                <path d="M104 106 q24 -6 48 0 l0 22 q-24 -6 -48 0 z"
-                      fill="var(--bg-elevated, #fffdf8)" stroke="var(--ink-2, #7a7264)" stroke-width="2.5" stroke-linejoin="round"/>
-                <path d="M104 106 q24 -6 48 0" stroke="var(--ink-2, #7a7264)" stroke-width="2" fill="none"/>
-                <path d="M108 112 q20 -5 40 0 M108 118 q20 -5 40 0" stroke="var(--ink-3, #a89f8d)" stroke-width="1.6" stroke-linecap="round" fill="none" opacity="0.6"/>
-                <!-- 垂下的书签缎带 -->
-                <path d="M126 104 l0 18 l4 -4 l4 5 l0 -19" fill="var(--accent, #b98a4a)" opacity="0.75" stroke="var(--ink-2, #7a7264)" stroke-width="1" stroke-linejoin="round"/>
-              </g>
+          <div class="updates-empty-art" role="img" aria-label="桂冠花环环绕着一本摊开的书">
+            <svg viewBox="0 0 200 160" width="200" height="160" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+              <!-- v8.0 · 追更专属手绘感阅读花环：桂冠枝叶环抱摊开的书，
+                   语义=「追更全读完的完成与荣誉」；线条用主题 ink 色，淡彩用 accent 柔色 -->
+              <!-- 左枝桂冠（主茎 + 五片叶，手绘微抖曲线） -->
+              <path d="M52 118 q-14 -18 -8 -42 q4 -16 16 -26"
+                    stroke="var(--ink-2, #7a7264)" stroke-width="2" stroke-linecap="round" fill="none"/>
+              <path d="M47 100 q-12 -4 -16 -14 q12 -2 18 8 z" fill="var(--accent-soft, rgba(0,122,255,0.11))" stroke="var(--ink-2, #7a7264)" stroke-width="1.5" stroke-linejoin="round"/>
+              <path d="M43 82 q-12 -6 -14 -17 q12 0 17 11 z" fill="var(--accent-soft, rgba(0,122,255,0.11))" stroke="var(--ink-2, #7a7264)" stroke-width="1.5" stroke-linejoin="round"/>
+              <path d="M47 63 q-10 -9 -10 -20 q11 2 15 13 z" fill="var(--accent-soft, rgba(0,122,255,0.11))" stroke="var(--ink-2, #7a7264)" stroke-width="1.5" stroke-linejoin="round"/>
+              <path d="M57 49 q-7 -11 -4 -22 q9 5 11 16 z" fill="var(--accent-soft, rgba(0,122,255,0.11))" stroke="var(--ink-2, #7a7264)" stroke-width="1.5" stroke-linejoin="round"/>
+              <!-- 右枝桂冠（镜像手绘） -->
+              <path d="M148 118 q14 -18 8 -42 q-4 -16 -16 -26"
+                    stroke="var(--ink-2, #7a7264)" stroke-width="2" stroke-linecap="round" fill="none"/>
+              <path d="M153 100 q12 -4 16 -14 q-12 -2 -18 8 z" fill="var(--accent-soft, rgba(0,122,255,0.11))" stroke="var(--ink-2, #7a7264)" stroke-width="1.5" stroke-linejoin="round"/>
+              <path d="M157 82 q12 -6 14 -17 q-12 0 -17 11 z" fill="var(--accent-soft, rgba(0,122,255,0.11))" stroke="var(--ink-2, #7a7264)" stroke-width="1.5" stroke-linejoin="round"/>
+              <path d="M153 63 q10 -9 10 -20 q-11 2 -15 13 z" fill="var(--accent-soft, rgba(0,122,255,0.11))" stroke="var(--ink-2, #7a7264)" stroke-width="1.5" stroke-linejoin="round"/>
+              <path d="M143 49 q7 -11 4 -22 q-9 5 -11 16 z" fill="var(--accent-soft, rgba(0,122,255,0.11))" stroke="var(--ink-2, #7a7264)" stroke-width="1.5" stroke-linejoin="round"/>
+              <!-- 底部缎带结（两枝收束处） -->
+              <path d="M94 126 q6 -4 12 0 q-6 5 -12 0 z" fill="var(--accent, #b98a4a)" opacity="0.8"/>
+              <path d="M100 127 l-4 10 l5 -3 l5 3 l-4 -10 z" fill="var(--accent, #b98a4a)" opacity="0.55"/>
+              <!-- 中央摊开的书 -->
+              <path d="M100 108 q-16 -10 -34 -6 l-1 -32 q18 -4 35 6 q17 -10 35 -6 l-1 32 q-18 -4 -34 6 z"
+                    fill="var(--bg-elevated, #fffdf8)" stroke="var(--ink-2, #7a7264)" stroke-width="2.2" stroke-linejoin="round"/>
+              <path d="M100 78 l0 30" stroke="var(--ink-2, #7a7264)" stroke-width="1.6" opacity="0.55"/>
+              <path d="M72 82 q11 -3 20 2 M72 91 q11 -3 20 2 M108 82 q11 -3 20 2 M108 91 q11 -3 20 2"
+                    stroke="var(--ink-3, #a89f8d)" stroke-width="1.4" stroke-linecap="round" fill="none" opacity="0.55"/>
+              <!-- 书签缎带从书页间垂落 -->
+              <path d="M114 76 l0 22 l3.5 -3.5 l3.5 4 l0 -22 z" fill="var(--accent, #b98a4a)" opacity="0.7"
+                    stroke="var(--ink-2, #7a7264)" stroke-width="0.8" stroke-linejoin="round"/>
+              <!-- 顶部三颗完成星点（追更清零的闪烁时刻） -->
+              <circle cx="100" cy="30" r="2.4" fill="var(--accent, #b98a4a)" opacity="0.7"/>
+              <circle cx="82" cy="38" r="1.6" fill="var(--ink-3, #a89f8d)" opacity="0.5"/>
+              <circle cx="118" cy="38" r="1.6" fill="var(--ink-3, #a89f8d)" opacity="0.5"/>
               <!-- 桌面线 -->
-              <path d="M30 132 q60 8 120 0" stroke="var(--ink-3, #a89f8d)" stroke-width="2" stroke-linecap="round" fill="none" opacity="0.5"/>
+              <path d="M40 148 q60 8 120 0" stroke="var(--ink-3, #a89f8d)" stroke-width="2" stroke-linecap="round" fill="none" opacity="0.45"/>
             </svg>
           </div>
           <h2 class="empty-title">追的漫画都看完啦</h2>
@@ -501,14 +513,14 @@ export async function renderUpdatesView(container, actions, { skipFetch = false 
       const nextTab = actBtn.getAttribute('data-tab') === 'history' ? 'history' : 'updates';
       if (nextTab !== activeSubTab) {
         activeSubTab = nextTab;
-        bridge.haptic('light');
+        haptic('light');
         await renderUpdatesView(container, actions, { skipFetch: true });
       }
       return;
     } else if (act === 'history-resume') {
       const bookId = actBtn.getAttribute('data-book-id');
       if (!bookId) return;
-      bridge.haptic('light');
+      haptic('light');
       if (actions && typeof actions.openReader === 'function') {
         actions.openReader({ bookId });
       } else {
@@ -522,7 +534,7 @@ export async function renderUpdatesView(container, actions, { skipFetch = false 
       navigate('discover');
     } else if (act === 'find-alternative') {
       const title = actBtn.getAttribute('data-title') || '';
-      bridge.haptic('light');
+      haptic('light');
       jumpToAlternativeSearch(title);
     } else if (act === 'dismiss-health-audit') {
       healthAuditReport = null;
@@ -532,7 +544,7 @@ export async function renderUpdatesView(container, actions, { skipFetch = false 
       renderUpdatesView(container, actions, { skipFetch: true });
       try {
         const report = await runSourceHealthAudit();
-        bridge.haptic('light');
+        haptic('light');
         const problemCount = report.challengeCount + report.faultCount;
         showToast(
           problemCount > 0
@@ -563,7 +575,7 @@ export async function renderUpdatesView(container, actions, { skipFetch = false 
         const res = await api.checkUpdates();
         if (Array.isArray(res?.groups)) store.updates = res.groups;
         else await refreshUpdatesData();
-        bridge.haptic('light');
+        haptic('light');
         showToast('追更检查完成', 'success');
       } finally {
         isChecking = false;

@@ -231,7 +231,24 @@ function renderDownloadsListHtml(tasks, filter = activeDownloadFilter) {
     const st = downloadStatusInfo(t.status);
     const total = Number(t.total_pages) || 0;
     const done = Number(t.completed_pages ?? t.downloaded_pages) || 0;
-    const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : (t.status === 'completed' ? 100 : 0);
+    // v8.0 U13d 冷启动首帧防 0% 闪烁：
+    // 进度在渲染首帧就按「当时真实值」同步写入 stroke-dashoffset/aria-valuenow——
+    // total_pages 尚未就位时退化使用后端直给的 progress 比例/百分比字段，
+    // 绝不出现「先渲染 0% 再在下一帧跳到真实进度」的冷启动闪烁。
+    let pct;
+    if (total > 0) {
+      pct = Math.min(100, Math.round((done / total) * 100));
+    } else if (t.status === 'completed' || t.status === 'done') {
+      pct = 100;
+    } else {
+      const rawProgress = Number(t.progress ?? t.percent ?? t.pct);
+      if (Number.isFinite(rawProgress) && rawProgress > 0) {
+        // 兼容 0–1 比例与 0–100 百分比两种后端表达
+        pct = rawProgress <= 1 ? Math.round(rawProgress * 100) : Math.min(100, Math.round(rawProgress));
+      } else {
+        pct = 0;
+      }
+    }
     const isPaused = t.status === 'paused';
     const isFailed = t.status === 'failed' || t.status === 'error';
     const isDone = t.status === 'completed' || t.status === 'done' || t.status === 'cancelled';
@@ -299,7 +316,7 @@ function bindDownloadProBar(barHost) {
       const next = normalizeDownloadFilter(btn.dataset.dlFilter);
       if (next === activeDownloadFilter) return;
       activeDownloadFilter = next;
-      bridge.haptic('light');
+      haptic('light');
       updateDownloadsInSettings(store.downloads);
     });
   });
@@ -314,7 +331,7 @@ function bindDownloadProBar(barHost) {
       if (result.total === 0) {
         showToast('当前没有失败的下载任务', 'info', 1600);
       } else if (result.failed === 0) {
-        bridge.haptic('success');
+        haptic('success');
         showToast(`已重新排队 ${result.succeeded} 项失败任务`, 'success', 1800);
       } else {
         showToast(`已重试 ${result.succeeded}/${result.total} 项失败任务`, 'info', 2000);
@@ -336,7 +353,7 @@ function bindDownloadProBar(barHost) {
       if (result.total === 0) {
         showToast('当前没有可清理的已完成记录', 'info', 1600);
       } else if (result.failed === 0) {
-        bridge.haptic('success');
+        haptic('success');
         showToast(`已清理 ${result.succeeded} 条已完成记录`, 'success', 1800);
       } else {
         showToast(`已清理 ${result.succeeded}/${result.total} 条已完成记录`, 'info', 2000);
@@ -806,7 +823,7 @@ export async function renderSettingsView(container, actions) {
         </section>
 
         <!-- 6. 系统健康与局域网访问 -->
-        <section class="settings-group">
+        <section class="settings-group" data-search-keywords="系统健康 局域网 LAN 回环 127.0.0.1 Token 无线传书 访问地址">
           <div class="settings-group-head">
             <div>
               <h2 class="settings-group-title">系统健康与局域网连接</h2>
@@ -819,7 +836,7 @@ export async function renderSettingsView(container, actions) {
           <div class="health-kv">
             <div class="health-cell"><div class="health-k">引擎版本</div><div class="health-v">${esc(health.version || 'yejian v6')}</div></div>
             <div class="health-cell"><div class="health-k">当前访问地址</div><div class="health-v">${esc(window.location.origin)}</div></div>
-            <div class="health-cell"><div class="health-k">局域网模式</div><div class="health-v">${health.lan_mode ? '已开启（带 Token 鉴权）' : '仅本机回环 (127.0.0.1)'}</div></div>
+            <div class="health-cell"><div class="health-k">局域网模式</div><div class="health-v">${health.lan_mode ? '已开启（带 Token 鉴权）' : '仅当前设备可用'}</div></div>
             <div class="health-cell"><div class="health-k">数据目录</div><div class="health-v">${esc(health.data_dir || '本地默认目录')}</div></div>
             <div class="health-cell"><div class="health-k">藏书 / 扩展源</div><div class="health-v">${formatNumber(health.book_count ?? store.books.length)} 册 · ${formatNumber(health.source_count ?? store.sources.length)} 个源</div></div>
             <div class="health-cell"><div class="health-k">AI 翻译引擎</div><div class="health-v">${health.translator_ready ? '已就绪' : '待配置 API Key'}</div></div>
@@ -854,7 +871,7 @@ export async function renderSettingsView(container, actions) {
       await crossfadeTheme(async () => {
         await updateAppSettings({ theme: themeId });
       }, targetColor);
-      bridge.haptic('light');
+      haptic('light');
       container.querySelectorAll('[data-set-theme]').forEach((b) => {
         const active = b.dataset.setTheme === themeId;
         b.classList.toggle('active', active);
@@ -865,12 +882,12 @@ export async function renderSettingsView(container, actions) {
 
   container.querySelector('#set-night-override')?.addEventListener('change', async (e) => {
     await updateAppSettings({ night_override: e.target.checked });
-    bridge.haptic('light');
+    haptic('light');
   });
 
   container.querySelector('#set-incognito-toggle')?.addEventListener('change', async (e) => {
     const next = await setGlobalIncognito(e.target.checked);
-    bridge.haptic('light');
+    haptic('light');
     showToast(next ? '已开启全局无痕阅读模式' : '已关闭全局无痕阅读模式', 'info', 1800);
   });
 
@@ -973,7 +990,7 @@ export async function renderSettingsView(container, actions) {
   container.querySelectorAll('#tr-style-preset-group [data-style-preset]').forEach((btn) => {
     btn.addEventListener('click', () => {
       setStylePresetUi(btn.dataset.stylePreset);
-      bridge.haptic('light');
+      haptic('light');
     });
   });
 
@@ -985,7 +1002,7 @@ export async function renderSettingsView(container, actions) {
       container.querySelector('#tr-base-url').value = tpl.base_url;
       container.querySelector('#tr-model').value = tpl.model;
       container.querySelector('#tr-enabled').checked = true;
-      bridge.haptic('light');
+      haptic('light');
       showToast(`已填入「${tpl.label}」模板`, 'info');
     });
   });
@@ -1013,7 +1030,7 @@ export async function renderSettingsView(container, actions) {
     const payload = collectTranslateForm();
     const saved = await api.putTranslateConfig(payload);
     if (saved && typeof saved === 'object') store.translateConfig = saved;
-    bridge.haptic('success');
+    haptic('success');
     showToast('AI 翻译配置已保存', 'success');
     renderSettingsView(container, actions);
   });
@@ -1087,7 +1104,7 @@ export async function renderSettingsView(container, actions) {
     btn.disabled = true;
     try {
       const res = await api.cleanCache();
-      bridge.haptic('success');
+      haptic('success');
       showToast(`已释放 ${formatBytes(res?.freed_bytes || 0)}（清理 ${res?.cleaned_items || 0} 项临时缓存）`, 'success');
       const [freshStorage, freshHealth] = await Promise.all([
         api.getStorageBreakdown({ silent: true }).catch(() => null),
@@ -1139,10 +1156,10 @@ export async function renderSettingsView(container, actions) {
         });
       }
       if (shareErrorMsg) {
-        bridge.haptic('warning');
+        haptic('warning');
         showToast(`备份已导出，但系统分享失败：${shareErrorMsg}`, 'error', 4200);
       } else {
-        bridge.haptic('success');
+        haptic('success');
         showToast(`已导出备份：${fileName}`, 'success');
       }
     } finally {
@@ -1166,7 +1183,7 @@ export async function renderSettingsView(container, actions) {
     if (anilistToken) payload.anilist.access_token = anilistToken;
     if (kitsuToken) payload.kitsu.access_token = kitsuToken;
     await api.putTrackers(payload);
-    bridge.haptic('success');
+    haptic('success');
     showToast('进度追踪配置已保存', 'success');
     renderSettingsView(container, actions);
   });
@@ -1308,7 +1325,7 @@ function openBackupRestoreModal(actions, initialPath = '') {
         try {
           await api.restoreBackup(restoreTarget);
           close();
-          bridge.haptic('success');
+          haptic('success');
           showToast('备份已无损恢复，正在刷新书库…', 'success');
           actions?.refreshCurrentView?.();
         } catch {

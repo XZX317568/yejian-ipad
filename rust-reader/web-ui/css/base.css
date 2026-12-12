@@ -16,7 +16,10 @@ body {
   width: 100%;
   max-width: 100%;
   min-height: 100%;
+  /* v8.0 架构修复：hidden 会把 body 变成滚动容器，position:sticky 永远失效。
+     clip 不产生滚动容器，同样抑制横向溢出——继续阅读 Hero 吸顶依赖于此。 */
   overflow-x: hidden;
+  overflow-x: clip;
   background: var(--bg);
   color: var(--ink);
   font-family: var(--font-sans);
@@ -774,7 +777,8 @@ img {
 @media (max-width: 600px) {
   .modal-backdrop.is-sheet .modal-panel {
     width: 100%;
-    height: min(86vh, 760px);
+    height: auto;
+    max-height: min(90vh, 820px);
     border-radius: var(--r-xl) var(--r-xl) 0 0;
     animation: slideUp var(--t-sheet) var(--ease-sheet);
   }

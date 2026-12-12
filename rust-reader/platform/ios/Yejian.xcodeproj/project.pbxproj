@@ -14,6 +14,7 @@
 		AA0000000000000000000106 /* MainViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000209 /* MainViewController.swift */; };
 		AA0000000000000000000107 /* NativeBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000020A /* NativeBridge.swift */; };
 		AA0000000000000000000108 /* WebKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = AA000000000000000000020B /* WebKit.framework */; };
+		AA0000000000000000000109 /* HapticBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000020C /* HapticBridge.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -36,6 +37,7 @@
 		AA0000000000000000000208 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		AA0000000000000000000209 /* MainViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainViewController.swift; sourceTree = "<group>"; };
 		AA000000000000000000020A /* NativeBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeBridge.swift; sourceTree = "<group>"; };
+		AA000000000000000000020C /* HapticBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HapticBridge.swift; sourceTree = "<group>"; };
 		AA000000000000000000020B /* WebKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WebKit.framework; path = System/Library/Frameworks/WebKit.framework; sourceTree = SDKROOT; };
 /* End PBXFileReference section */
 
@@ -68,6 +70,7 @@
 				AA0000000000000000000208 /* AppDelegate.swift */,
 				AA0000000000000000000209 /* MainViewController.swift */,
 				AA000000000000000000020A /* NativeBridge.swift */,
+				AA000000000000000000020C /* HapticBridge.swift */,
 				AA0000000000000000000203 /* Info.plist */,
 				AA0000000000000000000205 /* Assets.xcassets */,
 			);
@@ -218,6 +221,7 @@
 				AA0000000000000000000105 /* AppDelegate.swift in Sources */,
 				AA0000000000000000000106 /* MainViewController.swift in Sources */,
 				AA0000000000000000000107 /* NativeBridge.swift in Sources */,
+				AA0000000000000000000109 /* HapticBridge.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

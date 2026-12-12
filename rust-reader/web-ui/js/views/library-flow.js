@@ -13,8 +13,10 @@ import {
 } from '../state.js';
 import {
   prefersReducedMotion,
+  haptic,
   staggerIn,
 } from '../motion.js';
+import { hydrateCoverFitAdaptive } from '../cover-fit.js';
 
 export const SERIES_MODE_STORAGE_KEY = 'yejian_library_series_mode_v1';
 export const READING_FLOW_STORAGE_KEY = 'yejian_reading_flow_v1';
@@ -44,6 +46,62 @@ export function setSeriesGroupingEnabled(enabled) {
 
 const ARCHIVE_EXT_RE = /\.(cbz|cbr|cbt|cb7|zip|rar|tar|7z|pdf)$/i;
 
+/* ── v8.0 P0-2 · 卷号词表扩展 ──
+   单位字符表补入日文「巻」（U+5DFB，与中文「卷」U+5377 不同字）——日版漫画最常见卷号格式；
+   数字组在阿拉伯+全角数字之外，补入中文数字（第一卷/第九十九卷）与上/中/下卷。 */
+const CN_NUM_UNIT_CHARS = '一二三四五六七八九十百千两';
+const CN_NUM_UNIT_RE = new RegExp(`[${CN_NUM_UNIT_CHARS}]`);
+
+/** 中文数字 → 数值（支持 一~九千九百九十九，覆盖 第一卷~第九十九卷 绰绰有余） */
+export function parseChineseNumber(text) {
+  const s = String(text || '').trim();
+  if (!s) return NaN;
+  const digitMap = { 零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+  const unitMap = { 十: 10, 百: 100, 千: 1000 };
+  let total = 0;
+  let section = 0;
+  let hasUnit = false;
+  let hasDigit = false;
+  for (const ch of s) {
+    if (ch in digitMap) {
+      section = section * 10 + digitMap[ch];
+      hasDigit = true;
+    } else if (ch in unitMap) {
+      const unit = unitMap[ch];
+      if (section === 0) section = 1; // 「十五/百/千」开头的隐式一
+      section *= unit;
+      total += section;
+      section = 0;
+      hasUnit = true;
+    } else {
+      return NaN;
+    }
+  }
+  if (!hasDigit && !hasUnit) return NaN;
+  return total + section;
+}
+
+/** 全角数字串 → 半角数值；半角原样解析。 */
+function parseLooseNumber(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return NaN;
+  const half = s.replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0));
+  const n = Number.parseFloat(half);
+  return Number.isFinite(n) ? n : NaN;
+}
+
+/** 统一数字提取：优先阿拉伯/全角数字，退化中文数字。 */
+function parseVolumeNumber(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return NaN;
+  if (/^[0-9０-９]+(?:[.．][0-9０-９]+)?$/.test(s)) return parseLooseNumber(s.replace('．', '.'));
+  if (CN_NUM_UNIT_RE.test(s)) return parseChineseNumber(s);
+  return NaN;
+}
+
+const VOL_NUM_CLASS = `0-9０-９${CN_NUM_UNIT_CHARS}`;
+const VOL_NUM_RE_SRC = `[${VOL_NUM_CLASS}]+(?:[.．][0-9０-９]+)?`;
+
 const VOLUME_PATTERNS = [
   // Vol.1 / Vol 01 / Volume 12 / v01
   {
@@ -55,16 +113,27 @@ const VOLUME_PATTERNS = [
     re: /(?:[\s\-_·~（(\[【]+)(?:ch(?:apter)?\.?|ep(?:isode)?\.?)\s*0*(\d+(?:\.\d+)?)\s*[）)\]】]*$/i,
     format: (n) => `第 ${n} 话`,
   },
-  // 第01卷 / 第 1 话 / 第12册 / 第3集
+  // 第01卷 / 第 1 话 / 第12册 / 第3集 / 第1巻 / 第１巻 / 第一卷 / 第九十九巻 / 第 十 话
   {
-    re: /(?:[\s\-_·~（(\[【]*)第\s*0*(\d+(?:\.\d+)?)\s*([卷话話集册冊回部篇期])\s*[）)\]】]*$/i,
+    re: new RegExp(`(?:[\\s\\-_·~（(\\[【]*)第\\s*(${VOL_NUM_RE_SRC})\\s*([巻卷话話集册冊回部篇期])\\s*[）)\\]】]*$`, 'iu'),
     format: (n, unit) => `第 ${n} ${unit || '卷'}`,
   },
-  // 卷1 / 卷 02 / 话3 / 册4
+  // 上卷 / 中卷 / 下卷 / 上巻（排序键 1/2/3）
   {
-    re: /(?:[\s\-_·~（(\[【]+)([卷话話集册冊])\s*0*(\d+(?:\.\d+)?)\s*[）)\]】]*$/i,
+    re: /(?:[\s\-_·~（(\[【]+)([上中下])\s*[巻卷]\s*[）)\]】]*$/u,
+    format: (pos) => ({ 上: '上卷', 中: '中卷', 下: '下卷' }[pos] || `${pos}卷`),
+    positional: { 上: 1, 中: 2, 下: 3 },
+  },
+  // 卷1 / 卷 02 / 话3 / 册4 / 巻5（含全角/中文数字）
+  {
+    re: new RegExp(`(?:[\\s\\-_·~（(\\[【]+)([巻卷话話集册冊])\\s*(${VOL_NUM_RE_SRC})\\s*[）)\\]】]*$`, 'iu'),
     format: (unit, n) => `第 ${n} ${unit || '卷'}`,
     swapped: true,
+  },
+  // 末尾「N卷 / N巻」裸格式（如 "ルナの海 4巻"）
+  {
+    re: new RegExp(`(?:[\\s\\-_·~（(\\[【]+)(${VOL_NUM_RE_SRC})\\s*[巻卷]\\s*[）)\\]】]*$`, 'iu'),
+    format: (n) => `第 ${n} 卷`,
   },
   // #1 / #012
   {
@@ -99,9 +168,19 @@ export function parseSeriesTitle(rawTitle) {
   for (const rule of VOLUME_PATTERNS) {
     const m = cleaned.match(rule.re);
     if (!m) continue;
-    const rawNum = rule.swapped ? m[2] : m[1];
-    const num = Number.parseFloat(rawNum);
-    if (!Number.isFinite(num)) continue;
+
+    let num;
+    let rawNum;
+    if (rule.positional) {
+      // 上/中/下卷：排序键用固定序号 1/2/3
+      rawNum = m[1];
+      num = rule.positional[rawNum];
+    } else {
+      rawNum = rule.swapped ? m[2] : m[1];
+      // 阿拉伯/全角数字直读（保留 0* 前导零语义），中文数字走 parseVolumeNumber
+      num = parseVolumeNumber(rawNum);
+    }
+    if (!Number.isFinite(num) || num < 0) continue; // 序章「第0卷」真实存在，不拦截
 
     const base = cleanSeriesBase(cleaned.slice(0, m.index));
     // 防止把 "1984" 或过短单字符误切为系列
@@ -110,9 +189,11 @@ export function parseSeriesTitle(rawTitle) {
     const key = normalizeSeriesKey(base);
     if (!key) continue;
 
-    const label = rule.swapped
-      ? rule.format(m[1], rawNum)
-      : rule.format(rawNum, m[2]);
+    // 展示标签统一数字化（中文数字/全角 → 半角阿拉伯）：第 二十 卷 → 第 20 卷
+    const digitText = rule.positional ? rawNum : (Number.isInteger(num) ? String(num) : String(num));
+    const label = rule.positional
+      ? rule.format(rawNum)
+      : (rule.swapped ? rule.format(m[1], digitText) : rule.format(digitText, m[2]));
 
     return {
       seriesName: base,
@@ -286,7 +367,7 @@ export function openSeriesModal(series, { onReadBook, onOpenDetail } = {}) {
         <div class="series-modal-summary">
           <div class="series-modal-stats">
             <span class="badge badge-neutral">共 ${series.volumeCount} 卷</span>
-            <span class="series-modal-stat-text">已读完 ${series.completedCount} / ${series.volumeCount} 卷 · 整体 ${series.progressPercent}%</span>
+            <span class="series-modal-stat-text">已读完 <span class="series-done-count ${series.completedCount > 0 ? 'is-some' : 'is-zero'}">${series.completedCount}</span> / ${series.volumeCount} 卷 · 整体 ${series.progressPercent}%</span>
           </div>
           <div class="series-modal-progress">
             <div class="series-modal-progress-fill" style="width:${series.progressPercent}%"></div>
@@ -307,6 +388,8 @@ export function openSeriesModal(series, { onReadBook, onOpenDetail } = {}) {
       <button type="button" class="btn btn-secondary" data-modal-close>关闭</button>
     `,
     onMount: (panel, close) => {
+      // v8.0 · P0-4：卷册缩略图同享异形封面双层适配（44px 下书脊文字不再硬裁归零）
+      hydrateCoverFitAdaptive(panel);
       // v7.5 · U8：各卷封面以弧线扇形错峰入场（rotate + translate 纯 2D，40ms stagger）
       if (!prefersReducedMotion()) {
         const thumbs = Array.from(panel.querySelectorAll('.series-vol-thumb')).slice(0, 14);
@@ -337,7 +420,7 @@ export function openSeriesModal(series, { onReadBook, onOpenDetail } = {}) {
           const bookId = readBtn.getAttribute('data-series-read');
           const book = series.books.find((b) => b.id === bookId);
           close();
-          bridge.haptic('light');
+          haptic('light');
           if (typeof onReadBook === 'function') onReadBook(bookId, book);
           return;
         }
@@ -593,7 +676,7 @@ export function openReadingFlowModal({ onGoalChanged } = {}) {
         const min = Number(btn.getAttribute('data-flow-goal'));
         if (!DAILY_GOAL_OPTIONS.includes(min)) return;
         saveReadingFlowGoal(min);
-        bridge.haptic('light');
+        haptic('light');
         root.innerHTML = buildReadingFlowBodyHtml(getReadingFlowSummary());
         showToast(`每日阅读目标已调整为 ${min} 分钟`, 'success');
         if (typeof onGoalChanged === 'function') onGoalChanged(min);

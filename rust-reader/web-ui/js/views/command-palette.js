@@ -9,6 +9,7 @@
 import { store, navigate, updateAppSettings, setGlobalIncognito, showToast } from '../state.js';
 import { bridge } from '../bridge.js';
 import { iconHtml } from '../icons.js';
+import { haptic } from '../motion.js';
 
 const VAULT_STORAGE_KEY = 'yejian_vault_ids_v1';
 const PALETTE_OVERLAY_ID = 'cmd-palette-overlay';
@@ -168,7 +169,7 @@ function buildSystemCommands() {
     run: async () => {
       const next = !Boolean(store.appSettings?.night_override);
       await updateAppSettings({ night_override: next });
-      bridge.haptic('light');
+      haptic('light');
       showToast(next ? '已开启临时夜读' : '已退出临时夜读', 'info', 1800);
     },
   };
@@ -182,7 +183,7 @@ function buildSystemCommands() {
     icon: cmd.icon,
     badge: store.route === cmd.route ? '当前' : '',
     run: () => {
-      bridge.haptic('light');
+      haptic('light');
       navigate(cmd.route);
     },
   }));
@@ -197,7 +198,7 @@ function buildSystemCommands() {
     badge: currentTheme === cmd.theme ? '使用中' : '',
     run: async () => {
       await updateAppSettings({ theme: cmd.theme });
-      bridge.haptic('light');
+      haptic('light');
       showToast(`已切换至${cmd.title.replace('切换主题：', '')}`, 'info', 1800);
     },
   }));
@@ -214,7 +215,7 @@ function buildSystemCommands() {
     run: async () => {
       const next = !Boolean(store.incognito);
       await setGlobalIncognito(next);
-      bridge.haptic('light');
+      haptic('light');
       showToast(next ? '已开启全局无痕阅读' : '已退出全局无痕阅读', 'info', 1800);
     },
   };
@@ -259,7 +260,7 @@ function buildBookItems(query) {
         badge: '直达',
         _score: score,
         run: () => {
-          bridge.haptic('light');
+          haptic('light');
           navigate('detail', { bookId: book.id });
         },
       });
@@ -517,7 +518,7 @@ export function openCommandPalette() {
   currentItems = queryItems('');
   renderList();
 
-  bridge.haptic('light');
+  haptic('light');
   requestAnimationFrame(() => {
     if (inputEl) inputEl.focus();
   });

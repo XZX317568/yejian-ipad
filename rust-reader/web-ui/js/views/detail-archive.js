@@ -202,7 +202,7 @@ export function mountPersonalArchiveCard(host, { bookId, onToast } = {}) {
       const nextStatus = state.status === item.id ? '' : item.id;
       state = saveBookArchive(key, { status: nextStatus });
       syncStatusUi();
-      bridge.haptic('light');
+      haptic('light');
       showHint(nextStatus ? `状态：${item.label}` : '已清除状态', 'saved');
     });
     statusButtons.set(item.id, btn);

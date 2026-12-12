@@ -9,6 +9,7 @@
 import { bridge } from '../bridge.js';
 import { iconHtml } from '../icons.js';
 import { openModal, showToast, esc } from '../state.js';
+import { haptic } from '../motion.js';
 
 const VAULT_IDS_KEY = 'yejian_vault_ids_v1';
 const VAULT_PIN_HASH_KEY = 'yejian_vault_pin_hash_v1';
@@ -294,7 +295,7 @@ export function openVaultPinModal({ mode = 'unlock', onSuccess } = {}) {
       function triggerError(msg) {
         buffer = '';
         renderState(msg);
-        bridge.haptic('light');
+        haptic('light');
         if (dotsWrap) {
           dotsWrap.classList.remove('is-shake');
           void dotsWrap.offsetWidth;
@@ -313,7 +314,7 @@ export function openVaultPinModal({ mode = 'unlock', onSuccess } = {}) {
             }
             vaultUnlocked = true;
             vaultViewActive = true;
-            bridge.haptic('light');
+            haptic('light');
             cleanupAndClose();
             showToast('私密书房已解锁', 'success');
             if (typeof onSuccess === 'function') onSuccess();
@@ -353,7 +354,7 @@ export function openVaultPinModal({ mode = 'unlock', onSuccess } = {}) {
             if (resolvedMode === 'setup') {
               vaultViewActive = true;
             }
-            bridge.haptic('light');
+            haptic('light');
             cleanupAndClose();
             showToast(resolvedMode === 'change' ? 'PIN 码已更新' : '私密书房 PIN 已设置', 'success');
             if (typeof onSuccess === 'function') onSuccess();
@@ -367,7 +368,7 @@ export function openVaultPinModal({ mode = 'unlock', onSuccess } = {}) {
         if (busy || buffer.length >= PIN_LENGTH) return;
         buffer += digit;
         renderState('');
-        bridge.haptic('light');
+        haptic('light');
         if (buffer.length === PIN_LENGTH) {
           const pin = buffer;
           setTimeout(() => {

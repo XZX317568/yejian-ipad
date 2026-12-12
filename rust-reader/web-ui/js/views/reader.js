@@ -20,6 +20,7 @@ import {
   esc,
   formatRelativeTime,
   navigate,
+  isDarkReading,
 } from '../state.js';
 import {
   prefersReducedMotion,
@@ -481,12 +482,12 @@ export async function openReader(opts = {}, actions = {}) {
     onStateChange: (state) => {
       syncAutoReadUi(session, root);
       if (state.reason === 'reached_bottom') {
-        bridge.haptic('light');
+        haptic('light');
         showToast('已滚到本话底部，自动阅读已暂停', 'info', 1800);
       } else if (state.reason === 'reached_end') {
         showToast('已读到末页，自动阅读已暂停', 'info', 1800);
       } else if (state.reason === 'sleep_timer') {
-        bridge.haptic('light');
+        haptic('light');
         showToast('睡前定时已到，自动阅读已静默暂停', 'info', 2200);
       } else if (state.reason === 'user') {
         showToast('已暂停自动阅读', 'info', 1200);
@@ -498,7 +499,7 @@ export async function openReader(opts = {}, actions = {}) {
   session.loupe = createLoupeController({
     getRoot: () => root,
     getStage: () => root.querySelector('#reader-stage'),
-    onHaptic: (kind) => bridge.haptic(kind),
+    onHaptic: (kind) => haptic(kind),
     onStateChange: ({ armed }) => {
       const btn = root.querySelector('#reader-loupe-btn');
       if (btn) {
@@ -518,7 +519,7 @@ export async function openReader(opts = {}, actions = {}) {
     isLoupeActive: () => Boolean(session.loupe?.isActive() || session.loupe?.isArmed()),
     isSelecting: () => Boolean(window.getSelection?.()?.toString?.().trim()),
     onChange: (val) => syncEdgeBrightnessBtn(root, val),
-    onHaptic: (kind) => bridge.haptic(kind),
+    onHaptic: (kind) => haptic(kind),
   });
   session.etaTracker.reset(session.currentPage);
   applyVisualPrefs(session, root);
@@ -642,8 +643,9 @@ function applyAmbientForImage(session, root, img) {
     stage.style.background = '';
     return;
   }
-  const theme = store.appSettings?.theme || 'white';
-  const oledClamp = Boolean(store.appSettings?.night_override) || theme === 'oled' || (session.enhance?.nightDim && session.enhance.nightDim !== 'off');
+  const theme = store.appSettings?.theme || 'warm_paper';
+  // v8.0 P0-1：统一暗色判定——'oled'/'oled_black'/夜读覆盖 全部命中（根治 OLED 白边开手电）
+  const oledClamp = isDarkReading(theme) || (session.enhance?.nightDim && session.enhance.nightDim !== 'off');
   const bg = sampleAmbientBackground(img, { oledClamp });
   if (bg) {
     stage.style.background = bg;
@@ -776,16 +778,16 @@ function mountReaderShell(session, root) {
   root.querySelector('[data-rd="spread-offset"]')?.addEventListener('click', async () => {
     if (!isDoubleSpreadActive(session.prefs)) return;
     const nextOffset = session.prefs.spread_offset ? 0 : 1;
-    bridge.haptic('light');
+    haptic('light');
     await savePrefPatch(session, root, { spread_offset: nextOffset }, { rerenderStage: true });
     showToast(nextOffset ? '跨页对齐：首页单页偏移' : '跨页对齐：标准双页配对', 'info', 1600);
   });
   root.querySelector('[data-rd="autoread"]')?.addEventListener('click', () => {
-    bridge.haptic('light');
+    haptic('light');
     session.autoRead?.toggle();
   });
   root.querySelector('[data-rd="loupe"]')?.addEventListener('click', () => {
-    bridge.haptic('light');
+    haptic('light');
     const armed = session.loupe?.toggle();
     if (armed) {
       showToast('放大镜已开启：在画面上滑动查看 2.2× 细节', 'info', 1800);
@@ -801,7 +803,7 @@ function mountReaderShell(session, root) {
     if (btn) {
       btn.innerHTML = `${iconHtml(store.appSettings.night_override ? 'sun' : 'moon', 'icon-sm')}<span id="reader-night-label">${store.appSettings.night_override ? '退夜读' : '夜读'}</span>`;
     }
-    bridge.haptic('light');
+    haptic('light');
   });
 
   root.querySelector('[data-rd="prev-page"]')?.addEventListener('click', () => stepPage(session, root, -1, { fromHudButton: true }));
@@ -1004,20 +1006,20 @@ function syncAutoReadUi(session, root) {
   bar?.addEventListener('pointerdown', (e) => e.stopPropagation());
   bar?.addEventListener('click', (e) => e.stopPropagation());
   bar?.querySelector('[data-ar="slower"]')?.addEventListener('click', () => {
-    bridge.haptic('light');
+    haptic('light');
     session.autoRead?.stepSpeed(-1);
   });
   bar?.querySelector('[data-ar="faster"]')?.addEventListener('click', () => {
-    bridge.haptic('light');
+    haptic('light');
     session.autoRead?.stepSpeed(1);
   });
   bar?.querySelector('[data-ar="sleep"]')?.addEventListener('click', () => {
-    bridge.haptic('light');
+    haptic('light');
     const mins = session.autoRead?.cycleSleepTimer() || 0;
     showToast(mins > 0 ? `自动阅读将在 ${mins} 分钟后静默停止` : '已关闭睡前定时', 'info', 1600);
   });
   bar?.querySelector('[data-ar="pause"]')?.addEventListener('click', () => {
-    bridge.haptic('light');
+    haptic('light');
     session.autoRead?.pause('manual');
   });
 }
@@ -1060,7 +1062,7 @@ async function saveCurrentPageImage(session, root) {
   try {
     if (imgUrl.startsWith('data:')) {
       triggerAnchorDownload(imgUrl, filename);
-      bridge.haptic('light');
+      haptic('light');
       showToast(`已保存 ${filename}`, 'success', 2000);
       return;
     }
@@ -1076,12 +1078,12 @@ async function saveCurrentPageImage(session, root) {
         try { URL.revokeObjectURL(objectUrl); } catch { /* ignore */ }
       }, 1500);
     }
-    bridge.haptic('light');
+    haptic('light');
     showToast(`已保存 ${filename}`, 'success', 2000);
   } catch {
     try {
       triggerAnchorDownload(imgUrl, filename, { openNewTab: true });
-      bridge.haptic('light');
+      haptic('light');
       showToast(`已尝试下载 ${filename}`, 'info', 2000);
     } catch {
       showToast('保存当前页原图失败，请稍后重试', 'error', 2200);
@@ -1158,14 +1160,14 @@ function updateNextChapterPrompt(session, root) {
   const nextBtn = slot.querySelector('#reader-next-chapter-btn');
   nextBtn?.addEventListener('click', (e) => {
     e.stopPropagation();
-    bridge.haptic('light');
+    haptic('light');
     switchChapter(session, 1);
   });
 
   const libBtn = slot.querySelector('#reader-end-library-btn');
   libBtn?.addEventListener('click', (e) => {
     e.stopPropagation();
-    bridge.haptic('light');
+    haptic('light');
     closeReader();
   });
 }
@@ -1191,7 +1193,7 @@ function showJumpBack(session, root, fromPage, targetPage = session.currentPage)
     const target = session.jumpBackPage;
     clearJumpBack(session, root);
     if (target !== null) {
-      bridge.haptic('light');
+      haptic('light');
       jumpToPage(session, root, target, { recordJumpBackFrom: null });
     }
   });
@@ -1385,14 +1387,14 @@ function renderPagedStage(session, root, stage, { transitionDir = 'none' } = {})
     e.stopPropagation();
     session.fullSpreadBypassPage = visiblePages[0];
     session.splitHalf = null;
-    bridge.haptic('light');
+    haptic('light');
     renderPagedStage(session, root, stage);
   });
   stage.querySelector('#reader-split-resume-btn')?.addEventListener('click', (e) => {
     e.stopPropagation();
     session.fullSpreadBypassPage = null;
     session.splitHalf = 'first';
-    bridge.haptic('light');
+    haptic('light');
     renderPagedStage(session, root, stage);
   });
 
@@ -1662,7 +1664,7 @@ function bindPagedGestures(session, root, stage) {
         clampPan();
         applyCanvasTransform(session, root, { animate: true });
       }
-      bridge.haptic('light');
+      haptic('light');
       return;
     }
 
@@ -1972,13 +1974,13 @@ function stepPage(session, root, delta, { fromAutoRead = false, fromHudButton = 
   // 竖屏/分屏宽跨页虚拟半页先在页内流转（first → second / second → first）
   if (session.splitHalf === 'first' && delta > 0) {
     session.splitHalf = 'second';
-    bridge.haptic('light');
+    haptic('light');
     renderPagedStage(session, root, stage, { transitionDir: 'next' });
     return true;
   }
   if (session.splitHalf === 'second' && delta < 0) {
     session.splitHalf = 'first';
-    bridge.haptic('light');
+    haptic('light');
     renderPagedStage(session, root, stage, { transitionDir: 'prev' });
     return true;
   }
@@ -1992,7 +1994,7 @@ function stepPage(session, root, delta, { fromAutoRead = false, fromHudButton = 
       switchChapter(session, -1);
       return true;
     } else {
-      bridge.haptic('light');
+      haptic('light');
       triggerEdgeBump(root, delta, session.prefs.direction === 'rtl');
       showToast('已是第一页', 'info', 1300);
       return false;
@@ -2005,7 +2007,7 @@ function stepPage(session, root, delta, { fromAutoRead = false, fromHudButton = 
       return true;
     } else {
       persistProgressNow(session, { completed: true });
-      bridge.haptic('light');
+      haptic('light');
       triggerEdgeBump(root, delta, session.prefs.direction === 'rtl');
       showCompletionCelebration(session, root);
       return false;
@@ -2017,7 +2019,7 @@ function stepPage(session, root, delta, { fromAutoRead = false, fromHudButton = 
   session.fullSpreadBypassPage = null;
   session.pageFraction = 0;
   session.etaTracker?.recordPageChange(session.currentPage);
-  bridge.haptic('light');
+  haptic('light');
   resetZoom(session, root);
   renderPagedStage(session, root, stage, { transitionDir: delta > 0 ? 'next' : 'prev' });
   return true;
@@ -2157,7 +2159,7 @@ function openSwitchSourceModal(session) {
               backupCandidates: nextBackups,
               startPage: 0,
             }, session.actions);
-            bridge.haptic('success');
+            haptic('success');
           } catch (err) {
             showToast(`换源失败：${err?.message || '请稍后再试'}`, 'error', 2400);
           }
@@ -2555,7 +2557,7 @@ function renderAaPopover(session, root) {
 
   pop?.querySelectorAll('#aa-gutter-seg [data-gutter]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      bridge.haptic('light');
+      haptic('light');
       commitProPrefs({ doublePageGutter: btn.dataset.gutter }, { rerenderStage: true });
     });
   });
@@ -2587,7 +2589,7 @@ function renderAaPopover(session, root) {
   pop?.querySelectorAll('#aa-optical-preset-seg [data-optical-preset]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const kind = btn.dataset.opticalPreset;
-      bridge.haptic('light');
+      haptic('light');
       if (kind === 'raw') {
         session.enhance = saveEnhanceState(DEFAULT_ENHANCE_STATE);
         commitProPrefs({ sharpen: 0 }, { rerenderStage: false });
@@ -2615,7 +2617,7 @@ function renderAaPopover(session, root) {
       session.tapZonePreset = saveTapZonePreset(btn.dataset.tapZone);
       renderAaPopover(session, root);
       showTapZonePreview(root, session.tapZonePreset, session.prefs.direction === 'rtl', 1600);
-      bridge.haptic('light');
+      haptic('light');
     });
   });
 
@@ -2938,7 +2940,7 @@ async function openBookmarksDrawer(session, root) {
         panel.querySelector('#bm-note').value = '';
         panel.querySelector('#bm-list-host').innerHTML = renderListHtml();
         bindRows();
-        bridge.haptic('success');
+        haptic('success');
         showToast('已收藏当前页书签', 'success');
         showBookmarkRibbon(session, root);
       });

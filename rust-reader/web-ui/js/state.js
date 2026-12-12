@@ -5,10 +5,26 @@
 import { api } from './api.js';
 import { iconHtml } from './icons.js';
 import { bridge } from './bridge.js';
-import { attachSheetDrag, enhanceSegmented } from './motion.js';
+import { attachSheetDrag, enhanceSegmented, haptic } from './motion.js';
 
 export const VALID_THEMES = ['pure_white', 'warm_paper', 'soft_gray', 'oled_black'];
 const UI_PREFS_STORAGE = 'yejian_v6_ui_prefs';
+
+/**
+ * v8.0 · 暗色/OLED 主题统一判定（根治 `theme === 'oled'` 漏判 'oled_black' 一类 bug）。
+ * 按项目真实主题枚举（VALID_THEMES）精确核实：
+ *   - 'oled_black' 是唯一的 OLED 枚举值；同时宽容历史/未来以 'oled' 开头的值。
+ *   - isOledTheme 只管主题名本身，不看临时夜读覆盖；
+ *   - isDarkReading 是「当前视觉为暗色」的合成判定（OLED 主题 或 临时夜读开启）。
+ */
+export function isOledTheme(theme) {
+  const t = String(theme ?? store.appSettings?.theme ?? '').trim().toLowerCase();
+  return t === 'oled_black' || t === 'oled' || t.startsWith('oled_') || t.startsWith('oled-');
+}
+
+export function isDarkReading(theme = store.appSettings?.theme) {
+  return isOledTheme(theme) || Boolean(store.appSettings?.night_override);
+}
 
 function loadLocalUi() {
   try {
@@ -208,9 +224,10 @@ export function showToast(message, type = 'info', durationMs = 2800) {
   root.appendChild(el);
 
   // v7.5 U5：成功反馈联动触感（iOS 原生桥存在时生效，其余环境静默）
-  if (type === 'success') {
+  // v8.0：错误 Toast 同样给 error 级触觉——失败必须能被「指尖」感知
+  if (type === 'success' || type === 'error') {
     try {
-      bridge.haptic('success');
+      haptic(type === 'error' ? 'error' : 'success');
     } catch {
       // 桥不可用时静默
     }

@@ -9,6 +9,7 @@ import { api } from '../api.js';
 import { bridge } from '../bridge.js';
 import { iconHtml } from '../icons.js';
 import { openModal, showToast, esc } from '../state.js';
+import { haptic } from '../motion.js';
 
 function normalizeCharacterList(res) {
   const raw = Array.isArray(res)
@@ -180,7 +181,7 @@ export async function openCharactersDrawer(
             locked: true,
           });
         }
-        bridge.haptic('light');
+        haptic('light');
         renderBody(panel, close);
       });
     });
@@ -205,7 +206,7 @@ export async function openCharactersDrawer(
       } else {
         characters.unshift(item);
       }
-      bridge.haptic('light');
+      haptic('light');
       renderBody(panel, close);
     });
 
@@ -265,7 +266,7 @@ export async function openCharactersDrawer(
           }))
           .filter((c) => c.name);
         await api.putCharacters(safeWorkId, cleaned);
-        bridge.haptic('success');
+        haptic('success');
         showToast(`已保存 ${cleaned.length} 位角色人设`, 'success');
         close();
         if (onChanged) onChanged(cleaned);

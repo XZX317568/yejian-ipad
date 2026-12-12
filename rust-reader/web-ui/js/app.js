@@ -14,7 +14,28 @@ import {
   staggerIn,
   enhanceSegmented,
   prefersReducedMotion,
+  haptic,
+  captureHeroCover,
+  playHeroCoverTransition,
+  getLastHeroKey,
+  clearHeroCover,
 } from './motion.js';
+
+/* v8.0 · 底层引擎样式层动态装配（modals.css 两档吸附 + motion.css 飞跃克隆/氛围漫射）
+   index.html 属于下一线程的业务接线范围，这里以运行时 link 注入确保引擎即刻生效，
+   幂等防重，静态服务无需任何服务端改动。 */
+function ensureEngineStylesheet(href, id) {
+  if (document.getElementById(id)) return;
+  try {
+    const link = document.createElement('link');
+    link.rel = 'stylesheet';
+    link.href = href;
+    link.id = id;
+    document.head.appendChild(link);
+  } catch { /* 样式注入失败绝不阻断应用 */ }
+}
+ensureEngineStylesheet('/css/motion.css', 'yejian-motion-css');
+ensureEngineStylesheet('/css/modals.css', 'yejian-modals-css');
 import {
   store,
   VALID_THEMES,
@@ -356,6 +377,138 @@ async function renderActiveView({ skipFetch = false } = {}) {
   } catch {
     // ignore
   }
+
+  // ── v8.0 · Hero 封面共享飞跃落位（快照由点击捕获/路由离场捕获写入，
+  //    900ms 内未消费自动过期；reduced-motion 下引擎内部静默放弃） ──
+  tryPlayHeroFlight(container);
+}
+
+/* ── v8.0 · Hero 封面共享飞跃的壳层钩子 ─────────────────────────────────
+   前向（书架 → 详情）：点击封面瞬间在捕获阶段记录源封面 rect+src+direction；
+   反向（详情 → 书架/其他视图）：路由变更通知在旧 DOM 卸载前同步执行，
+   此时捕获详情页主封面作为反向飞跃的源。
+   目标视图的播放统一在 renderActiveView 渲染完成后进行。
+   ─────────────────────────────────────────────────────────────────────── */
+
+/** 最近一次详情页 bookId（反向飞跃时用于在书库里定位目标卡片） */
+let lastDetailBookId = null;
+
+/** 路由通知同步钩子：旧 DOM 尚在，捕获「反向」飞跃源（或清理前向残留）。 */
+function captureHeroForRouteExit() {
+  try {
+    if (store.route === 'detail') {
+      // 正在「进入」详情：快照本应来自点击捕获；若缺失（键盘回车/程序化导航），
+      // 下一条规则兜底——从书库/追更里按 bookId 找卡片封面补拍一张
+      if (getLastHeroKey()) {
+        lastDetailBookId = store.routeParams?.bookId ? String(store.routeParams.bookId) : lastDetailBookId;
+        return;
+      }
+      const bookId = store.routeParams?.bookId ? String(store.routeParams.bookId) : null;
+      if (bookId) {
+        lastDetailBookId = bookId;
+        const viewRoot = document.getElementById('view-root');
+        const card = viewRoot?.querySelector(`[data-book-card="${cssEscapeSafe(bookId)}"]`);
+        const cover = card?.querySelector('.book-cover');
+        if (cover) captureHeroCover(bookId, cover, { direction: 'forward' });
+      }
+      return;
+    }
+    // 正在「离开」详情：捕获详情主封面作为反向飞跃源
+    if (lastDetailBookId) {
+      const viewRoot = document.getElementById('view-root');
+      const hero = viewRoot?.querySelector('.detail-hero-cover');
+      if (hero) {
+        captureHeroCover(lastDetailBookId, hero, { direction: 'back' });
+      }
+    }
+  } catch { /* 捕获失败静默降级为无飞跃 */ }
+}
+
+/** CSS.escape 兜底（旧 WKWebView 无 CSS.escape 时用宽松转义） */
+function cssEscapeSafe(value) {
+  try {
+    if (window.CSS && typeof window.CSS.escape === 'function') return window.CSS.escape(String(value));
+  } catch { /* ignore */ }
+  return String(value).replace(/[^a-zA-Z0-9_-]/g, '\\$&');
+}
+
+/** 飞跃播放后校验：引擎失败/放弃时把预先隐藏的真实封面还原（绝不残留 hidden）。 */
+function restoreHiddenCoverIfFlightAborted(cover) {
+  try {
+    if (cover instanceof HTMLElement && cover.classList.contains('hero-flight-target-hidden')) {
+      cover.classList.remove('hero-flight-target-hidden');
+      cover.style.visibility = '';
+    }
+  } catch { /* ignore */ }
+}
+
+/** 渲染完成后尝试播放共享飞跃（无任何过期匹配时静默跳过）。 */
+function tryPlayHeroFlight(container) {
+  try {
+    const key = getLastHeroKey();
+    if (!key) return;
+    if (store.route === 'detail') {
+      const bookId = store.routeParams?.bookId ? String(store.routeParams.bookId) : null;
+      if (!bookId || String(bookId) !== String(key)) return;
+      const target = container.querySelector('.detail-hero-cover');
+      if (!target) {
+        clearHeroCover();
+        return;
+      }
+      // 首帧渲染前先把真实封面藏起（playHeroCoverTransition 的失败兜底/成功收尾
+      // 都会还原可见性——快照过期时这里直接短路返回，封面保持可见）
+      target.classList.add('hero-flight-target-hidden');
+      target.style.visibility = 'hidden';
+      // 布局稳定需要一至两帧：双 rAF 后测量落位，仍在 900ms 有效期内
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          if (!playHeroCoverTransition(key, target)) restoreHiddenCoverIfFlightAborted(target);
+        });
+      });
+      return;
+    }
+    // 反向：回到书架（或其他列表视图）→ 用最后查看的 bookId 定位卡片
+    if (lastDetailBookId && String(lastDetailBookId) === String(key)) {
+      const targetCard = container.querySelector(`[data-book-card="${cssEscapeSafe(key)}"]`);
+      const cover = targetCard?.querySelector('.book-cover');
+      if (!cover) {
+        clearHeroCover();
+        return;
+      }
+      cover.classList.add('hero-flight-target-hidden');
+      cover.style.visibility = 'hidden';
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          if (!playHeroCoverTransition(key, cover)) restoreHiddenCoverIfFlightAborted(cover);
+        });
+      });
+    }
+  } catch { /* 播放失败静默降级 */ }
+}
+
+/** 捕获阶段点击钩子：前向飞跃的源记录（书架卡片/继续阅读大卡封面）。 */
+function bindHeroCapture() {
+  const viewRoot = document.getElementById('view-root');
+  if (!viewRoot) return;
+  viewRoot.addEventListener('click', (e) => {
+    try {
+      if (store.librarySelectionMode) return; // 多选模式的点击不触发导航飞跃
+      const target = e.target;
+      if (!(target instanceof Element)) return;
+      const card = target.closest('[data-book-card]');
+      const heroOpen = target.closest('[data-hero-open]');
+      const host = card || heroOpen;
+      if (!host) return;
+      // 按钮/菜单操作不视为「打开详情」的封面飞跃起点
+      if (target.closest('button') && !target.closest('[data-hero-open]')) {
+        if (!card || target.closest('.book-card-inline-menu')) return;
+      }
+      const bookId = host.getAttribute(card ? 'data-book-card' : 'data-hero-open');
+      if (!bookId) return;
+      const cover = host.querySelector('.book-cover');
+      if (cover) captureHeroCover(bookId, cover, { direction: 'forward' });
+    } catch { /* 捕获失败静默降级 */ }
+  }, true);
 }
 
 /**
@@ -382,7 +535,7 @@ async function importFiles(files) {
   }
 
   if (okCount > 0 && failedNames.length === 0) {
-    bridge.haptic('success');
+    haptic('success');
     showToast(`成功导入 ${okCount} 本漫画`, 'success');
   } else if (okCount > 0 && failedNames.length > 0) {
     showToast(`已导入 ${okCount} 本；${failedNames.length} 个文件跳过：${failedNames[0]}`, 'info', 4200);
@@ -405,7 +558,7 @@ async function importPaths(paths) {
   const okCount = Array.isArray(res?.imported) ? res.imported.length : 0;
   const failCount = Array.isArray(res?.failed) ? res.failed.length : 0;
   if (okCount > 0) {
-    bridge.haptic('success');
+    haptic('success');
     showToast(`成功导入 ${okCount} 本漫画${failCount ? `（${failCount} 项跳过）` : ''}`, 'success');
   } else if (failCount > 0) {
     showToast(`导入失败 ${failCount} 项，请检查文件格式`, 'error');
@@ -451,6 +604,18 @@ const actions = {
 function bindShellEvents() {
   initCommandPalette();
 
+  // v8.0 · 前向 Hero 封面捕获（点击书架/继续阅读封面的瞬间记录飞跃源）
+  bindHeroCapture();
+
+  // v8.0 · 分段胶囊切换触觉：document 级捕获委托一次绑定全局生效
+  // （液态 pill 自愈的 MutationObserver 不处理触觉，避免重复监听）
+  document.addEventListener('click', (e) => {
+    try {
+      const item = e.target instanceof Element ? e.target.closest('.segmented-item') : null;
+      if (item) haptic('selection');
+    } catch { /* 触觉失败静默 */ }
+  }, true);
+
   const onNavClick = (e) => {
     const cmdBtn = e.target.closest('[data-cmd-open]');
     if (cmdBtn) {
@@ -460,7 +625,7 @@ function bindShellEvents() {
     const btn = e.target.closest('[data-nav]');
     if (!btn) return;
     const target = btn.dataset.nav;
-    bridge.haptic('light');
+    haptic('light');
     if (target === store.route) {
       renderActiveView();
     } else {
@@ -473,13 +638,14 @@ function bindShellEvents() {
 
   document.getElementById('sidebar-night-toggle')?.addEventListener('click', async () => {
     await updateAppSettings({ night_override: !store.appSettings.night_override });
-    bridge.haptic('light');
+    haptic('light');
     renderNavigation();
   });
 
   // 订阅路由与主题变更
   store.subscribe((topic) => {
     if (topic === 'route') {
+      captureHeroForRouteExit();
       renderActiveView();
     } else if (topic === 'theme') {
       renderNavigation();

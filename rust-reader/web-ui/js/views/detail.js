@@ -19,6 +19,8 @@ import {
   formatRelativeTime,
 } from '../state.js';
 import { burstParticles, springTo, haptic } from '../motion.js';
+import { extractCoverAmbient, applyAmbientGlow } from '../ambient.js';
+import { hydrateCoverFitAdaptive } from '../cover-fit.js';
 import { mountPersonalArchiveCard } from './detail-archive.js';
 
 // 当前会话按 work_id 缓存 AI 防剧透前情提要，避免重复请求
@@ -225,7 +227,7 @@ function openRecapModal({ workId, workTitle }) {
       };
 
       regenBtn?.addEventListener('click', () => {
-        bridge.haptic('light');
+        haptic('light');
         loadRecap({ force: true });
       });
 
@@ -306,7 +308,9 @@ export async function renderDetailView(container, actions, bookId) {
   const chapterLink = detail.chapter_link || null;
   const pct = bookProgressPercent({ ...book, completed: readingState.completed || book.completed });
   const coverUrl = api.coverUrl(book.id, book.cover_url);
-  const tags = Array.isArray(book.tags) ? book.tags : [];
+  const tags = Array.isArray(book.tags)
+    ? [...new Set(book.tags.map((t) => String(t ?? '').trim()).filter(Boolean))]
+    : [];
   const sourceId = chapterLink?.metadata?.source_id || book.source_id || '';
   const workId = chapterLink?.metadata?.manga_id || book.id;
 
@@ -330,7 +334,6 @@ export async function renderDetailView(container, actions, bookId) {
       </div>
 
       <div class="detail-hero-card">
-        <div class="detail-hero-ambient" style="background-image:url('${esc(coverUrl)}')" aria-hidden="true"></div>
         <div class="detail-hero-inner">
           <div class="detail-cover-col">
             <div class="detail-cover-box">
@@ -469,7 +472,7 @@ export async function renderDetailView(container, actions, bookId) {
   const openGlossary = () => actions.openGlossaryDrawer(workId, book.title);
   const openCharacters = () => actions.openCharactersDrawer(workId, book.title);
   const openRecap = () => {
-    bridge.haptic('light');
+    haptic('light');
     openRecapModal({ workId, workTitle: book.title });
   };
   const openMigration = () => {
@@ -498,7 +501,7 @@ export async function renderDetailView(container, actions, bookId) {
 
   // 溢出菜单 action sheet：常用动作依次排列，「移入回收站」danger 红钉在最底部
   const openDetailOverflowMenu = () => {
-    bridge.haptic('light');
+    haptic('light');
     const items = [
       { act: 'migrate', icon: 'swap', label: '换源迁移' },
       { act: 'glossary', icon: 'glossary', label: '本书术语表' },
@@ -525,7 +528,7 @@ export async function renderDetailView(container, actions, bookId) {
         panel.querySelectorAll('[data-overflow-act]').forEach((btn) => {
           btn.addEventListener('click', () => {
             const act = btn.getAttribute('data-overflow-act');
-            bridge.haptic('light');
+            haptic('light');
             close();
             setTimeout(() => {
               if (act === 'migrate') openMigration();
@@ -566,7 +569,7 @@ export async function renderDetailView(container, actions, bookId) {
       const targetId = toggleUnread.getAttribute('data-chapter-toggle-unread');
       const toUnread = toggleUnread.getAttribute('data-next-unread') === '1';
       await api.patchBook(targetId, toUnread ? { mark_unread: true } : { mark_read: true });
-      bridge.haptic('light');
+      haptic('light');
       showToast(toUnread ? '已手动标为未读' : '已标为已读', 'success');
       renderDetailView(container, actions, bookId);
       return;
@@ -607,9 +610,10 @@ export async function renderDetailView(container, actions, bookId) {
           favBtn.style.transform = `scale(${v})`;
         });
         burstParticles(favBtn, { count: 10, shape: 'dot', spread: 34, duration: 560 });
-        haptic('light');
+        // v8.0：收藏心形爆破是明确的成功级情感节点，medium 才配得上粒子绽放
+        haptic('medium');
       } else {
-        bridge.haptic('light');
+        haptic('light');
       }
       // v7.6 · 乐观翻转 UI（图标/按压态即时跟手）；失败必须回滚并明示，绝不静默吞错
       const applyFavUi = (fav) => {
@@ -682,44 +686,20 @@ export async function renderDetailView(container, actions, bookId) {
     }
   };
 
-  // v7.0-A: 封面主色微光氛围（32x32 离屏采样，饱和度钳制 <=42%，绝不破坏 Apple Books 静谧）
-  const detailSection = container.querySelector('.detail-view');
+  // v8.0 · P0-3：详情页氛围漫射统一走 ambient.js 取色管线（亮度感知衰减）。
+  // 取代旧的 32x32 手工采样与整图 blur 漫射层——白封面/黑白封面在 OLED 下
+  // 强烈衰减成克制的暖纸金微光，绝不把卡片上 2/3 洗成灰雾。
+  const detailHeroCard = container.querySelector('.detail-hero-card');
   const coverImg = container.querySelector('.detail-cover-box img');
-  const extractCoverAccent = () => {
-    if (!detailSection || !coverImg || !coverImg.complete || coverImg.naturalWidth < 8) return;
-    try {
-      const c = document.createElement('canvas');
-      c.width = 32;
-      c.height = 32;
-      const ctx2d = c.getContext('2d', { willReadFrequently: true });
-      if (!ctx2d) return;
-      ctx2d.drawImage(coverImg, 0, 0, 32, 32);
-      const data = ctx2d.getImageData(0, 0, 32, 32).data;
-      let rSum = 0; let gSum = 0; let bSum = 0; let wSum = 0;
-      for (let i = 0; i < data.length; i += 4) {
-        const r = data[i]; const g = data[i + 1]; const b = data[i + 2];
-        const max = Math.max(r, g, b); const min = Math.min(r, g, b);
-        const sat = max === 0 ? 0 : (max - min) / max;
-        const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        if (lum < 25 || lum > 235) continue;
-        const weight = 0.25 + sat * 1.4;
-        rSum += r * weight; gSum += g * weight; bSum += b * weight; wSum += weight;
-      }
-      if (wSum > 0) {
-        // 混合中性暖灰抑制过高饱和度，保证克制耐看
-        const mix = (v) => Math.round(v * 0.68 + 128 * 0.32);
-        const rr = mix(rSum / wSum);
-        const gg = mix(gSum / wSum);
-        const bb = mix(bSum / wSum);
-        detailSection.style.setProperty('--detail-accent-rgb', `${rr}, ${gg}, ${bb}`);
-        detailSection.classList.add('has-cover-accent');
-      }
-    } catch {
-      // ignore tainted cross-origin cover
-    }
-  };
-  if (coverImg?.complete && coverImg.naturalWidth > 0) extractCoverAccent();
-  else coverImg?.addEventListener('load', extractCoverAccent, { once: true });
+  if (detailHeroCard && coverImg) {
+    extractCoverAmbient(coverImg).then((palette) => {
+      if (!detailHeroCard.isConnected) return;
+      applyAmbientGlow(detailHeroCard, palette);
+    }).catch(() => { /* 静默 */ });
+  }
+
+  // v8.0 · P0-4：异形宽高比封面双层适配（宽画集/窄书脊不再硬裁毁容）
+  hydrateCoverFitAdaptive(container);
 
   // v7.0-B: 异步拉取本地归档 ComicInfo.xml 元数据与卷内书签目录（Komga/Kavita/Mihon 规范）
   api.getComicInfo(book.id).then((ci) => {
@@ -737,7 +717,17 @@ export async function renderDetailView(container, actions, bookId) {
       metaPairs.push(['推荐方向', dirMap[ci.inferred_direction] || ci.inferred_direction]);
     }
     const tocList = Array.isArray(ci.toc_bookmarks) ? ci.toc_bookmarks : [];
-    const ciTags = [...(info.genre || []), ...(info.tags || [])].slice(0, 10);
+    // v8.0 · P0-5：genre 与 tags 落库常是同一份数据，合并展示前必须去重
+    // （trim + 忽略重复项，保持原有顺序——消灭「科幻 校园 科幻 校园」）
+    const ciTags = [];
+    const seenTags = new Set();
+    for (const raw of [...(info.genre || []), ...(info.tags || [])]) {
+      const t = String(raw ?? '').trim();
+      if (!t || seenTags.has(t)) continue;
+      seenTags.add(t);
+      ciTags.push(t);
+      if (ciTags.length >= 10) break;
+    }
 
     slot.innerHTML = `
       <div class="comicinfo-card" id="detail-comicinfo-card">
@@ -776,7 +766,7 @@ export async function renderDetailView(container, actions, bookId) {
     `;
     slot.querySelectorAll('[data-ci-jump-page]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        bridge.haptic('light');
+        haptic('light');
         actions.openReader({
           bookId: book.id,
           title: book.title,

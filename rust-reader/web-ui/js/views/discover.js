@@ -7,6 +7,7 @@
 import { api } from '../api.js';
 import { bridge } from '../bridge.js';
 import { iconHtml } from '../icons.js';
+import { haptic } from '../motion.js';
 import {
   store,
   openModal,
@@ -300,7 +301,7 @@ export function openOnlineMangaModal(
               volume_number: ch.volume_number ?? null,
               priority_read: priority,
             });
-            bridge.haptic('light');
+            haptic('light');
             showToast(`已加入下载队列：${ch.title || ch.key}`, 'success');
           };
 
@@ -576,7 +577,7 @@ export async function openMigrationModal({
             new_chapters: targetChapters,
             remove_old_follow: false,
           });
-          bridge.haptic('medium');
+          haptic('medium');
           close();
           showToast(`已完成无损迁移至「${selectedManga.title}」`, 'success');
         } catch {
@@ -778,7 +779,7 @@ function openOnboardingGuideModal(onUpdated) {
         const btn = ev.currentTarget;
         const ok = await copyTextToClipboard(MINIMAL_JS_SOURCE_TEMPLATE);
         if (ok) {
-          bridge.haptic('light');
+          haptic('light');
           showToast('已复制最小标准 JS 源模板，可前往源管理粘贴导入', 'success');
           const span = btn.querySelector('span:last-child');
           if (span) {
@@ -2065,7 +2066,7 @@ export async function renderDiscoverView(container, actions, { skipFetch = false
       const nextMode = modeBtn.getAttribute('data-search-view-mode');
       if (nextMode === 'dedup' || nextMode === 'by_source') {
         viewState.searchViewMode = nextMode;
-        bridge.haptic('light');
+        haptic('light');
         renderDiscoverView(container, actions, { skipFetch: true });
       }
       return;
@@ -2126,7 +2127,7 @@ export async function renderDiscoverView(container, actions, { skipFetch = false
       } else {
         viewState.expandedDedupKeys.add(group.key);
       }
-      bridge.haptic('light');
+      haptic('light');
       renderDiscoverView(container, actions, { skipFetch: true });
       return;
     }
@@ -2227,7 +2228,7 @@ export async function renderDiscoverView(container, actions, { skipFetch = false
       const q = (container.querySelector('#global-search-input')?.value || viewState.query || '').trim();
       if (q) {
         saveSavedSearches([q, ...loadSavedSearches()]);
-        bridge.haptic('light');
+        haptic('light');
         showToast(`已收藏搜索「${q}」`, 'success', 1500);
         renderDiscoverView(container, actions, { skipFetch: true });
       }

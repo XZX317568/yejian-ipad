@@ -8,6 +8,7 @@
 import { api } from '../api.js';
 import { bridge } from '../bridge.js';
 import { iconHtml } from '../icons.js';
+import { haptic } from '../motion.js';
 import {
   store,
   openModal,
@@ -115,7 +116,7 @@ export function openNetworkCenterModal({ onUpdated = null, initialTab = 'ranking
         if (res?.config) cfg = { ...defaultNetConfig(), ...res.config };
         if (res?.runtime) runtime = res.runtime;
         store.networkConfig = cfg;
-        bridge.haptic('success');
+        haptic('success');
         if (toastMsg) showToast(toastMsg, 'success', 1600);
         render();
         if (typeof onUpdated === 'function') onUpdated(cfg);
@@ -434,7 +435,7 @@ export function openNetworkCenterModal({ onUpdated = null, initialTab = 'ranking
         const tabBtn = e.target.closest('[data-net-tab]');
         if (tabBtn) {
           activeTab = tabBtn.getAttribute('data-net-tab');
-          bridge.haptic('light');
+          haptic('light');
           render();
           return;
         }
@@ -489,7 +490,7 @@ export function openNetworkCenterModal({ onUpdated = null, initialTab = 'ranking
           const urlInput = body.querySelector('#net-proxy-url');
           if (nameInput) nameInput.value = pName || '';
           if (urlInput) urlInput.value = pUrl || '';
-          bridge.haptic('light');
+          haptic('light');
           showToast(`已填入「${pName}」，点「添加代理线路」即可保存`, 'info', 1500);
           return;
         }
