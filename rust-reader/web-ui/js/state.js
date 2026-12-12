@@ -4,6 +4,8 @@
 
 import { api } from './api.js';
 import { iconHtml } from './icons.js';
+import { bridge } from './bridge.js';
+import { attachSheetDrag, enhanceSegmented } from './motion.js';
 
 export const VALID_THEMES = ['pure_white', 'warm_paper', 'soft_gray', 'oled_black'];
 const UI_PREFS_STORAGE = 'yejian_v6_ui_prefs';
@@ -166,45 +168,183 @@ export function navigate(route, params = {}) {
   window.scrollTo({ top: 0, behavior: 'instant' });
 }
 
-// ── 全局 Toast 轻提示 ──
+// ── 全局 Toast 轻提示（v7.5 U5 · 有语义的活物） ──
+const toastExitTimers = new WeakMap();
+
+function removeToast(el) {
+  if (!el || !el.isConnected) return;
+  const timer = toastExitTimers.get(el);
+  if (timer) clearTimeout(timer);
+  el.classList.add('is-exiting');
+  el.style.pointerEvents = 'none';
+  setTimeout(() => el.remove(), 220);
+}
+
+function syncToastStack() {
+  const root = document.getElementById('toast-root');
+  if (!root) return;
+  const toasts = Array.from(root.querySelectorAll('.toast:not(.is-exiting)'));
+  const total = toasts.length;
+  toasts.forEach((t, i) => {
+    const depth = total - 1 - i; // 0 = 最新（栈底，最前）
+    t.style.setProperty('--ts', String(Math.min(depth, 3)));
+    t.style.zIndex = String(10 - depth);
+  });
+}
+
+/**
+ * 语义化 Toast：弹簧入场 + 描边画出 ✓ / 轻摇 / 暖点图标 +
+ * 多条层叠纵深 + 横滑滑走 + 成功触感（haptic）。
+ */
 export function showToast(message, type = 'info', durationMs = 2800) {
   const root = document.getElementById('toast-root');
   if (!root || !message) return;
   const el = document.createElement('div');
   el.className = `toast is-${type}`;
   const iconName = type === 'error' ? 'alert' : (type === 'success' ? 'check-circle' : 'info');
-  el.innerHTML = `${iconHtml(iconName, 'icon-sm')}<span>${esc(message)}</span>`;
+  const iconMarkup = iconHtml(iconName, 'icon-sm');
+  // 用自定义 .toast-icon 容器承载，便于描边画出/轻摇等语义动效精确命中
+  el.innerHTML = `${iconMarkup.replace('class="icon icon-sm"', 'class="toast-icon"')}<span>${esc(message)}</span>`;
   root.appendChild(el);
-  setTimeout(() => {
-    el.style.opacity = '0';
-    el.style.transform = 'translateY(-8px)';
-    el.style.transition = 'opacity 180ms ease, transform 180ms ease';
-    setTimeout(() => el.remove(), 200);
-  }, durationMs);
+
+  // v7.5 U5：成功反馈联动触感（iOS 原生桥存在时生效，其余环境静默）
+  if (type === 'success') {
+    try {
+      bridge.haptic('success');
+    } catch {
+      // 桥不可用时静默
+    }
+  }
+
+  // 横滑滑走（横轴 1:1 跟手，松手过阈值甩出，否则弹簧回位）
+  let dragX = 0;
+  let startX = 0;
+  let dragging = false;
+  el.addEventListener('pointerdown', (e) => {
+    dragging = true;
+    dragX = 0;
+    startX = e.clientX;
+    try { el.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+  });
+  el.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    dragX = e.clientX - startX;
+    el.style.transition = 'none';
+    el.style.setProperty('--tx-instant', `${dragX}px`);
+    el.style.opacity = String(Math.max(0.25, 1 - Math.abs(dragX) / 180));
+  });
+  const endDrag = () => {
+    if (!dragging) return;
+    dragging = false;
+    el.style.transition = '';
+    if (Math.abs(dragX) > 64) {
+      // 顺方向甩出屏幕并移除
+      const out = dragX > 0 ? '180px' : '-180px';
+      el.style.setProperty('--tx-instant', out);
+      el.style.opacity = '0';
+      const timer = toastExitTimers.get(el);
+      if (timer) clearTimeout(timer);
+      setTimeout(() => el.remove(), 180);
+    } else {
+      el.style.setProperty('--tx-instant', '0px');
+      el.style.opacity = '';
+    }
+    dragX = 0;
+  };
+  el.addEventListener('pointerup', endDrag);
+  el.addEventListener('pointercancel', endDrag);
+
+  const timer = setTimeout(() => removeToast(el), durationMs);
+  toastExitTimers.set(el, timer);
+  syncToastStack();
 }
 
-// ── 全局 Modal / Sheet 管理器 ──
+// ── 全局 Modal / Sheet 管理器（v7.5 U4 · 有纵深的弹簧 Sheet） ──
 let activeModalClose = null;
+let modalCloseTimer = 0;
+let closingBackdrop = null;
+let sheetDragCleanup = null;
+
+function syncSheetDepth() {
+  const app = document.getElementById('app');
+  if (!app) return;
+  const hasModal = Boolean(document.querySelector('#modal-root .modal-backdrop:not(.is-closing)'));
+  // 阅读器开启时不做 scale-back（阅读器本身覆盖全屏，缩放会造成穿帮）
+  const readerOpen = Boolean(document.getElementById('reader-root') && !document.getElementById('reader-root').hidden);
+  app.classList.toggle('is-sheet-present', hasModal && !readerOpen);
+}
+
+/** 立即终结进行中的退场动画（供 openModal 抢占调用，保证新模态不被误清） */
+function finalizeClosingModal() {
+  if (modalCloseTimer) {
+    clearTimeout(modalCloseTimer);
+    modalCloseTimer = 0;
+  }
+  if (closingBackdrop) {
+    closingBackdrop.remove();
+    closingBackdrop = null;
+  }
+  sheetDragCleanup?.();
+  sheetDragCleanup = null;
+  // 退场收尾被取消时其 depth 同步也被取消，这里立即补一次，绝不残留 scale-back
+  syncSheetDepth();
+}
 
 export function closeModal() {
   const root = document.getElementById('modal-root');
-  if (root) root.innerHTML = '';
+  const backdrop = root?.querySelector('.modal-backdrop:not(.is-closing)');
+  if (!root || !backdrop) {
+    // 无活跃模态：清掉残留回调即可
+    if (activeModalClose) {
+      const fn = activeModalClose;
+      activeModalClose = null;
+      try { fn(); } catch { /* ignore */ }
+    }
+    return;
+  }
+
+  // v7.5 U4：退场动画先行（淡出 + 滑出 240ms），结束后才清空 DOM
+  finalizeClosingModal();
+  closingBackdrop = backdrop;
+  backdrop.classList.add('is-closing');
+  sheetDragCleanup?.();
+  sheetDragCleanup = null;
+
   if (activeModalClose) {
     const fn = activeModalClose;
     activeModalClose = null;
-    fn();
+    try { fn(); } catch (err) { console.error(err); }
   }
+
+  modalCloseTimer = setTimeout(() => {
+    modalCloseTimer = 0;
+    if (closingBackdrop === backdrop) {
+      closingBackdrop = null;
+      root.innerHTML = '';
+    }
+    syncSheetDepth();
+  }, 250);
+  syncSheetDepth();
 }
 
 export function openModal({ title, bodyHtml = '', footerHtml = '', sheet = false, wide = false, onMount = null, onClose = null }) {
-  closeModal();
+  // 关键契约：若旧模态正在退场，立即终结其收尾计时器——新模态绝不抢救不及被清空
+  finalizeClosingModal();
   const root = document.getElementById('modal-root');
   if (!root) return null;
+  // 单模态架构：清掉任何仍活跃的旧模态 DOM（不走动画，直接替换）
+  root.innerHTML = '';
+  if (activeModalClose) {
+    const fn = activeModalClose;
+    activeModalClose = null;
+    try { fn(); } catch { /* ignore */ }
+  }
 
   const backdrop = document.createElement('div');
   backdrop.className = `modal-backdrop ${sheet ? 'is-sheet' : ''}`;
   backdrop.innerHTML = `
     <div class="modal-panel ${wide ? 'is-wide' : ''}" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+      <div class="modal-grabber" aria-hidden="true"></div>
       <div class="modal-header">
         <h2 class="modal-title">${esc(title)}</h2>
         <button type="button" class="icon-btn" data-modal-close aria-label="关闭">${iconHtml('close')}</button>
@@ -224,6 +364,8 @@ export function openModal({ title, bodyHtml = '', footerHtml = '', sheet = false
 
   activeModalClose = () => {
     document.removeEventListener('keydown', onKeyDown);
+    sheetDragCleanup?.();
+    sheetDragCleanup = null;
     if (onClose) onClose();
   };
 
@@ -235,6 +377,18 @@ export function openModal({ title, bodyHtml = '', footerHtml = '', sheet = false
 
   root.appendChild(backdrop);
   const panel = backdrop.querySelector('.modal-panel');
+
+  // v7.5 U4：拖拽关闭（抓取条/头部/面板顶缘起手，橡皮筋阻力 + 速度/位移判定）
+  if (panel) {
+    sheetDragCleanup = attachSheetDrag(backdrop, panel, () => closeModal());
+  }
+
+  // v7.5 U13b：模态内分段控件自动获得液态滑动指示
+  if (panel) {
+    try { enhanceSegmented(panel); } catch { /* ignore */ }
+  }
+
+  syncSheetDepth();
   if (onMount) onMount(panel, closeModal);
   return panel;
 }

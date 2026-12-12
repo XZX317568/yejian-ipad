@@ -443,3 +443,136 @@
   margin-top: 3px;
   word-break: break-all;
 }
+
+/* ==========================================================================
+   v7.5 U13d · 下载进度环（SVG stroke-dashoffset 描边填充）
+   下载中：圆环显示百分比；完成瞬间：环满 → ✓ 描边绘入 → 轻弹消失
+   reduced-motion：静态环 + 完成态直接显示 ✓，无任何动效
+   ========================================================================== */
+
+.dl-ring {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+.dl-ring-svg {
+  width: 26px;
+  height: 26px;
+  transform: rotate(-90deg);
+}
+
+.dl-ring-track {
+  fill: none;
+  stroke: var(--fill);
+  stroke-width: 2.6;
+}
+
+.dl-ring-fill {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.6;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 240ms linear;
+}
+
+.dl-ring-check {
+  fill: none;
+  stroke: var(--green);
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* 完成庆祝：✓ 描边从 0 绘到 1，随后整环轻弹缩小消失（结束由 JS 隐藏） */
+.dl-ring.is-celebrating .dl-ring-fill {
+  stroke: var(--green);
+}
+
+.dl-ring.is-celebrating .dl-ring-check {
+  animation: dl-ring-check-draw 320ms cubic-bezier(0.4, 0, 0.2, 1) 80ms forwards;
+}
+
+.dl-ring.is-celebrating {
+  animation: dl-ring-pop-out 260ms cubic-bezier(0.5, 0, 0.75, 0) 640ms forwards;
+}
+
+@keyframes dl-ring-check-draw {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes dl-ring-pop-out {
+  0% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  45% {
+    transform: scale(1.18);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(0.3);
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dl-ring-fill {
+    transition: none;
+  }
+
+  .dl-ring.is-celebrating .dl-ring-check {
+    animation: none;
+    stroke-dashoffset: 0;
+  }
+
+  .dl-ring.is-celebrating {
+    animation: none;
+  }
+}
+
+/* ==========================================================================
+   v7.5 U12c · AI 翻译「了解工作原理」折叠说明
+   ========================================================================== */
+
+.settings-tech-details {
+  margin: 2px 0 14px;
+}
+
+.settings-tech-summary {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  font-size: var(--text-footnote);
+  color: var(--accent-text);
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+}
+
+.settings-tech-summary::-webkit-details-marker {
+  display: none;
+}
+
+.settings-tech-summary::after {
+  content: '›';
+  margin-left: 4px;
+  transition: transform var(--t-fast) var(--ease-apple);
+}
+
+.settings-tech-details[open] .settings-tech-summary::after {
+  transform: rotate(90deg);
+}
+
+.settings-tech-body {
+  margin: 4px 0 0;
+  font-size: var(--text-footnote);
+  color: var(--ink-3);
+  line-height: 1.6;
+}

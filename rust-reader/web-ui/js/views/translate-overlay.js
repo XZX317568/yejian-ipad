@@ -1000,14 +1000,24 @@ export function createTranslateController(ctx) {
         return null;
       } finally {
         state.inflight.delete(pageIndex);
+        syncTranslatingLiveClass();
         if (!state.destroyed) ctx.onStateChange?.();
       }
     })();
 
     state.inflight.set(pageIndex, task);
+    syncTranslatingLiveClass();
     ctx.onReRenderOverlays?.();
     ctx.onStateChange?.();
     return task;
+  }
+
+  // v7.5 U11 · AI 翻译呼吸光环：前台译文生成期间给阅读器根加激活态 class，
+  // 模式胶囊/状态胶囊在 translate.css 中以呼吸光环呈现「助理工作态」。
+  function syncTranslatingLiveClass() {
+    const root = ctx.getReaderRoot?.() || document.getElementById('reader-root');
+    if (!root) return;
+    root.classList.toggle('is-translating-live', !state.destroyed && state.inflight.size > 0);
   }
 
   function triggerPrefetch(anchorPage) {
@@ -2357,6 +2367,7 @@ export function createTranslateController(ctx) {
       try { ro.disconnect(); } catch { /* ignore */ }
     }
     state.resizeObservers.clear();
+    syncTranslatingLiveClass();
   }
 
   return {

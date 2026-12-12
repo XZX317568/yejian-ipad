@@ -91,10 +91,10 @@ export function openNetworkCenterModal({ onUpdated = null, initialTab = 'ranking
   let benchmarking = false;
 
   openModal({
-    title: '网络分流 · 代理 · 自动过盾与选优中心',
+    title: '网络与偏好',
     sheet: true,
     wide: true,
-    bodyHtml: `<div id="net-center-body"><div class="empty-state" style="padding:36px 12px;"><div class="spinner"></div><p class="empty-desc" style="margin-top:10px;">正在读取网络与选优配置…</p></div></div>`,
+    bodyHtml: `<div id="net-center-body"><div class="empty-state" style="padding:36px 12px;"><div class="spinner"></div><p class="empty-desc" style="margin-top:10px;">正在读取网络与偏好设置…</p></div></div>`,
     onMount: async (panel) => {
       const body = panel.querySelector('#net-center-body');
 
@@ -110,7 +110,7 @@ export function openNetworkCenterModal({ onUpdated = null, initialTab = 'ranking
         render();
       };
 
-      const saveConfig = async (toastMsg = '网络与选优配置已保存') => {
+      const saveConfig = async (toastMsg = '网络偏好设置已保存') => {
         const res = await api.putNetworkConfig(cfg);
         if (res?.config) cfg = { ...defaultNetConfig(), ...res.config };
         if (res?.runtime) runtime = res.runtime;
@@ -122,15 +122,15 @@ export function openNetworkCenterModal({ onUpdated = null, initialTab = 'ranking
       };
 
       const renderTabsHtml = () => `
-        <div class="net-center-tabs" role="tablist" aria-label="网络与选优分区">
+        <div class="net-center-tabs" role="tablist" aria-label="网络与偏好分区">
           <button type="button" class="net-tab-btn ${activeTab === 'ranking' ? 'is-active' : ''}" role="tab" aria-selected="${activeTab === 'ranking'}" data-net-tab="ranking">
-            ${iconHtml('sparkles', 'icon-sm')}<span>聚合选优与测速</span>
+            ${iconHtml('sparkles', 'icon-sm')}<span>来源偏好与状态</span>
           </button>
           <button type="button" class="net-tab-btn ${activeTab === 'routing' ? 'is-active' : ''}" role="tab" aria-selected="${activeTab === 'routing'}" data-net-tab="routing">
             ${iconHtml('server', 'icon-sm')}<span>代理与分流</span>
           </button>
           <button type="button" class="net-tab-btn ${activeTab === 'cf' ? 'is-active' : ''}" role="tab" aria-selected="${activeTab === 'cf'}" data-net-tab="cf">
-            ${iconHtml('shield-alert', 'icon-sm')}<span>CF 自动过盾</span>
+            ${iconHtml('shield-alert', 'icon-sm')}<span>网页验证</span>
           </button>
         </div>
       `;
@@ -142,9 +142,9 @@ export function openNetworkCenterModal({ onUpdated = null, initialTab = 'ranking
 
         return `
           <div class="eco-section">
-            <h3 class="eco-section-title">智能聚合选优策略</h3>
+            <h3 class="eco-section-title">来源挑选偏好</h3>
             <p class="field-hint" style="margin:0 0 10px;">
-              全源搜索遇到同一部漫画时，引擎会综合源健康度、实测延迟、历史成功率、封面完整度与你的置顶偏好自动打分（0–100），并自动选择最优源；若首选源失效或撞盾，支持一键/自动无缝切到次优源。
+              同一部漫画往往好几个地方都有。页间会默默比较每个来源的快慢、稳不稳、封面全不全，自动替你挑最顺的那个；万一它临时连不上，也会悄悄切到备选，不会打断你看漫画。
             </p>
             <div class="net-strategy-grid" role="radiogroup" aria-label="选优策略">
               ${RANK_STRATEGIES.map((st) => `
@@ -162,13 +162,13 @@ export function openNetworkCenterModal({ onUpdated = null, initialTab = 'ranking
 
           <div class="eco-section">
             <div class="net-section-head">
-              <h3 class="eco-section-title" style="margin:0;">各漫画源实时状态与偏好置顶（${sources.length}）</h3>
+              <h3 class="eco-section-title" style="margin:0;">各来源状态（${sources.length}）</h3>
               <button type="button" class="btn btn-primary btn-sm" id="net-run-benchmark" ${benchmarking ? 'disabled' : ''}>
-                ${iconHtml('refresh', 'icon-sm')}<span>${benchmarking ? '测速体检中…' : '一键全源测速体检'}</span>
+                ${iconHtml('refresh', 'icon-sm')}<span>${benchmarking ? '正在检查…' : '检查所有来源状态'}</span>
               </button>
             </div>
 
-            ${sources.length === 0 ? `<p class="field-hint">尚未接入任何漫画源，请先在「源与仓库管理」添加源。</p>` : `
+            ${sources.length === 0 ? `<p class="field-hint">还没有添加任何漫画来源，可以先去「添加漫画来源」逛一逛。</p>` : `
               <div class="net-source-list">
                 ${sources.map((s) => {
                   const hb = healthBadge(s.health);
@@ -195,10 +195,10 @@ export function openNetworkCenterModal({ onUpdated = null, initialTab = 'ranking
                         </div>
                         <div class="net-source-id">${esc(s.id)}</div>
                       </div>
-                      <div class="segmented net-pin-seg" aria-label="设置 ${esc(s.name)} 选优权重">
-                        <button type="button" class="segmented-item ${pri > 0 ? 'active' : ''}" data-pin-source="${esc(s.id)}" data-pin-val="30">首选</button>
+                      <div class="segmented net-pin-seg" aria-label="设置 ${esc(s.name)} 的偏好">
+                        <button type="button" class="segmented-item ${pri > 0 ? 'active' : ''}" data-pin-source="${esc(s.id)}" data-pin-val="30">优先用它</button>
                         <button type="button" class="segmented-item ${pri === 0 ? 'active' : ''}" data-pin-source="${esc(s.id)}" data-pin-val="0">默认</button>
-                        <button type="button" class="segmented-item ${pri < 0 ? 'active' : ''}" data-pin-source="${esc(s.id)}" data-pin-val="-25">降权</button>
+                        <button type="button" class="segmented-item ${pri < 0 ? 'active' : ''}" data-pin-source="${esc(s.id)}" data-pin-val="-25">少用</button>
                       </div>
                     </div>
                   `;
@@ -442,7 +442,7 @@ export function openNetworkCenterModal({ onUpdated = null, initialTab = 'ranking
         const stratBtn = e.target.closest('[data-rank-strategy]');
         if (stratBtn) {
           cfg.rank_strategy = stratBtn.getAttribute('data-rank-strategy');
-          await saveConfig('已切换智能聚合选优策略');
+          await saveConfig('已切换来源挑选偏好');
           return;
         }
 
@@ -453,7 +453,7 @@ export function openNetworkCenterModal({ onUpdated = null, initialTab = 'ranking
           cfg.source_priorities = { ...(cfg.source_priorities || {}) };
           if (val === 0) delete cfg.source_priorities[sid];
           else cfg.source_priorities[sid] = val;
-          await saveConfig(val > 0 ? '已设为首选置顶源' : (val < 0 ? '已降权该源' : '已恢复默认权重'));
+          await saveConfig(val > 0 ? '已设为优先使用的来源' : (val < 0 ? '已减少使用该来源' : '已恢复默认'));
           return;
         }
 
@@ -465,9 +465,9 @@ export function openNetworkCenterModal({ onUpdated = null, initialTab = 'ranking
             benchResults = Array.isArray(res?.results) ? res.results : [];
             if (res?.runtime) runtime = res.runtime;
             const okCount = benchResults.filter((r) => r.ok).length;
-            showToast(`全源测速体检完成：${okCount} / ${benchResults.length} 个源正常`, 'success', 2000);
+            showToast(`来源状态检查完成：${okCount} / ${benchResults.length} 个来源正常`, 'success', 2000);
           } catch (err) {
-            showToast(err?.message || '测速失败', 'error');
+            showToast(err?.message || '检查失败，请稍后再试', 'error');
           } finally {
             benchmarking = false;
             render();

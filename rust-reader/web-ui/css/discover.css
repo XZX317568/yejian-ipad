@@ -932,3 +932,132 @@
   flex-wrap: wrap;
 }
 
+
+/* ── v7.5 U12/U13c · 文案人性化革命 + 编辑感追更空态 ── */
+
+/* 「为什么推荐它？」渐进披露（去重推荐卡） */
+.dedup-why-details {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.dedup-why-details > summary {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 4px 10px;
+  border-radius: var(--r-pill);
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent, var(--ink-2));
+  list-style: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.dedup-why-details > summary::-webkit-details-marker {
+  display: none;
+}
+.dedup-why-details > summary::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  margin-right: 6px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform 0.2s ease;
+}
+.dedup-why-details[open] > summary::before {
+  transform: rotate(45deg);
+}
+.dedup-why-details > summary:hover {
+  background: var(--fill);
+}
+.dedup-why-body {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: var(--r-md);
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-subtle, var(--sep));
+  line-height: 1.6;
+}
+.dedup-why-row + .dedup-why-row {
+  margin-top: 2px;
+}
+
+/* 「查看技术详情」渐进披露（追更诊断卡 / 来源状态） */
+.tech-details {
+  margin-top: 8px;
+  font-size: 11px;
+  color: var(--ink-3, var(--ink-2));
+}
+.tech-details > summary {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  cursor: pointer;
+  font-size: 11px;
+  opacity: 0.85;
+  list-style: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.tech-details > summary::-webkit-details-marker {
+  display: none;
+}
+.tech-details > summary:hover {
+  background: var(--fill);
+  opacity: 1;
+}
+.tech-details-body {
+  display: block;
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: var(--r-md);
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-subtle, var(--sep));
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-all;
+  color: var(--ink-2);
+}
+
+/* 追更空态 · 一杯热茶与合上的书 */
+.updates-empty-art {
+  display: flex;
+  justify-content: center;
+  margin-bottom: 10px;
+  animation: updates-empty-float 6s ease-in-out infinite;
+  will-change: transform;
+}
+.updates-empty-art svg {
+  max-width: 100%;
+  height: auto;
+}
+.updates-empty-steam {
+  animation: updates-steam-wisp 3.2s ease-in-out infinite;
+}
+.updates-empty-steam.steam-2 {
+  animation-delay: 1.4s;
+}
+@keyframes updates-empty-float {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-4px); }
+}
+@keyframes updates-steam-wisp {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 0.9; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .updates-empty-art,
+  .updates-empty-steam {
+    animation: none;
+  }
+  .dedup-why-details > summary::before {
+    transition: none;
+  }
+}

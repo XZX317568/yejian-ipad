@@ -1171,6 +1171,23 @@
 }
 
 /* ── 遵循系统减少动态效果偏好 ── */
+/* ── v7.5 U11 · AI 翻译呼吸光环：译文生成期间模式/状态胶囊呈现「助理工作态」 ── */
+.reader-root.is-translating-live .translate-mode-pill,
+.reader-root.is-translating-live .translate-status-pill {
+  animation: translateHaloBreath 2.6s ease-in-out infinite;
+}
+
+@keyframes translateHaloBreath {
+  0%, 100% {
+    box-shadow: var(--shadow-float, 0 8px 24px rgba(0, 0, 0, 0.14));
+  }
+  50% {
+    box-shadow: var(--shadow-float, 0 8px 24px rgba(0, 0, 0, 0.14)),
+                0 0 0 1.5px var(--accent),
+                0 0 20px 2px var(--accent-soft, rgba(0, 122, 255, 0.3));
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .translate-overlay-layer.is-entering,
   .translate-page-loading-badge,
@@ -1188,5 +1205,13 @@
   .tr-progress-fill,
   .tr-style-preset-btn {
     transition: none !important;
+  }
+
+  /* v7.5 reduced-motion：光环静态常亮不脉动 */
+  .reader-root.is-translating-live .translate-mode-pill,
+  .reader-root.is-translating-live .translate-status-pill {
+    animation: none !important;
+    box-shadow: 0 0 0 1.5px var(--accent),
+                0 0 14px 1px var(--accent-soft, rgba(0, 122, 255, 0.28));
   }
 }

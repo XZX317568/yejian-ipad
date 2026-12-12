@@ -371,7 +371,7 @@ export function openOnlineMangaModal(
               </div>
               <div class="page-actions">
                 ${isCf ? `<button type="button" class="btn btn-primary btn-sm" id="online-cf-verify">网页验证</button>` : ''}
-                <button type="button" class="btn btn-secondary btn-sm" id="online-open-net-center">代理分流 / 自动过盾</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="online-open-net-center">检查网络与验证设置</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="online-retry">重试</button>
               </div>
             </div>
@@ -695,7 +695,7 @@ function openOnboardingGuideModal(onUpdated) {
     wide: true,
     bodyHtml: `
       <div class="onboarding-guide">
-        <p class="onboarding-lead">页间原生支持三大漫画源生态，按需选择以下任意方式即可快速接入并开启全源并发搜索。</p>
+        <p class="onboarding-lead">页间原生支持三大漫画源生态，按需选择以下任意方式即可快速接入，之后搜一次就能找遍所有地方。</p>
 
         <article class="onboarding-card">
           <div class="onboarding-card-head">
@@ -1483,7 +1483,7 @@ function buildDedupGroups(report) {
 function renderGlobalSearchResults() {
   const report = viewState.searchReport;
   if (viewState.searching) {
-    return `<div class="empty-state"><div class="spinner"></div><p class="empty-desc" style="margin:12px 0 0;">正在跨生态并发搜索「${esc(viewState.query)}」…</p></div>`;
+    return `<div class="empty-state"><div class="spinner"></div><p class="empty-desc" style="margin:12px 0 0;">正在各处搜索「${esc(viewState.query)}」…</p></div>`;
   }
   if (!report) return '';
   const groups = Array.isArray(report.results) ? report.results : [];
@@ -1552,17 +1552,27 @@ function renderGlobalSearchResults() {
                 <div class="dedup-card-body">
                   <h3 class="dedup-card-title" title="${esc(g.title)}">${esc(g.title)}</h3>
                   <div class="dedup-eco-badges">
-                    ${bestScore > 0 ? `<span class="badge badge-green">智能选优 · ${esc(g.best_source_name || bestItem?.source_name || '')} (${bestScore}分)</span>` : ''}
+                    ${bestScore > 0 ? `<span class="badge badge-green">推荐 · ${esc(g.best_source_name || bestItem?.source_name || '')}</span>` : ''}
                     ${g.ecosystems.map((eco) => `<span class="badge badge-neutral">${esc(eco)}</span>`).join('')}
                     <span class="badge ${g.isDuplicate ? 'badge-accent' : 'badge-neutral'}">共 ${g.sourceCount} 个可用源</span>
                   </div>
-                  ${bestReasons.length ? `<div class="dedup-reasons-line">${bestReasons.map((r) => `<span>${esc(r)}</span>`).join(' · ')}</div>` : ''}
+                  ${(bestScore > 0 || bestReasons.length) ? `
+                    <details class="dedup-why-details">
+                      <summary>为什么推荐它？</summary>
+                      <div class="dedup-why-body">
+                        ${bestScore > 0 ? `<div class="dedup-why-row">综合评分 ${bestScore} 分</div>` : ''}
+                        ${bestItem?.avg_latency_ms != null ? `<div class="dedup-why-row">实测响应 ${esc(String(bestItem.avg_latency_ms))}ms</div>` : ''}
+                        ${bestReasons.length ? `<div class="dedup-why-row">${bestReasons.map((r) => esc(r)).join(' · ')}</div>` : ''}
+                        <div class="dedup-why-row text-muted">引擎会综合源健康度、实测延迟、近期成功率与封面完整度自动打分，推荐源不可用时自动切换次优源。</div>
+                      </div>
+                    </details>
+                  ` : ''}
                   <div class="dedup-card-foot">
                     <button type="button"
                             class="btn btn-primary btn-sm dedup-best-btn"
                             data-dedup-open-best="${gIdx}"
                             title="直接打开综合评分第一的源，若该源不可用将自动切换次优源">
-                      <span>最优直达</span>
+                      <span>打开</span>
                     </button>
                     <span class="dedup-expand-hint">
                       <span>${g.items.length > 1 ? (expanded ? '收起来源' : `全部 ${g.items.length} 源`) : '查看详情'}</span>
@@ -1592,13 +1602,20 @@ function renderGlobalSearchResults() {
                                 class="btn btn-ghost btn-sm"
                                 data-dedup-pin-source="${esc(item.source_id)}"
                                 title="将该源设为全局聚合首选置顶源">
-                          设为首选
+                          优先用它
+                        </button>
+                        <button type="button"
+                                class="btn btn-ghost btn-sm"
+                                data-dedup-pin-source="${esc(item.source_id)}"
+                                data-pin-val="-25"
+                                title="降低该源在聚合搜索中的推荐权重">
+                          少用
                         </button>
                         <button type="button"
                                 class="btn btn-primary btn-sm"
                                 data-dedup-open-group="${gIdx}"
                                 data-dedup-open-item="${iIdx}">
-                          直达
+                          打开
                         </button>
                       </div>
                     </div>
@@ -1814,31 +1831,31 @@ export async function renderDiscoverView(container, actions, { skipFetch = false
       <header class="page-header">
         <div class="page-title-group">
           <h1 class="page-title">探索</h1>
-          <p class="page-subtitle">四大漫画源生态统一中心 · Aidoku / Mihon (Suwayomi) / JS 扩展源 / OPDS (Komga·Kavita)</p>
+          <p class="page-subtitle">搜一次，找遍所有地方</p>
         </div>
         <div class="page-actions">
-          <button type="button" class="btn btn-secondary" data-action="open-network-center" title="配置代理分流、自动过盾与聚合选优策略">
-            ${iconHtml('server', 'icon-sm')}<span>网络与选优</span>
+          <button type="button" class="btn btn-secondary" data-action="open-network-center" title="网络连接与来源偏好设置">
+            ${iconHtml('server', 'icon-sm')}<span>网络与偏好</span>
           </button>
           <button type="button" class="btn btn-secondary discover-guide-btn" data-action="open-onboarding-guide">
             ${iconHtml('info', 'icon-sm')}<span>生态接入指南</span>
           </button>
           <button type="button" class="btn btn-primary" data-action="manage-sources">
-            ${iconHtml('plus', 'icon-sm')}<span>源与仓库管理</span>
+            ${iconHtml('plus', 'icon-sm')}<span>添加漫画来源</span>
           </button>
         </div>
       </header>
 
       ${activeSource ? renderSingleSourceBrowse(activeSource) : `
         <div class="discover-search-bar">
-          <label class="search-field" aria-label="全源并发搜索">
+          <label class="search-field" aria-label="搜索全部来源">
             ${iconHtml('search', 'icon-sm')}
             <input id="global-search-input" type="search" value="${esc(viewState.query)}"
-                   placeholder="输入漫画名，跨四大生态并发搜索…" autocomplete="off" />
+                   placeholder="搜索漫画名或作者…" autocomplete="off" />
             ${viewState.query ? `<button type="button" class="search-clear" data-action="clear-global-search" aria-label="清空">${iconHtml('close', 'icon-sm')}</button>` : ''}
           </label>
           ${viewState.query ? `<button type="button" class="btn btn-secondary" data-action="save-search-query" title="收藏此搜索词以便一键复用">收藏搜索</button>` : ''}
-          <button type="button" class="btn btn-primary" data-action="run-global-search">并发搜书</button>
+          <button type="button" class="btn btn-primary" data-action="run-global-search">搜遍全库</button>
         </div>
         ${savedSearches.length ? `
           <div class="saved-searches-row" aria-label="收藏搜索">
@@ -1867,7 +1884,7 @@ export async function renderDiscoverView(container, actions, { skipFetch = false
             <div class="empty-state">
               <div class="empty-icon">${iconHtml('compass', 'icon-lg')}</div>
               <h2 class="empty-title">暂无已接入的漫画源</h2>
-              <p class="empty-desc">点击右上角「源与仓库管理」，可订阅 Aidoku 社区仓库、连接你的 Suwayomi 服务器获取全部 Mihon 扩展，或直接粘贴导入 JS 扩展源脚本。</p>
+              <p class="empty-desc">点击右上角「添加漫画来源」，可订阅 Aidoku 社区仓库、连接你的 Suwayomi 服务器获取全部 Mihon 扩展，或直接粘贴导入 JS 扩展源脚本。</p>
               <div class="empty-actions">
                 <button type="button" class="btn btn-primary" data-action="manage-sources">
                   ${iconHtml('plus', 'icon-sm')}<span>配置漫画源生态</span>
@@ -2073,8 +2090,9 @@ export async function renderDiscoverView(container, actions, { skipFetch = false
     if (pinSrcBtn) {
       e.stopPropagation();
       const sid = pinSrcBtn.getAttribute('data-dedup-pin-source');
-      await quickPinSourcePriority(sid, 30);
-      showToast('已设为聚合首选源，下次搜索自动优先推荐', 'success', 1800);
+      const pinVal = Number(pinSrcBtn.getAttribute('data-pin-val') || '30') || 30;
+      await quickPinSourcePriority(sid, pinVal);
+      showToast(pinVal > 0 ? '已设为聚合首选源，下次搜索自动优先推荐' : '已降低该源的推荐权重', 'success', 1800);
       return;
     }
 

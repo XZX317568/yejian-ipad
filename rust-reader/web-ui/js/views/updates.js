@@ -17,6 +17,7 @@ import {
   ensureHistoryBooksLoaded,
   renderReadingHistoryHtml,
 } from './library-history.js';
+import { enhanceSegmented } from '../motion.js';
 
 let isChecking = false;
 let isAuditingHealth = false;
@@ -120,14 +121,14 @@ async function runSourceHealthAudit() {
       issues.push({
         ...item,
         kind: 'challenge',
-        message: item.lastError || '该漫画源触发了站点验证/过盾，请先完成网页验证。',
+        message: '这个来源想确认你是真人读者，去完成一次网页验证就好。',
       });
     } else if (fault) {
       faultCount += 1;
       issues.push({
         ...item,
         kind: 'fault',
-        message: item.lastError || '该漫画源连接超时或暂不可用，建议一键搜索替代源无损换源。',
+        message: '暂时连不上，已自动重试；也可以找找别的来源无损换过去。',
       });
     } else {
       healthyCount += 1;
@@ -193,7 +194,7 @@ function renderHealthAuditCard() {
         <div class="health-audit-title-wrap">
           <div class="health-audit-title">
             ${iconHtml('shield-alert', 'icon-sm')}
-            <span>源健康体检摘要</span>
+            <span>来源状态摘要</span>
           </div>
           <div class="health-audit-sub">
             共检查 ${totalSources} 个源 · ${esc(formatRelativeTime(checkedAt) || '刚刚')}
@@ -202,7 +203,7 @@ function renderHealthAuditCard() {
         <div class="health-audit-head-actions">
           <button type="button" class="btn btn-secondary btn-sm" data-action="run-health-audit" ${isAuditingHealth ? 'disabled' : ''}>
             ${isAuditingHealth ? '<span class="spinner"></span>' : iconHtml('refresh', 'icon-sm')}
-            <span>重新体检</span>
+            <span>重新检查</span>
           </button>
           <button type="button" class="btn btn-ghost btn-sm" data-action="dismiss-health-audit" aria-label="收起体检摘要">
             ${iconHtml('close', 'icon-sm')}
@@ -218,11 +219,11 @@ function renderHealthAuditCard() {
         </div>
         <div class="health-metric is-challenge">
           <div class="health-metric-value">${challengeCount}</div>
-          <div class="health-metric-label">需过盾源</div>
+          <div class="health-metric-label">需要验证</div>
         </div>
         <div class="health-metric is-fault">
           <div class="health-metric-value">${faultCount}</div>
-          <div class="health-metric-label">故障源</div>
+          <div class="health-metric-label">连不上</div>
         </div>
       </div>
 
@@ -247,6 +248,7 @@ function renderHealthAuditCard() {
                     <span class="badge ${hb.cls}">${esc(hb.text)}</span>
                   </div>
                   <p class="health-issue-msg">${esc(issue.message)}</p>
+                  ${issue.lastError ? `<details class="tech-details"><summary>查看技术详情</summary><code class="tech-details-body">${esc(issue.lastError)}</code></details>` : ''}
                   ${worksText ? `<div class="health-issue-works">${esc(worksText)}</div>` : ''}
                 </div>
                 <div class="health-issue-actions">
@@ -255,14 +257,14 @@ function renderHealthAuditCard() {
                             data-action="verify-source"
                             data-source-id="${esc(issue.sourceId)}"
                             data-url="${esc(issue.actionUrl)}">
-                      ${iconHtml('shield-alert', 'icon-sm')}<span>前往过盾</span>
+                      ${iconHtml('shield-alert', 'icon-sm')}<span>去完成验证</span>
                     </button>
                   ` : ''}
                   ${firstWork ? `
                     <button type="button" class="btn btn-secondary btn-sm"
                             data-action="find-alternative"
                             data-title="${esc(firstWork.title)}">
-                      ${iconHtml('swap', 'icon-sm')}<span>一键找替代源</span>
+                      ${iconHtml('swap', 'icon-sm')}<span>找找别的来源</span>
                     </button>
                   ` : (issue.kind === 'fault' ? `
                     <button type="button" class="btn btn-secondary btn-sm" data-action="goto-discover">
@@ -289,8 +291,9 @@ function renderDiagnosisBanner(group) {
   return `
     <div class="diag-card ${isError ? 'is-error' : ''}" style="margin-top:10px;width:100%;">
       <div class="diag-copy">
-        <div class="diag-title">${esc(hb.text)} · ${esc(group.source_id || '未知来源')}</div>
-        <p class="diag-msg">${esc(group.last_error || '该漫画源暂时不可用，已为你隔离故障，不影响其他追更与本地书库。')}</p>
+        <div class="diag-title">${esc(group.source_name || group.source_id || '这个来源')}${isChallenge ? '需要验证一下' : '暂时连不上，已自动重试'}</div>
+        <p class="diag-msg">${isChallenge ? '它想确认一下你是真人读者，去完成一次验证就能继续追更。' : '不影响其他追更和已下载的章节，稍后再来看看就好。'}</p>
+        ${group.last_error ? `<details class="tech-details"><summary>查看技术详情</summary><code class="tech-details-body">${esc(group.last_error)}</code></details>` : ''}
       </div>
       <div class="page-actions">
         ${isChallenge ? `
@@ -298,14 +301,14 @@ function renderDiagnosisBanner(group) {
                   data-action="verify-source"
                   data-source-id="${esc(group.source_id || '')}"
                   data-url="${esc(group.action_url || '')}">
-            ${iconHtml('shield-alert', 'icon-sm')}<span>前往过盾</span>
+            ${iconHtml('shield-alert', 'icon-sm')}<span>去完成验证</span>
           </button>
         ` : ''}
         ${group.title ? `
           <button type="button" class="btn btn-secondary btn-sm"
                   data-action="find-alternative"
                   data-title="${esc(group.title)}">
-            ${iconHtml('swap', 'icon-sm')}<span>一键找替代源</span>
+            ${iconHtml('swap', 'icon-sm')}<span>找找别的来源</span>
           </button>
         ` : ''}
         <button type="button" class="btn btn-secondary btn-sm" data-action="check-updates">重试</button>
@@ -346,7 +349,7 @@ export async function renderUpdatesView(container, actions, { skipFetch = false 
         <div class="page-actions">
           <button type="button" class="btn btn-secondary updates-health-btn" data-action="run-health-audit" ${isAuditingHealth ? 'disabled' : ''}>
             ${isAuditingHealth ? '<span class="spinner"></span>' : iconHtml('shield-alert', 'icon-sm')}
-            <span>${isAuditingHealth ? '正在体检…' : '源健康体检'}</span>
+            <span>${isAuditingHealth ? '正在检查…' : '检查来源状态'}</span>
           </button>
           <button type="button" class="btn btn-primary" data-action="check-updates" ${isChecking ? 'disabled' : ''}>
             ${isChecking ? '<span class="spinner"></span>' : iconHtml('refresh', 'icon-sm')}
@@ -356,19 +359,21 @@ export async function renderUpdatesView(container, actions, { skipFetch = false 
       </header>
 
       <div class="updates-segment-wrap" role="tablist" aria-label="追更动态与阅读历史切换">
-        <div class="updates-segment">
+        <div class="segmented updates-tabs">
           <button type="button"
-                  class="updates-segment-btn ${!isHistoryTab ? 'is-active' : ''}"
+                  class="segmented-item updates-tab-item ${!isHistoryTab ? 'active' : ''}"
                   role="tab"
                   aria-selected="${!isHistoryTab}"
+                  aria-pressed="${!isHistoryTab}"
                   data-action="switch-updates-tab"
                   data-tab="updates">
             <span>追更动态</span>
           </button>
           <button type="button"
-                  class="updates-segment-btn ${isHistoryTab ? 'is-active' : ''}"
+                  class="segmented-item updates-tab-item ${isHistoryTab ? 'active' : ''}"
                   role="tab"
                   aria-selected="${isHistoryTab}"
+                  aria-pressed="${isHistoryTab}"
                   data-action="switch-updates-tab"
                   data-tab="history">
             <span>阅读历史</span>
@@ -381,9 +386,34 @@ export async function renderUpdatesView(container, actions, { skipFetch = false 
 
       ${groups.length === 0 ? `
         <div class="empty-state">
-          <div class="empty-icon">${iconHtml('updates', 'icon-lg')}</div>
-          <h2 class="empty-title">暂无追更新章节</h2>
-          <p class="empty-desc">从多源探索将连载作品加入书库或下载章节后，点击「检查更新」即可按作品聚合提醒，源异常时也会直接给出诊断与修复入口。</p>
+          <div class="updates-empty-art" role="img" aria-label="一杯冒着热气的茶和一本合上的书">
+            <svg viewBox="0 0 180 150" width="180" height="150" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+              <!-- 茶杯：手绘感双线杯身 -->
+              <path d="M52 78 q-2 26 8 40 q4 6 12 7 l20 0 q8 -1 12 -7 q10 -14 8 -40 z"
+                    fill="var(--bg-secondary, #f2ede4)" stroke="var(--ink-2, #7a7264)" stroke-width="2.5" stroke-linejoin="round"/>
+              <!-- 杯口茶汤 -->
+              <path d="M54 80 q22 6 44 0" stroke="var(--ink-2, #7a7264)" stroke-width="2" stroke-linecap="round" fill="none"/>
+              <path d="M56 82 q20 5 40 0 l-2 6 q-18 5 -36 0 z" fill="var(--accent, #b98a4a)" opacity="0.35"/>
+              <!-- 杯把 -->
+              <path d="M100 84 q18 -2 16 12 q-2 12 -16 10" stroke="var(--ink-2, #7a7264)" stroke-width="2.5" fill="none" stroke-linecap="round"/>
+              <!-- 热气：两缕弯曲蒸汽 -->
+              <path class="updates-empty-steam" d="M68 64 q-4 -8 1 -14 q5 -6 1 -14" stroke="var(--ink-3, #a89f8d)" stroke-width="2.2" stroke-linecap="round" fill="none"/>
+              <path class="updates-empty-steam steam-2" d="M84 66 q-4 -9 1 -15 q5 -7 1 -15" stroke="var(--ink-3, #a89f8d)" stroke-width="2.2" stroke-linecap="round" fill="none" opacity="0.7"/>
+              <!-- 合上的书：手绘斜放 -->
+              <g transform="rotate(-7 130 118)">
+                <path d="M104 106 q24 -6 48 0 l0 22 q-24 -6 -48 0 z"
+                      fill="var(--bg-elevated, #fffdf8)" stroke="var(--ink-2, #7a7264)" stroke-width="2.5" stroke-linejoin="round"/>
+                <path d="M104 106 q24 -6 48 0" stroke="var(--ink-2, #7a7264)" stroke-width="2" fill="none"/>
+                <path d="M108 112 q20 -5 40 0 M108 118 q20 -5 40 0" stroke="var(--ink-3, #a89f8d)" stroke-width="1.6" stroke-linecap="round" fill="none" opacity="0.6"/>
+                <!-- 垂下的书签缎带 -->
+                <path d="M126 104 l0 18 l4 -4 l4 5 l0 -19" fill="var(--accent, #b98a4a)" opacity="0.75" stroke="var(--ink-2, #7a7264)" stroke-width="1" stroke-linejoin="round"/>
+              </g>
+              <!-- 桌面线 -->
+              <path d="M30 132 q60 8 120 0" stroke="var(--ink-3, #a89f8d)" stroke-width="2" stroke-linecap="round" fill="none" opacity="0.5"/>
+            </svg>
+          </div>
+          <h2 class="empty-title">追的漫画都看完啦</h2>
+          <p class="empty-desc">泡杯茶歇一歇，养肥了再来——去逛逛探索，或在书库里添几部想追的连载。</p>
           <div class="empty-actions">
             <button type="button" class="btn btn-primary" data-action="goto-discover">
               ${iconHtml('compass', 'icon-sm')}<span>前往探索中心</span>
@@ -506,12 +536,12 @@ export async function renderUpdatesView(container, actions, { skipFetch = false 
         const problemCount = report.challengeCount + report.faultCount;
         showToast(
           problemCount > 0
-            ? `体检完成：${report.healthyCount} 正常，${problemCount} 项待处理`
-            : `体检完成：共 ${report.totalSources} 个源，全部正常`,
+            ? `检查完成：${report.healthyCount} 个来源正常，${problemCount} 项待处理`
+            : `检查完成：共 ${report.totalSources} 个来源，全部顺顺当当`,
           problemCount > 0 ? 'info' : 'success',
         );
       } catch {
-        showToast('源健康体检失败，请稍后重试', 'error');
+        showToast('检查失败，请稍后再试', 'error');
       } finally {
         isAuditingHealth = false;
         renderUpdatesView(container, actions, { skipFetch: true });
@@ -541,4 +571,12 @@ export async function renderUpdatesView(container, actions, { skipFetch = false 
       }
     }
   };
+
+  // v7.6 · 内层重渲染自愈（幂等）：追更/历史切换等交互整体重建后，
+  // 立即为新生的 .segmented 补回液态 pill 与激活项定位（与 #view-root 哨兵双保险）
+  try {
+    enhanceSegmented(container);
+  } catch {
+    // 增强失败绝不拖垮追更渲染
+  }
 }

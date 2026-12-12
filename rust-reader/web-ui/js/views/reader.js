@@ -19,7 +19,13 @@ import {
   showToast,
   esc,
   formatRelativeTime,
+  navigate,
 } from '../state.js';
+import {
+  prefersReducedMotion,
+  haptic,
+  burstParticles,
+} from '../motion.js';
 import { createTranslateController } from './translate-overlay.js';
 import {
   DEFAULT_ENHANCE_STATE,
@@ -864,7 +870,54 @@ function updateHud(session) {
   if (corner) {
     const modeTag = session.prefs.direction === 'webtoon' ? '条漫' : (session.prefs.direction === 'ltr' ? 'LTR' : 'RTL');
     corner.textContent = `${modeTag} · ${rangeText}`;
+    // v7.5 U9 · 页码 pill 微变形：位数变化时横向轻伸缩（弹簧曲线），像呼吸而非跳变
+    const textLen = corner.textContent.length;
+    if (session.lastPillTextLen !== undefined && session.lastPillTextLen !== textLen && !prefersReducedMotion()) {
+      try {
+        corner.animate(
+          [
+            { transform: 'scaleX(1)' },
+            { transform: 'scaleX(1.07) scaleY(0.96)' },
+            { transform: 'scaleX(1)' },
+          ],
+          { duration: 340, easing: 'cubic-bezier(0.34, 1.4, 0.64, 1)', composite: 'replace' },
+        );
+      } catch { /* 动画失败无碍功能 */ }
+    }
+    session.lastPillTextLen = textLen;
   }
+  // v7.5 U9 · 里程碑微光：跨过 25/50/75/100% 时 pill 边缘闪过一次极淡主色 rim（每里程碑每会话仅一次）
+  if (corner && session.pages.length > 1) {
+    const maxVisibleNow = visible.length ? Math.max(...visible) : session.currentPage;
+    const progressRatio = maxVisibleNow / Math.max(1, session.pages.length - 1);
+    if (!session.milestonesHit) session.milestonesHit = new Set();
+    for (const pct of [25, 50, 75, 100]) {
+      if (progressRatio * 100 >= pct && !session.milestonesHit.has(pct)) {
+        session.milestonesHit.add(pct);
+        if (!prefersReducedMotion()) {
+          corner.classList.add('is-milestone-flash');
+          setTimeout(() => corner.classList.remove('is-milestone-flash'), 560);
+        }
+        break;
+      }
+    }
+  }
+  // 底栏页码标签同族轻变形（与角落 pill 同一套呼吸语言）
+  const pageLabelEl = root.querySelector('#reader-page-label');
+  if (pageLabelEl && session.lastHudLabelLen !== undefined
+      && session.lastHudLabelLen !== rangeText.length && !prefersReducedMotion()) {
+    try {
+      pageLabelEl.animate(
+        [
+          { transform: 'scale(1)' },
+          { transform: 'scale(1.08)' },
+          { transform: 'scale(1)' },
+        ],
+        { duration: 300, easing: 'cubic-bezier(0.34, 1.4, 0.64, 1)' },
+      );
+    } catch { /* 动画失败无碍功能 */ }
+  }
+  session.lastHudLabelLen = rangeText.length;
   const scrubber = root.querySelector('#reader-scrubber');
   if (scrubber) {
     scrubber.value = String(session.currentPage);
@@ -1056,7 +1109,10 @@ function updateNextChapterPrompt(session, root) {
   const slot = root.querySelector('#reader-next-chapter-slot');
   if (!slot) return;
   const nextCh = getNextChapter(session);
+  // v7.6 · 庆祝层存续期间（含消散动画）绝不渲染章节结束卡——两套完成语义绝不叠罗汉同屏互搏
+  const celebrationActive = Boolean(session.celebrationVisible) || Boolean(root.querySelector('.reader-complete-layer'));
   const shouldShow = !session.destroyed
+    && !celebrationActive
     && isOnLastPage(session)
     && session.jumpBackPage === null;
 
@@ -1951,7 +2007,7 @@ function stepPage(session, root, delta, { fromAutoRead = false, fromHudButton = 
       persistProgressNow(session, { completed: true });
       bridge.haptic('light');
       triggerEdgeBump(root, delta, session.prefs.direction === 'rtl');
-      showToast('已读完本册最后一页', 'success', 1800);
+      showCompletionCelebration(session, root);
       return false;
     }
   }
@@ -2616,6 +2672,158 @@ function openThumbsDrawer(session, root) {
   });
 }
 
+/**
+ * v7.5 U9 · 书签缎带：一小段 2D 缎带从阅读区顶边落入（轻摆 settle）+ 触感，
+ * 停留片刻后优雅收向角落淡出，结束即移除 DOM。
+ * reduced-motion：无落入动画，角落指示短暂闪现。
+ */
+function showBookmarkRibbon(session, root) {
+  if (!root || session.destroyed) return;
+  root.querySelector('.reader-bookmark-ribbon')?.remove();
+  root.querySelector('.reader-bookmark-corner-flash')?.remove();
+
+  if (prefersReducedMotion()) {
+    const flash = document.createElement('div');
+    flash.className = 'reader-bookmark-corner-flash';
+    flash.setAttribute('aria-hidden', 'true');
+    root.appendChild(flash);
+    setTimeout(() => flash.remove(), 1200);
+    return;
+  }
+
+  const ribbon = document.createElement('div');
+  ribbon.className = 'reader-bookmark-ribbon';
+  ribbon.setAttribute('aria-hidden', 'true');
+  ribbon.innerHTML = `<svg viewBox="0 0 22 34" width="22" height="34" aria-hidden="true">
+    <path d="M1 0h20v32l-10-7.5L1 32V0z" fill="currentColor"/>
+  </svg>`;
+  root.appendChild(ribbon);
+  haptic('light');
+  // 落入 → settle 由 CSS keyframes 完成；900ms 后收向角落淡出
+  setTimeout(() => {
+    if (!ribbon.isConnected) return;
+    ribbon.classList.add('is-retiring');
+    setTimeout(() => ribbon.remove(), 420);
+  }, 1300);
+}
+
+/**
+ * v7.5 U10 · 读完一卷的温暖庆祝时刻：水墨印章敲章入场 + 暖金微粒 + 光晕扩散 +
+ * 下一步温润 pills。非阻塞（pointer-events 透明）、点即消散、临时 DOM 全清理。
+ */
+function showCompletionCelebration(session, root) {
+  if (!root || session.destroyed || session.celebrationShown) return;
+  session.celebrationShown = true;
+  root.querySelector('.reader-complete-layer')?.remove();
+
+  // v7.6 · 庆祝独占舞台：立即清掉已渲染的章节结束卡，并阻断其生命周期内重建。
+  // 提前失效 prompt 缓存 key，保证庆祝消散后能干净恢复「返回书库」出口。
+  session.celebrationVisible = true;
+  session.nextChapterPromptKey = '';
+  const endSlot = root.querySelector('#reader-next-chapter-slot');
+  if (endSlot) endSlot.innerHTML = '';
+
+  const reduced = prefersReducedMotion();
+  const nextCh = getNextChapter(session);
+  const layer = document.createElement('div');
+  layer.className = 'reader-complete-layer';
+  layer.setAttribute('role', 'status');
+  layer.setAttribute('aria-label', '本册已读完');
+  layer.innerHTML = `
+    <div class="reader-complete-glow" aria-hidden="true"></div>
+    <div class="reader-complete-stack">
+      <div class="reader-complete-seal" aria-hidden="true">
+        <svg viewBox="0 0 120 120" width="104" height="104">
+          <defs>
+            <filter id="seal-rough" x="-20%" y="-20%" width="140%" height="140%">
+              <feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="2" result="noise"/>
+              <feDisplacementMap in="SourceGraphic" in2="noise" scale="2.6"/>
+            </filter>
+          </defs>
+          <g filter="url(#seal-rough)">
+            <circle cx="60" cy="60" r="52" fill="none" stroke="currentColor" stroke-width="4.5" opacity="0.92"/>
+            <circle cx="60" cy="60" r="44" fill="none" stroke="currentColor" stroke-width="1.4" opacity="0.5"/>
+            <text x="60" y="52" text-anchor="middle" font-size="30" font-weight="700"
+                  fill="currentColor" font-family="serif" letter-spacing="4">读</text>
+            <text x="60" y="86" text-anchor="middle" font-size="30" font-weight="700"
+                  fill="currentColor" font-family="serif" letter-spacing="4">完</text>
+          </g>
+        </svg>
+      </div>
+      <div class="reader-complete-caption">${esc(session.chapterTitle || session.title || '本册')} · 读完啦</div>
+      <div class="reader-complete-pills">
+        ${nextCh ? `<button type="button" class="reader-complete-pill is-primary" data-celebrate="next"><span>下一卷</span>${iconHtml('chevron-right', 'icon-sm')}</button>` : ''}
+        <button type="button" class="reader-complete-pill" data-celebrate="note"><span>写句读后感</span></button>
+        <button type="button" class="reader-complete-pill" data-celebrate="library"><span>回到书库</span></button>
+      </div>
+    </div>
+  `;
+  root.appendChild(layer);
+
+  if (!reduced) {
+    haptic('success');
+    // 敲章定影瞬间迸发暖金微粒（低频罕见时刻，符合频率定律）
+    const seal = layer.querySelector('.reader-complete-seal');
+    setTimeout(() => {
+      if (seal?.isConnected) {
+        burstParticles(seal, {
+          count: 12,
+          colors: ['#E8B94A', '#D9644A', '#F5D98B', '#C74B36'],
+          spread: 44,
+          duration: 900,
+          shape: 'dot',
+        });
+      }
+    }, 380);
+  }
+
+  let dismissed = false;
+  const dismiss = () => {
+    if (dismissed) return;
+    dismissed = true;
+    layer.classList.add('is-dismissing');
+    setTimeout(() => {
+      layer.remove();
+      // v7.6 · 庆祝谢幕后恢复干净的出口：用户留在末页时章节结束卡温和回归
+      session.celebrationVisible = false;
+      if (!session.destroyed && root.isConnected) {
+        session.nextChapterPromptKey = '';
+        updateNextChapterPrompt(session, root);
+      }
+    }, reduced ? 40 : 260);
+  };
+
+  // 敲章定影后才允许点散，避免事件同帧误吞；点任意处立即消散，绝不阻塞
+  setTimeout(() => {
+    layer.addEventListener('pointerdown', dismiss);
+  }, 60);
+  setTimeout(dismiss, 6000); // 兜底自动消散
+
+  layer.querySelectorAll('[data-celebrate]').forEach((btn) => {
+    btn.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+    });
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const act = btn.dataset.celebrate;
+      dismiss();
+      haptic('light');
+      if (act === 'next') {
+        switchChapter(session, 1);
+      } else if (act === 'library') {
+        closeReader().then(() => navigate('library'));
+      } else if (act === 'note') {
+        // 详情页暂无独立读后感输入，先回到详情页承接后续笔记能力
+        const bookId = session.bookId;
+        closeReader().then(() => {
+          if (bookId) navigate('detail', { bookId });
+          else navigate('library');
+        });
+      }
+    });
+  });
+}
+
 async function openBookmarksDrawer(session, root) {
   if (session.online || !session.bookId) return;
   let list = [];
@@ -2732,6 +2940,7 @@ async function openBookmarksDrawer(session, root) {
         bindRows();
         bridge.haptic('success');
         showToast('已收藏当前页书签', 'success');
+        showBookmarkRibbon(session, root);
       });
     },
   });

@@ -10,6 +10,12 @@ import { sse } from './sse.js';
 import { bridge } from './bridge.js';
 import { iconHtml } from './icons.js';
 import {
+  morphPill,
+  staggerIn,
+  enhanceSegmented,
+  prefersReducedMotion,
+} from './motion.js';
+import {
   store,
   VALID_THEMES,
   applyThemeDom,
@@ -48,6 +54,104 @@ const NAV_ITEMS = [
 ];
 
 let renderSeq = 0;
+
+/* ── v7.5 U2 · 液态导航指示器状态 ── */
+let lastNavTab = null;
+let lastUnreadBadgeText = '';
+let sidebarResizeObserved = false;
+
+/* ── v7.6 · 分段液态 pill 自愈哨兵 ──
+   书库/追更/设置等视图存在大量「内层重渲染」（container.innerHTML 整体重建），
+   重建出来的 .segmented 是全新裸节点：没有 pill、没有监听器。
+   这里的 MutationObserver 盯守 #view-root 子树任何节点替换，rAF 合帧去抖后
+   幂等扫描增强——任何内层重渲染都会自动复活液态 pill，绝不依赖各视图记得手动补调。 */
+let segmentedWatchRaf = 0;
+function scheduleSegmentedReEnhance() {
+  if (segmentedWatchRaf) return;
+  segmentedWatchRaf = requestAnimationFrame(() => {
+    segmentedWatchRaf = 0;
+    const viewRoot = document.getElementById('view-root');
+    if (!viewRoot) return;
+    try {
+      enhanceSegmented(viewRoot);
+    } catch {
+      // 增强失败绝不拖垮渲染
+    }
+  });
+}
+
+let segmentedWatchInstalled = false;
+function installSegmentedViewWatcher() {
+  if (segmentedWatchInstalled) return;
+  const viewRoot = document.getElementById('view-root');
+  if (!viewRoot) return;
+  segmentedWatchInstalled = true;
+  new MutationObserver(scheduleSegmentedReEnhance)
+    .observe(viewRoot, { childList: true, subtree: true });
+}
+
+/** 小图标 1→1.12→1 轻弹（WAAPI，reduced-motion 自动略过） */
+function popIcon(el) {
+  if (!el || prefersReducedMotion() || typeof el.animate !== 'function') return;
+  try {
+    el.animate(
+      [
+        { transform: 'scale(1)' },
+        { transform: 'scale(1.12)', offset: 0.45 },
+        { transform: 'scale(1)' },
+      ],
+      { duration: 240, easing: 'cubic-bezier(0.5, 1.6, 0.4, 1)' },
+    );
+  } catch {
+    // ignore
+  }
+}
+
+/** 未读角标数字弹簧跳动（Threads counter spring 语义） */
+function bounceBadge(el) {
+  if (!el || prefersReducedMotion() || typeof el.animate !== 'function') return;
+  try {
+    el.animate(
+      [
+        { transform: 'scale(1)' },
+        { transform: 'scale(1.28)', offset: 0.4 },
+        { transform: 'scale(1)' },
+      ],
+      { duration: 260, easing: 'cubic-bezier(0.5, 1.6, 0.4, 1)' },
+    );
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * 渲染后驱动共享液态胶囊/指示条滑向激活项。
+ * 状态存于容器 WeakMap——HTML 重建后仍能衔接上次位置，形成连贯滑行。
+ */
+function syncLiquidNavIndicators() {
+  requestAnimationFrame(() => {
+    const activeTab = store.route === 'detail' ? (store.previousRoute || 'library') : store.route;
+
+    const bottomNav = document.getElementById('bottom-nav');
+    if (bottomNav) {
+      const active = bottomNav.querySelector(`.bottom-nav-item[data-nav="${activeTab}"]`);
+      if (active) morphPill(bottomNav, '.nav-liquid-pill', active, { orientation: 'horizontal', stretch: 1.12 });
+    }
+
+    const sidebarLinks = document.getElementById('sidebar-links');
+    if (sidebarLinks) {
+      const active = sidebarLinks.querySelector(`.sidebar-item[data-nav="${activeTab}"]`);
+      if (active) morphPill(sidebarLinks, '.sidebar-liquid-bar', active, { orientation: 'vertical', stretch: 1.1, fixedCross: true });
+      if (!sidebarResizeObserved && typeof ResizeObserver === 'function') {
+        sidebarResizeObserved = true;
+        new ResizeObserver(() => {
+          const act = sidebarLinks.querySelector('.sidebar-item.active');
+          if (act) morphPill(sidebarLinks, '.sidebar-liquid-bar', act, { orientation: 'vertical', stretch: 1.1, fixedCross: true });
+        }).observe(sidebarLinks);
+      }
+    }
+  });
+}
 
 function getUnreadUpdatesTotal() {
   return (store.updates || []).reduce((sum, g) => sum + (Number(g.unread_count) || 0), 0);
@@ -146,13 +250,63 @@ function renderNavigation() {
   if (nightIcon) {
     nightIcon.innerHTML = iconHtml(store.appSettings.night_override ? 'sun' : 'moon', 'icon-sm');
   }
+
+  // ── v7.5 U2 · 液态胶囊滑行 + 图标轻弹 + 角标弹簧 ──
+  const tabChanged = lastNavTab !== null && lastNavTab !== activeTab;
+  if (tabChanged) {
+    document.querySelectorAll(`.bottom-nav-item[data-nav="${activeTab}"] .icon, .sidebar-item[data-nav="${activeTab}"] .icon`)
+      .forEach((icon) => popIcon(icon));
+  }
+  lastNavTab = activeTab;
+  if (badgeText && badgeText !== lastUnreadBadgeText) {
+    document.querySelectorAll('.bottom-nav-item .nav-badge, .sidebar-item .nav-badge')
+      .forEach((b) => bounceBadge(b));
+  }
+  lastUnreadBadgeText = badgeText;
+  syncLiquidNavIndicators();
 }
+
+/**
+ * v7.5 U3 · 视图转场编排辅助：转场类清理（防快速连点残留卡死 pointer-events）
+ */
+function clearViewTransitionClasses(container) {
+  container.classList.remove('is-view-exiting', 'is-view-entering', 'view-enter-forward', 'view-enter-back');
+}
+
+/** 主列表错峰入场的目标卡片选择器（最多前 12 个参与，其余直接显示） */
+const STAGGER_SELECTOR = '.book-card, .manga-tile, .series-card, .surface-card, [data-book-id], .update-row';
 
 async function renderActiveView({ skipFetch = false } = {}) {
   const container = document.getElementById('view-root');
   if (!container) return;
   const seq = ++renderSeq;
   renderNavigation();
+
+  // ── v7.5 U3 · 编辑级转场：方向感明确（前进升入 / 后退沉降 / 平级轻起） ──
+  const prevRoute = container.dataset.renderedRoute || '';
+  const targetRoute = store.route;
+  const routeChanged = prevRoute && prevRoute !== targetRoute;
+  const canChoreograph = Boolean(routeChanged && container.firstElementChild && !prefersReducedMotion());
+
+  if (canChoreograph) {
+    // 旧内容更快离场（140ms, 4px），随后新内容进入——绝不两方向共用同一动画
+    clearViewTransitionClasses(container);
+    container.classList.add('is-view-exiting');
+    await new Promise((r) => setTimeout(r, 150));
+    if (seq !== renderSeq) return; // 被更新的导航接管：类清理由新流程负责
+  }
+  clearViewTransitionClasses(container);
+  container.dataset.renderedRoute = targetRoute;
+
+  if (canChoreograph) {
+    const kind = targetRoute === 'detail' ? 'forward' : (prevRoute === 'detail' ? 'back' : 'peer');
+    container.classList.add('is-view-entering');
+    if (kind === 'forward') container.classList.add('view-enter-forward');
+    else if (kind === 'back') container.classList.add('view-enter-back');
+    container.addEventListener('animationend', () => clearViewTransitionClasses(container), { once: true });
+    // 保险丝：animationend 万一丢失也绝不残留类名
+    setTimeout(() => clearViewTransitionClasses(container), 460);
+  }
 
   try {
     switch (store.route) {
@@ -189,6 +343,18 @@ async function renderActiveView({ skipFetch = false } = {}) {
       </div>
     `;
     container.querySelector('#view-retry-btn')?.addEventListener('click', () => renderActiveView());
+    return;
+  }
+
+  // ── v7.5 U3 · 新视图主卡片错峰入场 + 分段控件自动液态指示 ──
+  if (seq !== renderSeq) return;
+  if (canChoreograph) {
+    staggerIn(container, STAGGER_SELECTOR, { dy: 12, step: 28, maxItems: 12, duration: 260 });
+  }
+  try {
+    enhanceSegmented(container);
+  } catch {
+    // ignore
   }
 }
 
@@ -468,6 +634,7 @@ async function bootstrap() {
   setApiErrorNotifier(showToast);
   applyThemeDom();
   bindShellEvents();
+  installSegmentedViewWatcher();
   renderNavigation();
   bindSseEvents();
 

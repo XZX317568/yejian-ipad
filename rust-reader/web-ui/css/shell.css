@@ -10,6 +10,29 @@
   width: 100%;
   max-width: 100%;
   background: var(--bg);
+  /* v7.5 U4 · Sheet 打开时整个背后的世界缩小退后（iOS 标志性纵深，纯 2D） */
+  transform-origin: center 42%;
+  transition: transform var(--t-sheet) var(--ease-sheet),
+              filter var(--t-sheet) var(--ease-sheet),
+              border-radius var(--t-sheet) var(--ease-sheet);
+  will-change: transform;
+}
+
+.app-shell.is-sheet-present {
+  transform: scale(0.972);
+  border-radius: 20px;
+  filter: brightness(0.95);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-shell {
+    transition: none;
+  }
+  .app-shell.is-sheet-present {
+    transform: none;
+    border-radius: 0;
+    filter: none;
+  }
 }
 
 /* ── 横屏极简左侧栏（默认隐藏，在横屏宽屏激活） ── */
@@ -67,6 +90,7 @@
 }
 
 .sidebar-links {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -74,6 +98,8 @@
 }
 
 .sidebar-item {
+  position: relative;
+  z-index: 1;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -99,11 +125,22 @@
   transform: scale(var(--press-scale));
 }
 
+/* v7.5 U2：激活态背景让位给共享液态指示条，文字只留色彩与字重变化 */
 .sidebar-item.active {
-  background: var(--bg-elevated);
   color: var(--ink);
   font-weight: 600;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+}
+
+/* v7.5 U2 · 侧栏共享液态指示条（沿激活项左缘上下滑行） */
+.sidebar-liquid-bar {
+  position: absolute;
+  z-index: 0;
+  width: 3px;
+  left: 0;
+  top: 0;
+  border-radius: var(--r-pill);
+  background: var(--accent);
+  pointer-events: none;
 }
 
 .sidebar-item .nav-badge {
@@ -199,6 +236,70 @@
   min-width: 0;
 }
 
+/* ==========================================================================
+   v7.5 U3 · 编辑级视图转场编排（transform/opacity only）
+   - 平级 tab：旧视图快退（4px），新视图 8px 编辑感升起 + 主卡片错峰入场
+   - 深入详情：向上升入；返回：向下沉降——方向感绝不混用
+   ========================================================================== */
+.view-root {
+  will-change: opacity, transform;
+}
+
+.view-root.is-view-exiting {
+  opacity: 0;
+  transform: translateY(4px);
+  transition: opacity 140ms var(--ease-apple),
+              transform 140ms var(--ease-apple);
+  pointer-events: none;
+}
+
+.view-root.is-view-entering {
+  animation: view-enter-rise var(--t-view) var(--ease-out-expo) both;
+}
+
+/* 前进（书库→详情）：升得更多、更有纵深 */
+.view-root.is-view-entering.view-enter-forward {
+  animation-name: view-enter-forward;
+}
+
+/* 后退（详情→书库）：轻轻向下沉降归位 */
+.view-root.is-view-entering.view-enter-back {
+  animation-name: view-enter-back;
+}
+
+@keyframes view-enter-rise {
+  from { opacity: 0; transform: translateY(8px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes view-enter-forward {
+  from { opacity: 0; transform: translateY(24px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes view-enter-back {
+  from { opacity: 0; transform: translateY(14px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .view-root.is-view-exiting {
+    transform: none;
+    transition: opacity 110ms linear;
+  }
+  .view-root.is-view-entering,
+  .view-root.is-view-entering.view-enter-forward,
+  .view-root.is-view-entering.view-enter-back {
+    animation-name: view-enter-fade-only;
+    animation-duration: 110ms;
+  }
+}
+
+@keyframes view-enter-fade-only {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+
 /* ── 竖屏 / 分屏底部 Apple Books 悬浮毛玻璃胶囊导航 ── */
 .bottom-nav {
   position: fixed;
@@ -220,8 +321,23 @@
   box-shadow: var(--shadow-nav-pill), inset 0 1px 0 var(--glass-highlight);
 }
 
+/* v7.5 U2 · 单一共享液态胶囊：在所有 tab 之下滑行形变，绝不触发布局 */
+.nav-liquid-pill {
+  position: absolute;
+  z-index: 0;
+  left: 0;
+  top: 0;
+  border-radius: var(--r-pill);
+  background: var(--accent-soft);
+  box-shadow: inset 0 1px 0 var(--glass-highlight), 0 1px 4px rgba(0, 0, 0, 0.06);
+  transform-origin: center center;
+  will-change: transform;
+  pointer-events: none;
+}
+
 .bottom-nav-item {
   position: relative;
+  z-index: 1;
   flex: 1 1 0;
   min-width: 0;
   min-height: 50px;
@@ -235,8 +351,7 @@
   color: var(--ink-2);
   font-size: 11px;
   font-weight: 600;
-  transition: background-color var(--t-fast) var(--ease-apple),
-              color var(--t-fast) var(--ease-apple),
+  transition: color var(--t-fast) var(--ease-apple),
               transform var(--t-fast) var(--ease-spring);
 }
 
@@ -244,10 +359,15 @@
   transform: scale(var(--press-scale));
 }
 
+/* v7.5 U2：激活背景让位给共享液态胶囊，按钮本体只承担色彩过渡 */
 .bottom-nav-item.active {
-  background: var(--accent-soft);
   color: var(--accent-text);
-  box-shadow: inset 0 1px 0 var(--glass-highlight), 0 1px 4px rgba(0, 0, 0, 0.06);
+}
+
+/* v7.5 U2 · 激活图标 1→1.12→1 轻弹 + 未读角标弹簧跳动（WAAPI 触发，reduced-motion 自动略过） */
+.bottom-nav-item .icon,
+.sidebar-item .icon {
+  transform-origin: center center;
 }
 
 .bottom-nav-item .nav-badge {

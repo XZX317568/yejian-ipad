@@ -442,12 +442,15 @@ export function openVaultPinModal({ mode = 'unlock', onSuccess } = {}) {
 /**
  * 作品卡片快捷操作菜单（支持一键移入/移出私密书房）
  */
-export function openBookQuickMenuModal(book, { inVault, onToggleVault, onRead, onDetail } = {}) {
+export function openBookQuickMenuModal(book, { inVault, onToggleVault, onToggleFavorite, onRead, onDetail } = {}) {
   if (!book) return;
   const vaultLabel = inVault ? '移出私密书房' : '移入私密书房';
   const vaultDesc = inVault
     ? '恢复在主书库与继续阅读中正常显示'
     : '隐藏此作品，仅在输入 PIN 解锁私密书房后可见';
+  const isFav = Boolean(book.favorite);
+  const favLabel = isFav ? '取消收藏' : '收藏';
+  const favDesc = isFav ? '从收藏中移除，仍保留在书库' : '标记为心头好，随时快速找到';
 
   openModal({
     title: book.title || '作品操作',
@@ -459,6 +462,13 @@ export function openBookQuickMenuModal(book, { inVault, onToggleVault, onRead, o
           <span class="vault-menu-copy">
             <span class="vault-menu-title">立即阅读</span>
             <span class="vault-menu-desc">从上次阅读进度继续</span>
+          </span>
+        </button>
+        <button type="button" class="vault-menu-item" data-menu-act="favorite">
+          <span class="vault-menu-icon ${isFav ? 'is-fav' : ''}">${iconHtml(isFav ? 'heart-fill' : 'heart', 'icon-sm')}</span>
+          <span class="vault-menu-copy">
+            <span class="vault-menu-title">${esc(favLabel)}</span>
+            <span class="vault-menu-desc">${esc(favDesc)}</span>
           </span>
         </button>
         <button type="button" class="vault-menu-item" data-menu-act="detail">
@@ -485,6 +495,11 @@ export function openBookQuickMenuModal(book, { inVault, onToggleVault, onRead, o
         const item = e.target.closest('[data-menu-act]');
         if (!item) return;
         const act = item.getAttribute('data-menu-act');
+        if (act === 'favorite' && typeof onToggleFavorite === 'function') {
+          close();
+          onToggleFavorite(book, item);
+          return;
+        }
         close();
         if (act === 'read' && typeof onRead === 'function') {
           onRead(book);

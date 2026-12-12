@@ -11,6 +11,10 @@ import {
   esc,
   bookProgressPercent,
 } from '../state.js';
+import {
+  prefersReducedMotion,
+  staggerIn,
+} from '../motion.js';
 
 export const SERIES_MODE_STORAGE_KEY = 'yejian_library_series_mode_v1';
 export const READING_FLOW_STORAGE_KEY = 'yejian_reading_flow_v1';
@@ -303,6 +307,30 @@ export function openSeriesModal(series, { onReadBook, onOpenDetail } = {}) {
       <button type="button" class="btn btn-secondary" data-modal-close>关闭</button>
     `,
     onMount: (panel, close) => {
+      // v7.5 · U8：各卷封面以弧线扇形错峰入场（rotate + translate 纯 2D，40ms stagger）
+      if (!prefersReducedMotion()) {
+        const thumbs = Array.from(panel.querySelectorAll('.series-vol-thumb')).slice(0, 14);
+        thumbs.forEach((thumb, i) => {
+          if (typeof thumb.animate !== 'function') return;
+          const rot = Math.min(14, 4 + i * 4);
+          const dx = Math.min(28, 8 + i * 6);
+          try {
+            thumb.animate(
+              [
+                { opacity: 0, transform: `translate(${dx}px, 10px) rotate(${rot}deg)` },
+                { opacity: 1, transform: 'translate(0px, 0px) rotate(0deg)' },
+              ],
+              {
+                duration: 340,
+                delay: 60 + i * 40,
+                easing: 'cubic-bezier(0.22, 1.08, 0.36, 1)',
+                fill: 'backwards',
+              },
+            );
+          } catch { /* 动画失败无碍功能 */ }
+        });
+        staggerIn(panel, '.series-vol-info', { dy: 8, step: 40, maxItems: 14, duration: 300 });
+      }
       panel.addEventListener('click', (e) => {
         const readBtn = e.target.closest('[data-series-read]');
         if (readBtn) {

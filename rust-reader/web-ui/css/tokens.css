@@ -125,6 +125,17 @@
   --t-base: 240ms;
   --t-slow: 340ms;
 
+  /* ── v7.5 运动物理令牌（U1 · beUI 运动规范：频率与编排成反比） ── */
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);       /* 进场黄金曲线：急出缓落 */
+  --ease-inout-circ: cubic-bezier(0.77, 0, 0.175, 1);   /* 同屏位移（指示器滑行） */
+  --ease-spring-gentle: cubic-bezier(0.34, 1.4, 0.64, 1);  /* 轻过冲：仅小型元素 */
+  --ease-spring-snappy: cubic-bezier(0.5, 1.6, 0.4, 1);    /* 指示器滑动 / 计数器跳动 */
+  --t-press: 120ms;   /* 按压反馈（高频近乎瞬时） */
+  --t-pop: 180ms;     /* 小元素弹出 / Toast 进出场 */
+  --t-view: 300ms;    /* 视图转场 */
+  --t-sheet: 380ms;   /* Sheet 模态开合一拍 */
+  --t-hero: 520ms;    /* 罕见编排时刻（低频才配使用） */
+
   /* ── 布局与安全区参数 ── */
   --sidebar-w: 220px;
   --content-max: 1120px;
@@ -134,7 +145,7 @@
   --safe-bottom: env(safe-area-inset-bottom, 0px);
   --safe-left: env(safe-area-inset-left, 0px);
   --safe-right: env(safe-area-inset-right, 0px);
-  --bottom-nav-clearance: calc(92px + var(--safe-bottom));
+  --bottom-nav-clearance: calc(96px + var(--safe-bottom));
 
   /* ── Z-Index 层级栈 ── */
   --z-base: 1;
@@ -327,5 +338,14 @@
     --t-fast: 1ms;
     --t-base: 1ms;
     --t-slow: 1ms;
+    /* v7.5 reduced-motion 哲学：去位移 / 过冲 / 视差 / 粒子，
+       但保留 opacity / color 过渡的「语义」（beUI：keep meaning, remove travel） */
+    --ease-spring-gentle: var(--ease-out-expo);
+    --ease-spring-snappy: var(--ease-out-expo);
+    --t-press: 60ms;
+    --t-pop: 110ms;
+    --t-view: 110ms;
+    --t-sheet: 130ms;
+    --t-hero: 130ms;
   }
 }

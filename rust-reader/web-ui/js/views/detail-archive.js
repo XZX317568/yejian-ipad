@@ -6,6 +6,7 @@
    ========================================================================== */
 
 import { bridge } from '../bridge.js';
+import { prefersReducedMotion, haptic } from '../motion.js';
 
 export const ARCHIVE_STORAGE_KEY = 'yejian_personal_archive_v1';
 
@@ -232,7 +233,26 @@ export function mountPersonalArchiveCard(host, { bookId, onToast } = {}) {
       btn.setAttribute('aria-pressed', starVal === state.rating ? 'true' : 'false');
       btn.replaceChildren(createStarSvg(filled));
     });
-    ratingText.textContent = state.rating > 0 ? `${state.rating} / 5 星` : '未评分';
+    ratingText.textContent = state.rating > 0 ? `${state.rating} / 5 星` : '读后感觉如何？';
+  };
+
+  // v7.5 U12b：评分瞬间星星弹簧填入（scale 弹一下），已填星逐颗错峰绽放
+  const popStars = (count) => {
+    if (prefersReducedMotion() || count <= 0) return;
+    starButtons.slice(0, count).forEach((btn, idx) => {
+      if (typeof btn.animate !== 'function') return;
+      try {
+        btn.animate(
+          [
+            { transform: 'scale(1)' },
+            { transform: 'scale(1.38)', offset: 0.35 },
+            { transform: 'scale(0.92)', offset: 0.7 },
+            { transform: 'scale(1)' },
+          ],
+          { duration: 380, delay: idx * 32, easing: 'cubic-bezier(0.34, 1.56, 0.64, 1)' },
+        );
+      } catch { /* 动画失败无碍评分功能 */ }
+    });
   };
 
   for (let i = 1; i <= 5; i += 1) {
@@ -253,7 +273,8 @@ export function mountPersonalArchiveCard(host, { bookId, onToast } = {}) {
       hoverRating = 0;
       state = saveBookArchive(key, { rating: nextRating });
       syncStarsUi();
-      bridge.haptic('light');
+      popStars(nextRating);
+      haptic('light');
       showHint(nextRating > 0 ? `已评 ${nextRating} 星` : '已取消评分', 'saved');
     });
     starButtons.push(btn);
@@ -284,7 +305,27 @@ export function mountPersonalArchiveCard(host, { bookId, onToast } = {}) {
   const noteLabel = createEl('label', 'archive-row-label', '一句话短评');
   const noteInputId = `archive-note-${key.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
   noteLabel.setAttribute('for', noteInputId);
-  const noteCount = createEl('span', 'archive-note-count', `${state.note.length}/${MAX_NOTE_LENGTH}`);
+  // v7.5 U12b：字数统计弱呈现——空时不占视觉，输入后淡示「已写 N 字」，临近上限才醒目
+  const NEAR_LIMIT_AT = MAX_NOTE_LENGTH - 20;
+  const noteCount = createEl('span', 'archive-note-count');
+  const syncNoteCount = () => {
+    const len = noteInput ? noteInput.value.length : state.note.length;
+    if (len === 0) {
+      noteCount.textContent = '';
+      noteCount.hidden = true;
+      return;
+    }
+    noteCount.hidden = false;
+    if (len >= NEAR_LIMIT_AT) {
+      noteCount.textContent = `${len}/${MAX_NOTE_LENGTH}`;
+      noteCount.style.color = 'var(--amber)';
+      noteCount.style.fontWeight = '600';
+    } else {
+      noteCount.textContent = `已写 ${len} 字`;
+      noteCount.style.color = '';
+      noteCount.style.fontWeight = '';
+    }
+  };
   noteHeader.appendChild(noteLabel);
   noteHeader.appendChild(noteCount);
 
@@ -313,7 +354,7 @@ export function mountPersonalArchiveCard(host, { bookId, onToast } = {}) {
   noteInput.addEventListener('input', () => {
     const val = noteInput.value.slice(0, MAX_NOTE_LENGTH);
     if (noteInput.value !== val) noteInput.value = val;
-    noteCount.textContent = `${val.length}/${MAX_NOTE_LENGTH}`;
+    syncNoteCount();
     showHint('保存中…', 'saving');
     if (debounceTimer) clearTimeout(debounceTimer);
     debounceTimer = setTimeout(() => {
@@ -339,6 +380,7 @@ export function mountPersonalArchiveCard(host, { bookId, onToast } = {}) {
 
   syncStatusUi();
   syncStarsUi();
+  syncNoteCount();
   host.appendChild(card);
 
   return () => {

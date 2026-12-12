@@ -18,6 +18,7 @@ import {
   bookProgressPercent,
   formatRelativeTime,
 } from '../state.js';
+import { burstParticles, springTo, haptic } from '../motion.js';
 import { mountPersonalArchiveCard } from './detail-archive.js';
 
 // 当前会话按 work_id 缓存 AI 防剧透前情提要，避免重复请求
@@ -322,9 +323,6 @@ export async function renderDetailView(container, actions, bookId) {
           ${iconHtml('chevron-left', 'icon-sm')}<span>返回</span>
         </button>
         <div class="page-actions">
-          <button type="button" class="icon-btn ${book.favorite ? 'active' : ''}" data-action="toggle-fav" aria-label="收藏">
-            ${iconHtml(book.favorite ? 'heart-fill' : 'heart')}
-          </button>
           <button type="button" class="icon-btn" data-action="edit-meta" aria-label="编辑信息" title="编辑标题与分类">
             ${iconHtml('edit')}
           </button>
@@ -371,20 +369,16 @@ export async function renderDetailView(container, actions, bookId) {
               <button type="button" class="btn btn-primary detail-read-cta" data-action="read-now">
                 ${iconHtml('book-open', 'icon-sm')}<span>${esc(primaryReadText)}</span>
               </button>
-              <button type="button" class="btn btn-secondary" data-action="migrate">
-                ${iconHtml('swap', 'icon-sm')}<span>换源迁移</span>
+              <button type="button" class="icon-btn detail-fav-btn ${book.favorite ? 'is-fav' : ''}"
+                      data-action="toggle-fav"
+                      aria-label="${book.favorite ? '取消收藏' : '收藏'}"
+                      aria-pressed="${book.favorite ? 'true' : 'false'}"
+                      title="${book.favorite ? '取消收藏' : '收藏'}">
+                ${iconHtml(book.favorite ? 'heart-fill' : 'heart')}
               </button>
-              <button type="button" class="btn btn-secondary" data-action="glossary">
-                ${iconHtml('glossary', 'icon-sm')}<span>本书术语表</span>
-              </button>
-              <button type="button" class="btn btn-secondary" data-action="characters">
-                ${iconHtml('users', 'icon-sm')}<span>角色人设</span>
-              </button>
-              <button type="button" class="btn btn-secondary detail-recap-btn" data-action="recap">
-                ${iconHtml('sparkles', 'icon-sm')}<span>AI 前情提要（防剧透）</span>
-              </button>
-              <button type="button" class="btn btn-danger" data-action="soft-delete">
-                ${iconHtml('trash', 'icon-sm')}<span>移入回收站</span>
+              <button type="button" class="icon-btn detail-overflow-btn" data-action="overflow-menu"
+                      aria-label="更多操作" aria-haspopup="menu" title="更多操作">
+                ${iconHtml('more')}
               </button>
             </div>
           </div>
@@ -471,6 +465,81 @@ export async function renderDetailView(container, actions, bookId) {
     });
   }
 
+  // v7.5 U12a：溢出菜单内的动作与既有 data-action 复用同一批函数，功能零删减
+  const openGlossary = () => actions.openGlossaryDrawer(workId, book.title);
+  const openCharacters = () => actions.openCharactersDrawer(workId, book.title);
+  const openRecap = () => {
+    bridge.haptic('light');
+    openRecapModal({ workId, workTitle: book.title });
+  };
+  const openMigration = () => {
+    actions.openMigrationModal({
+      fromSourceId: sourceId || 'local',
+      fromMangaKey: chapterLink?.metadata?.manga_id || book.id,
+      mangaTitle: book.title,
+      bookId: book.id,
+      chapters: chapters.map((ch) => ({
+        chapter_id: String(ch.id || ch.book_id || book.id),
+        title: ch.title || book.title,
+        chapter_number: ch.chapter_number ?? null,
+        volume_number: ch.volume_number ?? null,
+        current_page: Number(ch.current_page) || 0,
+        page_count: Number(ch.page_count) || 0,
+        completed: Boolean(ch.completed),
+        explicitly_unread: Boolean(ch.explicitly_unread),
+      })),
+    });
+  };
+  const softDelete = async () => {
+    await api.softDeleteBook(book.id);
+    showToast('已移入回收站，可随时恢复', 'info');
+    navigate('library');
+  };
+
+  // 溢出菜单 action sheet：常用动作依次排列，「移入回收站」danger 红钉在最底部
+  const openDetailOverflowMenu = () => {
+    bridge.haptic('light');
+    const items = [
+      { act: 'migrate', icon: 'swap', label: '换源迁移' },
+      { act: 'glossary', icon: 'glossary', label: '本书术语表' },
+      { act: 'characters', icon: 'users', label: '角色人设' },
+      { act: 'recap', icon: 'sparkles', label: 'AI 前情提要（防剧透）', cls: 'detail-recap-btn' },
+    ];
+    openModal({
+      title: book.title,
+      sheet: true,
+      bodyHtml: `
+        <div class="detail-overflow-menu" role="menu">
+          ${items.map((it) => `
+            <button type="button" class="detail-overflow-item${it.cls ? ` ${it.cls}` : ''}" role="menuitem" data-overflow-act="${it.act}">
+              ${iconHtml(it.icon, 'icon-sm')}<span>${esc(it.label)}</span>
+            </button>
+          `).join('')}
+          <div class="detail-overflow-divider" aria-hidden="true"></div>
+          <button type="button" class="detail-overflow-item is-danger" role="menuitem" data-overflow-act="soft-delete">
+            ${iconHtml('trash', 'icon-sm')}<span>移入回收站</span>
+          </button>
+        </div>
+      `,
+      onMount: (panel, close) => {
+        panel.querySelectorAll('[data-overflow-act]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const act = btn.getAttribute('data-overflow-act');
+            bridge.haptic('light');
+            close();
+            setTimeout(() => {
+              if (act === 'migrate') openMigration();
+              else if (act === 'glossary') openGlossary();
+              else if (act === 'characters') openCharacters();
+              else if (act === 'recap') openRecap();
+              else if (act === 'soft-delete') softDelete();
+            }, 140);
+          });
+        });
+      },
+    });
+  };
+
   container.onclick = async (e) => {
     const bmOpen = e.target.closest('[data-bm-open]');
     if (bmOpen) {
@@ -530,9 +599,40 @@ export async function renderDetailView(container, actions, bookId) {
         workId,
       });
     } else if (act === 'toggle-fav') {
-      await api.patchBook(book.id, { favorite: !book.favorite });
-      bridge.haptic('light');
+      // v7.5 U8a：在重渲染前的旧按钮元素上立即触发弹簧+粒子（粒子层挂 body，替换不影响飞行）
+      const favBtn = actionEl;
+      const willFav = !book.favorite;
+      if (willFav) {
+        springTo(1, 1, { stiffness: 260, damping: 11, velocity: 5.5 }, (v) => {
+          favBtn.style.transform = `scale(${v})`;
+        });
+        burstParticles(favBtn, { count: 10, shape: 'dot', spread: 34, duration: 560 });
+        haptic('light');
+      } else {
+        bridge.haptic('light');
+      }
+      // v7.6 · 乐观翻转 UI（图标/按压态即时跟手）；失败必须回滚并明示，绝不静默吞错
+      const applyFavUi = (fav) => {
+        favBtn.classList.toggle('is-fav', fav);
+        favBtn.setAttribute('aria-pressed', fav ? 'true' : 'false');
+        favBtn.innerHTML = iconHtml(fav ? 'heart-fill' : 'heart');
+      };
+      const prevFav = Boolean(book.favorite);
+      book.favorite = willFav;
+      applyFavUi(willFav);
+      try {
+        await api.patchBook(book.id, { favorite: willFav });
+      } catch {
+        // 回滚乐观状态：按钮还原、数据还原、整视图重绘兜底，并明确告知用户
+        book.favorite = prevFav;
+        if (document.contains(favBtn)) applyFavUi(prevFav);
+        showToast('收藏状态更新失败', 'error');
+        renderDetailView(container, actions, bookId);
+        return;
+      }
       renderDetailView(container, actions, bookId);
+    } else if (act === 'overflow-menu') {
+      openDetailOverflowMenu();
     } else if (act === 'mark-all-read') {
       await api.patchBook(book.id, { mark_read: true });
       showToast('已标记为已读', 'success');
@@ -542,33 +642,15 @@ export async function renderDetailView(container, actions, bookId) {
       showToast('已手动标为未读', 'success');
       renderDetailView(container, actions, bookId);
     } else if (act === 'glossary') {
-      actions.openGlossaryDrawer(workId, book.title);
+      openGlossary();
     } else if (act === 'characters') {
-      actions.openCharactersDrawer(workId, book.title);
+      openCharacters();
     } else if (act === 'recap') {
-      bridge.haptic('light');
-      openRecapModal({ workId, workTitle: book.title });
+      openRecap();
     } else if (act === 'migrate') {
-      actions.openMigrationModal({
-        fromSourceId: sourceId || 'local',
-        fromMangaKey: chapterLink?.metadata?.manga_id || book.id,
-        mangaTitle: book.title,
-        bookId: book.id,
-        chapters: chapters.map((ch) => ({
-          chapter_id: String(ch.id || ch.book_id || book.id),
-          title: ch.title || book.title,
-          chapter_number: ch.chapter_number ?? null,
-          volume_number: ch.volume_number ?? null,
-          current_page: Number(ch.current_page) || 0,
-          page_count: Number(ch.page_count) || 0,
-          completed: Boolean(ch.completed),
-          explicitly_unread: Boolean(ch.explicitly_unread),
-        })),
-      });
+      openMigration();
     } else if (act === 'soft-delete') {
-      await api.softDeleteBook(book.id);
-      showToast('已移入回收站，可随时恢复', 'info');
-      navigate('library');
+      await softDelete();
     } else if (act === 'edit-meta') {
       openModal({
         title: '编辑作品信息',
@@ -660,7 +742,7 @@ export async function renderDetailView(container, actions, bookId) {
     slot.innerHTML = `
       <div class="comicinfo-card" id="detail-comicinfo-card">
         <div class="comicinfo-head">
-          <span class="comicinfo-title">ComicInfo.xml 元数据档案</span>
+          <span class="comicinfo-title">关于这本书</span>
           <div class="comicinfo-head-badges">
             ${ci.is_oneshot ? '<span class="badge badge-amber">短篇 One-Shot</span>' : ''}
             ${ci.double_page_indices?.length ? `<span class="badge badge-neutral">含 ${ci.double_page_indices.length} 处标注跨页</span>` : ''}

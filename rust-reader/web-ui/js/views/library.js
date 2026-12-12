@@ -48,6 +48,131 @@ import {
   renderMomentsEntryPillHtml,
   openMomentsGalleryModal,
 } from './library-moments.js';
+import {
+  prefersReducedMotion,
+  haptic,
+  burstParticles,
+  staggerIn,
+  enhanceSegmented,
+} from '../motion.js';
+
+/* ── v7.5 · U8 心形迸发：弹簧跳动 + 粒子 + 轻触觉（取消收藏仅回落变色） ── */
+export function playHeartBurst(btn) {
+  if (!btn) return;
+  if (!prefersReducedMotion()) {
+    const iconWrap = btn.querySelector('.icon') || btn;
+    iconWrap.classList.remove('heart-pop');
+    void iconWrap.offsetWidth;
+    iconWrap.classList.add('heart-pop');
+    burstParticles(btn, { count: 10, shape: 'dot', spread: 34, duration: 560 });
+  }
+  haptic('light');
+}
+
+/* ── v7.5 · U7 封面主色提取（32×32 canvas 缩小采样 + URL 级缓存 + 失败静默） ── */
+const coverAccentCache = new Map();
+const coverAccentPending = new Set();
+
+function extractCoverAccentRgb(img) {
+  try {
+    const c = document.createElement('canvas');
+    c.width = 32;
+    c.height = 32;
+    const ctx2d = c.getContext('2d', { willReadFrequently: true });
+    if (!ctx2d) return null;
+    ctx2d.drawImage(img, 0, 0, 32, 32);
+    const data = ctx2d.getImageData(0, 0, 32, 32).data;
+    let rSum = 0; let gSum = 0; let bSum = 0; let wSum = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      const r = data[i]; const g = data[i + 1]; const b = data[i + 2];
+      const max = Math.max(r, g, b); const min = Math.min(r, g, b);
+      const sat = max === 0 ? 0 : (max - min) / max;
+      const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      if (lum < 25 || lum > 235) continue;
+      const weight = 0.25 + sat * 1.4;
+      rSum += r * weight; gSum += g * weight; bSum += b * weight; wSum += weight;
+    }
+    if (wSum <= 0) return null;
+    const mix = (v) => Math.round(v * 0.68 + 128 * 0.32);
+    return `${mix(rSum / wSum)}, ${mix(gSum / wSum)}, ${mix(bSum / wSum)}`;
+  } catch {
+    return null; // 跨域污染等失败静默
+  }
+}
+
+function applyCoverAccent(cardEl, rgb) {
+  if (!cardEl || !rgb) return;
+  cardEl.style.setProperty('--cover-accent-rgb', rgb);
+  cardEl.classList.add('has-cover-accent');
+}
+
+/** 扫描容器内书卡封面图，已加载的立即取色，未加载的挂一次性 load 监听 */
+function hydrateCoverAccents(container) {
+  container.querySelectorAll('.book-card .book-cover img').forEach((img) => {
+    const card = img.closest('.book-card');
+    if (!card || card.classList.contains('has-cover-accent')) return;
+    const url = img.currentSrc || img.src;
+    if (!url) return;
+    const apply = () => {
+      const cached = coverAccentCache.get(url);
+      if (cached) {
+        applyCoverAccent(card, cached);
+        return;
+      }
+      if (!img.complete || img.naturalWidth < 8) return;
+      if (coverAccentPending.has(url)) return;
+      coverAccentPending.add(url);
+      const rgb = extractCoverAccentRgb(img);
+      coverAccentPending.delete(url);
+      if (rgb) {
+        coverAccentCache.set(url, rgb);
+        applyCoverAccent(card, rgb);
+      }
+    };
+    const cached = coverAccentCache.get(url);
+    if (cached) {
+      applyCoverAccent(card, cached);
+    } else if (img.complete && img.naturalWidth >= 8) {
+      apply();
+    } else {
+      img.addEventListener('load', apply, { once: true });
+    }
+  });
+}
+
+/* ── v7.5 · U6 时间感知问候（纯前端本地时段） ── */
+function greetingByLocalTime(date = new Date()) {
+  const h = date.getHours();
+  if (h < 6) return '夜深了';
+  if (h < 12) return '早安';
+  if (h < 18) return '午后正好';
+  return '晚上好';
+}
+
+/** 有温度的情境副标题：在读进度优先，退化为藏书本数与诗意通用句 */
+function buildLibrarySubtitle(books, trashCount) {
+  const total = books.length;
+  let text;
+  const reading = books
+    .filter((b) => (Number(b.current_page) > 0 || Boolean(b.last_read_at)) && !b.completed && bookProgressPercent(b) < 99)
+    .sort((a, b) => (Number(b.last_read_at) || 0) - (Number(a.last_read_at) || 0))[0];
+  if (reading) {
+    const pageCount = Number(reading.page_count) || 0;
+    if (pageCount > 0) {
+      const left = Math.max(0, pageCount - (Number(reading.current_page) || 0) - 1);
+      text = left > 0
+        ? `《${reading.title}》还差 ${left} 页读完 · 共 ${total} 本`
+        : `《${reading.title}》马上就读完了 · 共 ${total} 本`;
+    } else {
+      text = `《${reading.title}》读到一半了 · 共 ${total} 本`;
+    }
+  } else if (total > 0) {
+    text = `书架上有 ${total} 本藏书，挑一本翻开吧`;
+  } else {
+    text = '今天想读点什么？';
+  }
+  return { text, trashCount: Number(trashCount) || 0 };
+}
 
 let searchDebounce = null;
 let isComposing = false;
@@ -215,13 +340,76 @@ function renderHeroCard(book) {
   `;
 }
 
+/* ── v7.5 · U13c 编辑感手绘 SVG 插画（inline 零外部资源，线条+淡彩） ── */
+function renderEmptyArt(kind) {
+  if (kind === 'vault') {
+    // 一本系缎带的闭合的书
+    return `
+      <div class="library-empty-art" aria-hidden="true">
+        <svg viewBox="0 0 212 150">
+          <path class="art-line art-tint-paper" d="M52 34 Q50 28 58 27 L152 22 Q162 21 162 31 L160 108 Q160 116 151 117 L58 122 Q50 122 50 114 Z" stroke-width="1.6"/>
+          <path class="art-line" d="M58 27 L152 22 Q162 21 162 31 L160 108 Q160 116 151 117 L58 122 Q50 122 50 114 L52 34 Q52 28 58 27 Z"/>
+          <path class="art-line art-tint-soft" d="M58 33 L150 28 Q156 28 156 34 L154 104 Q154 110 148 110 L60 115 Q56 115 56 110 L57 38 Q57 34 58 33 Z" stroke="none"/>
+          <path class="art-line" d="M62 30 L60 118" opacity="0.5"/>
+          <path class="art-line art-tint-accent" d="M104 25 L106 113 L112 104 L117 112 L115 24 Z" stroke="none"/>
+          <path class="art-line" d="M104 25 L106 113 L112 104 L117 112 L115 24" opacity="0.65"/>
+          <path class="art-line" d="M88 60 q12 8 30 -2" opacity="0.55"/>
+          <path class="art-line" d="M90 76 q10 6 26 -2" opacity="0.4"/>
+          <path class="art-line" d="M40 128 q34 -6 66 -3" opacity="0.3"/>
+          <path class="art-line" d="M120 127 q26 -4 50 -1" opacity="0.3"/>
+        </svg>
+      </div>
+    `;
+  }
+  if (kind === 'search') {
+    // 放大镜 + 飘散的省略号
+    return `
+      <div class="library-empty-art" aria-hidden="true">
+        <svg viewBox="0 0 212 150">
+          <circle class="art-line art-tint-soft" cx="98" cy="66" r="38" stroke-width="1.6"/>
+          <circle class="art-line" cx="98" cy="66" r="38"/>
+          <path class="art-line" d="M125 93 L152 120" stroke-width="3.2"/>
+          <circle cx="82" cy="60" r="3.2" fill="currentColor" opacity="0.5"/>
+          <circle cx="98" cy="62" r="3.2" fill="currentColor" opacity="0.35"/>
+          <circle cx="114" cy="60" r="3.2" fill="currentColor" opacity="0.22"/>
+          <circle class="art-line" cx="48" cy="34" r="2" opacity="0.35"/>
+          <circle class="art-line" cx="36" cy="52" r="1.6" opacity="0.25"/>
+          <circle class="art-line" cx="164" cy="40" r="2" opacity="0.3"/>
+          <circle class="art-line" cx="176" cy="58" r="1.5" opacity="0.2"/>
+          <path class="art-line" d="M60 128 q40 -7 92 -4" opacity="0.3"/>
+        </svg>
+      </div>
+    `;
+  }
+  // 一本摊开的书 + 飘落的书签/叶子
+  return `
+    <div class="library-empty-art" aria-hidden="true">
+      <svg viewBox="0 0 212 150">
+        <path class="art-line art-tint-paper" d="M106 118 Q80 104 48 108 L46 60 Q78 56 106 70 Q134 56 166 60 L164 108 Q132 104 106 118 Z" stroke-width="1.6"/>
+        <path class="art-line" d="M106 118 Q80 104 48 108 L46 60 Q78 56 106 70 Q134 56 166 60 L164 108 Q132 104 106 118 Z"/>
+        <path class="art-line" d="M106 70 L106 118" opacity="0.6"/>
+        <path class="art-line" d="M58 72 q20 -5 38 2" opacity="0.4"/>
+        <path class="art-line" d="M58 84 q20 -5 38 2" opacity="0.32"/>
+        <path class="art-line" d="M58 96 q20 -5 38 2" opacity="0.25"/>
+        <path class="art-line" d="M116 72 q20 -5 38 2" opacity="0.4"/>
+        <path class="art-line" d="M116 84 q20 -5 38 2" opacity="0.32"/>
+        <path class="art-line art-tint-warm" d="M136 24 q10 6 5 18 q-12 -4 -5 -18 Z" stroke="none"/>
+        <path class="art-line" d="M136 24 q10 6 5 18 q-12 -4 -5 -18 Z" opacity="0.7"/>
+        <path class="art-line art-tint-warm" d="M72 18 q9 5 4 15 q-10 -3 -4 -15 Z" stroke="none" opacity="0.8"/>
+        <path class="art-line" d="M72 18 q9 5 4 15 q-10 -3 -4 -15 Z" opacity="0.45"/>
+        <path class="art-line" d="M52 132 q50 -8 108 -2" opacity="0.3"/>
+      </svg>
+    </div>
+  `;
+}
+
 function renderEmptyState(hasFilter, vaultMode = false) {
   if (vaultMode) {
     return `
       <div class="empty-state">
-        <div class="empty-icon">${iconHtml('lock', 'icon-lg')}</div>
-        <h2 class="empty-title">私密书房为空</h2>
-        <p class="empty-desc">在主书库点击作品封面左上角菜单，或使用「多选」批量将作品移入私密书房，即可在未解锁时彻底隐身。</p>
+        ${renderEmptyArt('vault')}
+        <h2 class="empty-title">书房里还静悄悄的</h2>
+        <p class="empty-desc">在主书库点开作品封面的「···」，或用「多选」批量移入，它们就会安心住进来，未解锁时彻底隐身。</p>
         <div class="empty-actions">
           <button type="button" class="btn btn-primary" data-action="vault-exit-view">返回主书库</button>
           <button type="button" class="btn btn-secondary" data-action="vault-lock">立即上锁</button>
@@ -232,9 +420,9 @@ function renderEmptyState(hasFilter, vaultMode = false) {
   if (hasFilter) {
     return `
       <div class="empty-state">
-        <div class="empty-icon">${iconHtml('search', 'icon-lg')}</div>
-        <h2 class="empty-title">未找到匹配的漫画</h2>
-        <p class="empty-desc">尝试清空检索词或切换回「全部」分类查看书库中的所有藏书。</p>
+        ${renderEmptyArt('search')}
+        <h2 class="empty-title">这本书好像不在架上</h2>
+        <p class="empty-desc">换个关键词试试，或者回到「全部」，看看书架上的所有藏书。</p>
         <div class="empty-actions">
           <button type="button" class="btn btn-primary" data-action="reset-filter">显示全部藏书</button>
         </div>
@@ -243,15 +431,15 @@ function renderEmptyState(hasFilter, vaultMode = false) {
   }
   return `
     <div class="empty-state">
-      <div class="empty-icon">${iconHtml('book-open', 'icon-lg')}</div>
-      <h2 class="empty-title">你的安静书房已就绪</h2>
-      <p class="empty-desc">支持导入本地 CBZ / CBR / CBT / ZIP 漫画归档，或前往探索中心接入 Aidoku、Mihon (Suwayomi) 与 JS 扩展源。</p>
+      ${renderEmptyArt('library')}
+      <h2 class="empty-title">书架还空着，等第一本住进来</h2>
+      <p class="empty-desc">导入电脑里的漫画文件，或去探索页搜搜看，把喜欢的漫画带回家。</p>
       <div class="empty-actions">
         <button type="button" class="btn btn-primary" data-action="import-local">
           ${iconHtml('upload', 'icon-sm')}<span>导入本地漫画</span>
         </button>
         <button type="button" class="btn btn-secondary" data-action="goto-discover">
-          ${iconHtml('compass', 'icon-sm')}<span>前往多源探索</span>
+          ${iconHtml('compass', 'icon-sm')}<span>去探索页逛逛</span>
         </button>
       </div>
     </div>
@@ -267,7 +455,7 @@ function renderBookGrid(items) {
           const pct = item.progressPercent;
           const badgeHtml = `<span class="book-cover-badge is-series-count ${item.allCompleted ? 'is-done' : ''}">共 ${item.volumeCount} 卷</span>`;
           const progressBar = pct > 0
-            ? `<div class="book-cover-progress"><div class="book-cover-progress-fill" style="width:${pct}%"></div></div>`
+            ? `<div class="book-cover-progress"><div class="book-cover-progress-fill ${pct >= 90 ? 'is-near-done' : ''}" style="width:${pct}%"></div></div>`
             : '';
           const metaRight = item.allCompleted
             ? '全部已读'
@@ -297,7 +485,7 @@ function renderBookGrid(items) {
           ? `<span class="book-select-dot" aria-hidden="true">${selected ? iconHtml('check', 'icon-sm') : ''}</span>`
           : '';
         const progressBar = pct > 0 && !book.completed
-          ? `<div class="book-cover-progress"><div class="book-cover-progress-fill" style="width:${pct}%"></div></div>`
+          ? `<div class="book-cover-progress"><div class="book-cover-progress-fill ${pct >= 90 ? 'is-near-done' : ''}" style="width:${pct}%"></div></div>`
           : '';
         const pageMeta = book.page_count ? `${book.page_count} 页` : '';
         return `
@@ -776,6 +964,9 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
     ? pickHeroBook(baseBooks)
     : null;
   const hasFilter = Boolean(store.libraryQuery || store.libraryCategory || activeSmartCollection !== 'all');
+  // v7.6 · 纯空书库首屏（非私密书房、无搜索/分类/智能书单筛选、一本藏书都没有）：
+  // 全零的筛选胶囊行与搜索框只是噪音，通统隐藏，让空态插画像 Apple Books 一样干净呼吸
+  const pureEmptyLibrary = !vaultMode && !hasFilter && baseBooks.length === 0;
   const activeBookCats = new Set(baseBooks.map((b) => String(b.category || '').trim()).filter(Boolean));
   const usedCategories = store.categories.filter((c) => c && c !== '全部' && (activeBookCats.has(c) || store.libraryCategory === c));
   const categories = usedCategories.length >= 2 || store.libraryCategory ? ['', ...usedCategories] : [];
@@ -790,38 +981,49 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
   );
   currentDuplicateGroups = !vaultMode ? detectDuplicateBookGroups(baseBooks) : [];
 
+  // v7.5 · U6：时间感知问候 + 有温度的情境副标题 + 头部降噪（主视觉仅 导入 + ···）
+  const subtitleInfo = buildLibrarySubtitle(baseBooks, store.trashCount);
+  const pageTitleText = vaultMode ? '私密书房' : greetingByLocalTime();
+  const subtitleHtml = vaultMode
+    ? `${books.length} 本私密藏书 · 刷新后自动上锁`
+    : `${esc(subtitleInfo.text)}${subtitleInfo.trashCount > 0
+      ? ` <span class="subtitle-trash-note">· 回收站 ${subtitleInfo.trashCount} 本</span>`
+      : ''}`;
+
   container.innerHTML = `
     <section class="library-view ${vaultMode ? 'is-vault-mode' : ''}">
       <header class="page-header">
         <div class="page-title-group">
-          <h1 class="page-title">${vaultMode ? '私密书房' : '书库'}</h1>
-          <p class="page-subtitle">${vaultMode
-            ? `${books.length} 本私密藏书 · 刷新后自动上锁`
-            : `${books.length} 本藏书${store.trashCount > 0 ? ` · 回收站 ${store.trashCount} 本` : ''}`}</p>
+          <h1 class="page-title">${esc(pageTitleText)}</h1>
+          <p class="page-subtitle">${subtitleHtml}</p>
         </div>
         <div class="page-actions">
-          ${!vaultMode ? `
+          ${selecting ? `
+            <button type="button" class="btn btn-primary" data-action="toggle-select" aria-pressed="true">
+              <span>完成</span>
+            </button>
+          ` : ''}
+          ${!vaultMode && !selecting ? `
             <button type="button" class="btn btn-primary" data-action="import-local">
               ${iconHtml('upload', 'icon-sm')}<span>导入</span>
             </button>
-            <button type="button" class="btn btn-secondary wifi-transfer-btn" data-action="wifi-transfer">
-              ${iconHtml('share', 'icon-sm')}<span>Wi-Fi 传书</span>
+          ` : ''}
+          ${!selecting ? `
+            <button type="button"
+                    class="icon-btn filled library-overflow-btn"
+                    data-action="open-library-overflow"
+                    aria-label="更多书库操作"
+                    title="更多书库操作">
+              ${iconHtml('more')}
             </button>
           ` : ''}
-          <button type="button" class="btn btn-secondary" data-action="toggle-select" aria-pressed="${selecting}">
-            <span>${selecting ? '完成' : '多选'}</span>
-          </button>
-          <button type="button"
-                  class="icon-btn filled vault-entry-btn ${vaultMode ? 'is-active' : ''}"
-                  data-action="vault-entry"
-                  aria-label="${vaultMode ? '锁定私密书房' : '私密书房'}"
-                  title="${vaultMode ? '锁定私密书房' : '私密书房'}">
-            ${iconHtml(vaultUnlocked ? 'unlock' : 'lock')}
-          </button>
-          ${!vaultMode ? `
-            <button type="button" class="icon-btn filled" data-action="open-trash" aria-label="回收站" title="回收站">
-              ${iconHtml('trash')}
-              ${store.trashCount > 0 ? `<span class="badge badge-neutral" style="margin-left:4px;">${store.trashCount}</span>` : ''}
+          ${vaultMode && !selecting ? `
+            <button type="button"
+                    class="icon-btn filled vault-entry-btn is-active"
+                    data-action="vault-entry"
+                    aria-label="锁定私密书房"
+                    title="锁定私密书房">
+              ${iconHtml('lock')}
             </button>
           ` : ''}
         </div>
@@ -845,6 +1047,7 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
 
       ${renderHeroCard(hero)}
 
+      ${!pureEmptyLibrary ? `
       <div class="library-unified-strip">
         ${renderSmartCollectionsBar(smartCounts, activeSmartCollection)}
         ${!vaultMode ? `
@@ -872,7 +1075,9 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
           </div>
         ` : ''}
       </div>
+      ` : ''}
 
+      ${!pureEmptyLibrary ? `
       <div class="library-toolbar">
         <label class="search-field" aria-label="检索本地书库">
           ${iconHtml('search', 'icon-sm')}
@@ -887,17 +1092,18 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
             <option value="title" ${store.librarySort === 'title' ? 'selected' : ''}>按书名</option>
           </select>
           <div class="segmented" role="group" aria-label="书库显示模式">
-            <button type="button" class="segmented-item" data-view-mode="grid" aria-pressed="${store.libraryViewMode === 'grid'}" title="网格视图">
+            <button type="button" class="segmented-item ${store.libraryViewMode === 'grid' ? 'active' : ''}" data-view-mode="grid" aria-pressed="${store.libraryViewMode === 'grid'}" title="网格视图">
               ${iconHtml('grid', 'icon-sm')}
             </button>
-            <button type="button" class="segmented-item" data-view-mode="list" aria-pressed="${store.libraryViewMode === 'list'}" title="列表视图">
+            <button type="button" class="segmented-item ${store.libraryViewMode === 'list' ? 'active' : ''}" data-view-mode="list" aria-pressed="${store.libraryViewMode === 'list'}" title="列表视图">
               ${iconHtml('list', 'icon-sm')}
             </button>
           </div>
         </div>
       </div>
+      ` : ''}
 
-      ${categories.length > 1 ? `
+      ${categories.length > 1 && !pureEmptyLibrary ? `
         <div class="chip-row library-categories" role="tablist" aria-label="分类筛选">
           ${categories.map((cat) => `
             <button type="button" class="chip ${store.libraryCategory === cat ? 'active' : ''}"
@@ -960,6 +1166,109 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
     setLibrarySort(e.target.value);
     renderLibraryView(container, actions);
   });
+
+  // v7.5 · U7：封面主色提取 → 卡片环境光晕
+  hydrateCoverAccents(container);
+
+  // ── 可复用动作（头部按钮与 ··· 溢出菜单共用同一代码路径） ──
+  const doToggleSelect = () => {
+    store.librarySelectionMode = !store.librarySelectionMode;
+    if (!store.librarySelectionMode) store.selectedBookIds.clear();
+    renderLibraryView(container, actions, { skipFetch: true });
+  };
+  const doOpenTrash = () => {
+    openTrashDrawer(() => renderLibraryView(container, actions));
+  };
+  const doVaultEntry = () => {
+    bridge.haptic('light');
+    if (isVaultViewActive()) {
+      lockVault();
+      store.selectedBookIds.clear();
+      store.librarySelectionMode = false;
+      showToast('私密书房已上锁', 'info');
+      renderLibraryView(container, actions, { skipFetch: true });
+      return;
+    }
+    if (isVaultUnlocked()) {
+      setVaultViewActive(true);
+      store.selectedBookIds.clear();
+      store.librarySelectionMode = false;
+      renderLibraryView(container, actions, { skipFetch: true });
+      return;
+    }
+    openVaultPinModal({
+      mode: hasVaultPin() ? 'unlock' : 'setup',
+      onSuccess: () => {
+        store.selectedBookIds.clear();
+        store.librarySelectionMode = false;
+        renderLibraryView(container, actions, { skipFetch: true });
+      },
+    });
+  };
+
+  // v7.5 · U6 头部降噪：Wi-Fi 传书 / 多选 / 私密书房 / 回收站 收进 action-sheet 溢出菜单
+  const openLibraryOverflowMenu = () => {
+    const vaultLabel = vaultMode ? '锁定私密书房' : '私密书房';
+    const vaultDesc = vaultMode
+      ? '立即上锁并隐藏私密藏书'
+      : '输入 PIN 后查看隐藏的私密藏书';
+    openModal({
+      title: '书库操作',
+      sheet: true,
+      bodyHtml: `
+        <div class="vault-book-menu library-overflow-menu" id="library-overflow-menu">
+          ${!vaultMode ? `
+            <button type="button" class="vault-menu-item" data-overflow-act="wifi-transfer">
+              <span class="vault-menu-icon">${iconHtml('share', 'icon-sm')}</span>
+              <span class="vault-menu-copy">
+                <span class="vault-menu-title">Wi-Fi 传书</span>
+                <span class="vault-menu-desc">同一局域网下从电脑或手机无线导入</span>
+              </span>
+            </button>
+          ` : ''}
+          <button type="button" class="vault-menu-item" data-overflow-act="toggle-select">
+            <span class="vault-menu-icon">${iconHtml('check-circle', 'icon-sm')}</span>
+            <span class="vault-menu-copy">
+              <span class="vault-menu-title">多选管理</span>
+              <span class="vault-menu-desc">批量移动分类、标已读或整理</span>
+            </span>
+          </button>
+          <button type="button" class="vault-menu-item" data-overflow-act="vault-entry">
+            <span class="vault-menu-icon">${iconHtml(vaultUnlocked && vaultMode ? 'unlock' : 'lock', 'icon-sm')}</span>
+            <span class="vault-menu-copy">
+              <span class="vault-menu-title">${esc(vaultLabel)}</span>
+              <span class="vault-menu-desc">${esc(vaultDesc)}</span>
+            </span>
+          </button>
+          ${!vaultMode ? `
+            <button type="button" class="vault-menu-item" data-overflow-act="open-trash">
+              <span class="vault-menu-icon">${iconHtml('trash', 'icon-sm')}</span>
+              <span class="vault-menu-copy">
+                <span class="vault-menu-title">回收站</span>
+                <span class="vault-menu-desc">软删除的漫画在这里安全暂存，可无损恢复</span>
+              </span>
+              ${store.trashCount > 0 ? `<span class="library-overflow-count">${store.trashCount}</span>` : ''}
+            </button>
+          ` : ''}
+        </div>
+      `,
+      footerHtml: `
+        <button type="button" class="btn btn-secondary" data-modal-close>取消</button>
+      `,
+      onMount: (panel, close) => {
+        panel.querySelector('#library-overflow-menu')?.addEventListener('click', (e) => {
+          const item = e.target.closest('[data-overflow-act]');
+          if (!item) return;
+          const act = item.getAttribute('data-overflow-act');
+          close();
+          if (act === 'wifi-transfer') openWifiTransferModal();
+          else if (act === 'toggle-select') doToggleSelect();
+          else if (act === 'vault-entry') doVaultEntry();
+          else if (act === 'open-trash') doOpenTrash();
+        });
+      },
+    });
+  };
 
   // ── 事件委托 ──
   container.onclick = async (e) => {
@@ -1045,41 +1354,21 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
         renderLibraryView(container, actions);
         return;
       }
+      if (act === 'open-library-overflow') {
+        bridge.haptic('light');
+        openLibraryOverflowMenu();
+        return;
+      }
       if (act === 'toggle-select') {
-        store.librarySelectionMode = !store.librarySelectionMode;
-        if (!store.librarySelectionMode) store.selectedBookIds.clear();
-        renderLibraryView(container, actions, { skipFetch: true });
+        doToggleSelect();
         return;
       }
       if (act === 'open-trash') {
-        openTrashDrawer(() => renderLibraryView(container, actions));
+        doOpenTrash();
         return;
       }
       if (act === 'vault-entry') {
-        bridge.haptic('light');
-        if (isVaultViewActive()) {
-          lockVault();
-          store.selectedBookIds.clear();
-          store.librarySelectionMode = false;
-          showToast('私密书房已上锁', 'info');
-          renderLibraryView(container, actions, { skipFetch: true });
-          return;
-        }
-        if (isVaultUnlocked()) {
-          setVaultViewActive(true);
-          store.selectedBookIds.clear();
-          store.librarySelectionMode = false;
-          renderLibraryView(container, actions, { skipFetch: true });
-          return;
-        }
-        openVaultPinModal({
-          mode: hasVaultPin() ? 'unlock' : 'setup',
-          onSuccess: () => {
-            store.selectedBookIds.clear();
-            store.librarySelectionMode = false;
-            renderLibraryView(container, actions, { skipFetch: true });
-          },
-        });
+        doVaultEntry();
         return;
       }
       if (act === 'vault-lock') {
@@ -1114,6 +1403,49 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
           inVault,
           onRead: (book) => actions.openReader({ bookId: book.id, title: book.title || '' }),
           onDetail: (book) => navigate('detail', { bookId: book.id }),
+          onToggleFavorite: async (book, anchorEl) => {
+            const next = !book.favorite;
+            try {
+              await api.patchBook(book.id, { favorite: next });
+            } catch {
+              showToast('收藏状态更新失败，请稍后再试', 'error');
+              return;
+            }
+            book.favorite = next;
+            const stored = store.books.find((x) => x.id === book.id);
+            if (stored) stored.favorite = next;
+            if (next) {
+              // v7.6 · 迸发锚点绝不落在正在关闭消散的快捷菜单项上（粒子会“凭空”爆出）：
+              // 一律锚定屏幕上稳定存活的书库卡片/菜单按钮，粒子才真正从书本处绽放
+              const liveVisible = (el) => {
+                if (!el || !document.contains(el)) return false;
+                try {
+                  const r = el.getBoundingClientRect();
+                  return r.width > 0 && r.height > 0;
+                } catch {
+                  return false;
+                }
+              };
+              const findCardAnchor = () => {
+                const menuBtns = container.querySelectorAll('[data-action="book-menu"][data-book-id]');
+                for (const btn of menuBtns) {
+                  if (btn.getAttribute('data-book-id') === String(book.id) && liveVisible(btn)) return btn;
+                }
+                const cards = container.querySelectorAll('[data-book-card]');
+                for (const cardEl of cards) {
+                  if (cardEl.getAttribute('data-book-card') === String(book.id) && liveVisible(cardEl)) return cardEl;
+                }
+                return null;
+              };
+              const anchor = liveVisible(actionEl) ? actionEl : findCardAnchor();
+              if (anchor) playHeartBurst(anchor);
+              showToast(`已收藏「${book.title}」`, 'success');
+            } else {
+              bridge.haptic('light');
+              showToast(`已取消收藏「${book.title}」`, 'info');
+            }
+            renderLibraryView(container, actions, { skipFetch: true });
+          },
           onToggleVault: (book) => {
             if (inVault) {
               removeBooksFromVault([book.id]);
@@ -1257,4 +1589,12 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
       }
     }
   };
+
+  // v7.6 · 内层重渲染自愈（幂等）：grid/list 等任何交互触发本函数整体重建后，
+  // 立即为新生的 .segmented 补回液态 pill 与激活项定位，绝不裸奔（与 #view-root 哨兵双保险）
+  try {
+    enhanceSegmented(container);
+  } catch {
+    // 增强失败绝不拖垮书库渲染
+  }
 }

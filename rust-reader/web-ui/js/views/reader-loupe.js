@@ -236,6 +236,8 @@ export function createLoupeController({
     const root = getRoot?.();
     if (root) {
       root.classList.toggle('is-loupe-armed', armed);
+      // v7.5 U11 · 放大镜激活呼吸微光环（样式在 reader.css，reduced-motion 常亮）
+      root.classList.toggle('is-loupe-glow', armed);
     }
     if (!armed) {
       longPressActive = false;
@@ -423,6 +425,7 @@ export function createLoupeController({
       const root = getRoot?.();
       if (root) {
         root.classList.remove('is-loupe-armed');
+        root.classList.remove('is-loupe-glow');
       }
     },
   };

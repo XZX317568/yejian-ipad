@@ -10,6 +10,7 @@
 import { api } from '../api.js';
 import { bridge } from '../bridge.js';
 import { iconHtml } from '../icons.js';
+import { crossfadeTheme } from '../motion.js';
 import {
   store,
   updateAppSettings,
@@ -19,6 +20,7 @@ import {
   esc,
   formatBytes,
 } from '../state.js';
+import { haptic } from '../motion.js';
 import {
   DOWNLOAD_FILTERS,
   normalizeDownloadFilter,
@@ -157,6 +159,63 @@ function renderDownloadsProBarHtml(tasks, filter = activeDownloadFilter) {
   `;
 }
 
+// v7.5 U13d · 下载进度环：记录各任务上一次状态，识别「正在本页注视下完成」的任务
+const dlPrevStatus = new Map();
+const dlJustCompleted = new Map(); // taskId -> 完成时刻时间戳（ms）
+
+function markDownloadStatusTransitions(tasks) {
+  const list = Array.isArray(tasks) ? tasks : [];
+  const now = Date.now();
+  const isDoneStatus = (s) => ['completed', 'done'].includes(String(s || '').toLowerCase());
+  list.forEach((t) => {
+    const id = String(t.id);
+    const prev = dlPrevStatus.get(id);
+    const curr = String(t.status || '').toLowerCase();
+    if (prev && !isDoneStatus(prev) && isDoneStatus(curr)) {
+      dlJustCompleted.set(id, now);
+      haptic('success'); // 下载完成触觉（reduced-motion 不抑制触觉）
+    }
+    dlPrevStatus.set(id, curr);
+  });
+  // 清理：动画窗口结束后遗忘，避免今后渲染误判
+  dlJustCompleted.forEach((ts, id) => {
+    if (now - ts > 4200) dlJustCompleted.delete(id);
+  });
+  // 任务消失时清除记忆
+  const alive = new Set(list.map((t) => String(t.id)));
+  dlPrevStatus.forEach((_, id) => { if (!alive.has(id)) dlPrevStatus.delete(id); });
+}
+
+/** SVG 圆环进度（stroke-dashoffset 描边填充）；justCompleted 时环满 → ✓ 描边绘入 → 轻弹消失 */
+function renderDownloadRingHtml({ pct, justCompleted }) {
+  const r = 8;
+  const c = (2 * Math.PI * r).toFixed(2);
+  const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+  if (justCompleted) {
+    return `
+      <span class="dl-ring is-celebrating" aria-hidden="true">
+        <svg class="dl-ring-svg" viewBox="0 0 24 24">
+          <circle class="dl-ring-track" cx="12" cy="12" r="${r}"></circle>
+          <circle class="dl-ring-fill" cx="12" cy="12" r="${r}"
+                  stroke-dasharray="${c}" stroke-dashoffset="0"></circle>
+          <path class="dl-ring-check" d="M8.2 12.4l2.5 2.5 5.1-5.4" pathLength="1"
+                stroke-dasharray="1" stroke-dashoffset="1"></path>
+        </svg>
+      </span>
+    `;
+  }
+  const offset = (c * (1 - clamped / 100)).toFixed(2);
+  return `
+    <span class="dl-ring" role="progressbar" aria-valuenow="${clamped}" aria-valuemin="0" aria-valuemax="100" aria-label="下载进度">
+      <svg class="dl-ring-svg" viewBox="0 0 24 24">
+        <circle class="dl-ring-track" cx="12" cy="12" r="${r}"></circle>
+        <circle class="dl-ring-fill" cx="12" cy="12" r="${r}"
+                stroke-dasharray="${c}" stroke-dashoffset="${offset}"></circle>
+      </svg>
+    </span>
+  `;
+}
+
 function renderDownloadsListHtml(tasks, filter = activeDownloadFilter) {
   const allTasks = Array.isArray(tasks) ? tasks : [];
   if (allTasks.length === 0) {
@@ -176,6 +235,8 @@ function renderDownloadsListHtml(tasks, filter = activeDownloadFilter) {
     const isPaused = t.status === 'paused';
     const isFailed = t.status === 'failed' || t.status === 'error';
     const isDone = t.status === 'completed' || t.status === 'done' || t.status === 'cancelled';
+    const isActive = !isDone && !isFailed;
+    const justCompleted = dlJustCompleted.has(String(t.id));
     const title = [t.manga_title, t.chapter_title].filter(Boolean).join(' · ') || t.id;
 
     return `
@@ -183,6 +244,7 @@ function renderDownloadsListHtml(tasks, filter = activeDownloadFilter) {
         <div class="download-task-top">
           <div class="download-task-title" title="${esc(title)}">${esc(title)}</div>
           <span class="badge ${st.cls}">${st.label}${total ? ` · ${done}/${total}` : ''}</span>
+          ${(isActive || justCompleted) ? renderDownloadRingHtml({ pct, justCompleted }) : ''}
           <div class="download-task-actions">
             ${!isDone && !isFailed ? (
               isPaused
@@ -194,7 +256,7 @@ function renderDownloadsListHtml(tasks, filter = activeDownloadFilter) {
             ${!isDone ? `<button type="button" class="icon-btn" data-dl-act="cancel" data-dl-id="${esc(t.id)}" aria-label="取消任务" style="color:var(--red);">${iconHtml('close', 'icon-sm')}</button>` : ''}
           </div>
         </div>
-        <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+        ${!isActive && !justCompleted ? `<div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>` : ''}
         ${t.error ? `<div style="font-size:12px;color:var(--red);">${esc(t.error)}</div>` : ''}
       </div>
     `;
@@ -205,6 +267,7 @@ function renderDownloadsListHtml(tasks, filter = activeDownloadFilter) {
  * 供 app.js 在收到 SSE download_updated 事件时局部热更新下载队列
  */
 export function updateDownloadsInSettings(tasks) {
+  markDownloadStatusTransitions(Array.isArray(tasks) ? tasks : store.downloads);
   store.downloads = Array.isArray(tasks) ? tasks : store.downloads;
   if (!currentSettingsContainer || !document.body.contains(currentSettingsContainer)) return;
   const barHost = currentSettingsContainer.querySelector('#settings-downloads-bar');
@@ -216,6 +279,18 @@ export function updateDownloadsInSettings(tasks) {
   if (!host) return;
   host.innerHTML = renderDownloadsListHtml(store.downloads, activeDownloadFilter);
   bindDownloadButtons(host);
+  bindDownloadRingAnimations(host);
+}
+
+/** U13d 完成庆祝收尾：✓ 绘入后整环轻弹消失（动画结束即清理，绝不残留隐藏 DOM 干扰布局） */
+function bindDownloadRingAnimations(host) {
+  host.querySelectorAll('.dl-ring.is-celebrating').forEach((ring) => {
+    ring.addEventListener('animationend', (e) => {
+      if (e.animationName === 'dl-ring-pop-out') {
+        ring.style.display = 'none';
+      }
+    });
+  });
 }
 
 function bindDownloadProBar(barHost) {
@@ -352,6 +427,7 @@ export async function renderSettingsView(container, actions) {
 
   if (healthRes) store.health = healthRes;
   const tasks = Array.isArray(dlRes?.tasks) ? dlRes.tasks : (Array.isArray(dlRes) ? dlRes : []);
+  markDownloadStatusTransitions(tasks);
   store.downloads = tasks;
 
   const trCfg = {
@@ -466,17 +542,22 @@ export async function renderSettingsView(container, actions) {
         </section>
 
         <!-- 2. 多模态大模型漫画翻译设置 -->
-        <section class="settings-group">
+        <section class="settings-group" data-search-keywords="翻译 气泡 坐标 直出 SQLite 缓存 术语 Gemini OpenAI API 协议 视觉模型 多模态 Token">
           <div class="settings-group-head">
             <div>
-              <h2 class="settings-group-title">多模态 AI 漫画翻译</h2>
-              <p class="settings-group-desc">支持 Gemini 原生 API 与任意 OpenAI 兼容视觉接口，气泡坐标直出 + 跨页术语一致 + 本地 SQLite 缓存。</p>
+              <h2 class="settings-group-title">AI 漫画翻译</h2>
+              <p class="settings-group-desc">翻译更自然，越看越顺眼。</p>
             </div>
-            <label class="switch" title="启用多模态 AI 翻译">
+            <label class="switch" title="启用 AI 翻译">
               <input type="checkbox" id="tr-enabled" ${trCfg.enabled ? 'checked' : ''} />
               <span class="switch-track"></span>
             </label>
           </div>
+
+          <details class="settings-tech-details">
+            <summary class="settings-tech-summary">了解工作原理</summary>
+            <p class="settings-tech-body">支持 Gemini 原生 API 与任意 OpenAI 兼容视觉接口；译文直接叠在原气泡位置，同一作品的术语跨页保持一致，翻译结果缓存在本机（SQLite）不重复消耗额度。</p>
+          </details>
 
           <div class="field-group">
             <span class="field-label">快捷服务模板</span>
@@ -488,7 +569,7 @@ export async function renderSettingsView(container, actions) {
           </div>
 
           <div class="field-group">
-            <span class="field-label">接口协议类型</span>
+            <span class="field-label">接入方式</span>
             <div class="segmented" id="tr-provider-seg">
               <button type="button" class="segmented-item ${trCfg.provider === 'gemini_native' ? 'active' : ''}" data-provider="gemini_native">Gemini 原生 API</button>
               <button type="button" class="segmented-item ${trCfg.provider === 'open_ai_compatible' ? 'active' : ''}" data-provider="open_ai_compatible">OpenAI 兼容 API</button>
@@ -538,7 +619,7 @@ export async function renderSettingsView(container, actions) {
 
           <div class="form-grid-2">
             <div class="field-group">
-              <label class="field-label" for="tr-prefetch">后台静默预译页数（0–6）</label>
+              <label class="field-label" for="tr-prefetch">后台提前翻译页数（0–6）</label>
               <input id="tr-prefetch" class="input" type="number" min="0" max="6" value="${trCfg.prefetch_ahead}" />
             </div>
             <div class="field-group">
@@ -633,11 +714,11 @@ export async function renderSettingsView(container, actions) {
         </section>
 
         <!-- 3. 离线下载队列管理 -->
-        <section class="settings-group">
+        <section class="settings-group" data-search-keywords="下载 SSE 离线 插队 断点 重试 队列 进度">
           <div class="settings-group-head">
             <div>
               <h2 class="settings-group-title">离线下载队列</h2>
-              <p class="settings-group-desc">通过 SSE 实时同步章节下载进度，支持暂停、继续、优先插队与失败重试。</p>
+              <p class="settings-group-desc">章节下载进度实时同步，支持暂停、继续、优先下载与失败重试。</p>
             </div>
             <button type="button" class="btn btn-secondary btn-sm" id="dl-refresh-btn">
               ${iconHtml('refresh', 'icon-sm')}<span>刷新</span>
@@ -741,7 +822,7 @@ export async function renderSettingsView(container, actions) {
             <div class="health-cell"><div class="health-k">局域网模式</div><div class="health-v">${health.lan_mode ? '已开启（带 Token 鉴权）' : '仅本机回环 (127.0.0.1)'}</div></div>
             <div class="health-cell"><div class="health-k">数据目录</div><div class="health-v">${esc(health.data_dir || '本地默认目录')}</div></div>
             <div class="health-cell"><div class="health-k">藏书 / 扩展源</div><div class="health-v">${formatNumber(health.book_count ?? store.books.length)} 册 · ${formatNumber(health.source_count ?? store.sources.length)} 个源</div></div>
-            <div class="health-cell"><div class="health-k">多模态翻译引擎</div><div class="health-v">${health.translator_ready ? '已就绪' : '待配置 API Key'}</div></div>
+            <div class="health-cell"><div class="health-k">AI 翻译引擎</div><div class="health-v">${health.translator_ready ? '已就绪' : '待配置 API Key'}</div></div>
           </div>
         </section>
       </div>
@@ -768,7 +849,11 @@ export async function renderSettingsView(container, actions) {
   container.querySelectorAll('[data-set-theme]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const themeId = btn.dataset.setTheme;
-      await updateAppSettings({ theme: themeId });
+      // v7.5 U13a · 主题柔纱过渡：目标主题表面色淡入掩护 → 切换 data-theme → 揭开
+      const targetColor = THEME_ITEMS.find((t) => t.id === themeId)?.bg;
+      await crossfadeTheme(async () => {
+        await updateAppSettings({ theme: themeId });
+      }, targetColor);
       bridge.haptic('light');
       container.querySelectorAll('[data-set-theme]').forEach((b) => {
         const active = b.dataset.setTheme === themeId;
@@ -790,6 +875,10 @@ export async function renderSettingsView(container, actions) {
   });
 
   // v7.0 设置页即时搜索过滤（OpenComic v2.0.1 风格）
+  // v7.5 U12c：data-search-keywords 收纳被人性化文案替换掉的旧工程术语，搜旧词仍能命中
+  const searchHaystack = (el) => (
+    `${el.textContent || ''} ${el.dataset?.searchKeywords || ''}`
+  ).toLowerCase();
   const setSearchInput = container.querySelector('#settings-search-input');
   const setSearchClear = container.querySelector('#settings-search-clear');
   const setSearchEmpty = container.querySelector('#settings-search-empty');
@@ -805,15 +894,26 @@ export async function renderSettingsView(container, actions) {
         visibleGroups += 1;
         return;
       }
-      const headText = (group.querySelector('.settings-group-head')?.textContent || '').toLowerCase();
+      const groupHaystack = searchHaystack(group);
+      const headText = (
+        (group.querySelector('.settings-group-head')?.textContent || '')
+        + ' '
+        + (group.dataset?.searchKeywords || '')
+      ).toLowerCase();
       const rows = group.querySelectorAll('.settings-row');
       let anyRowMatch = false;
       rows.forEach((row) => {
-        const match = headText.includes(q) || (row.textContent || '').toLowerCase().includes(q);
+        const match = headText.includes(q) || searchHaystack(row).includes(q);
         row.hidden = !match;
         if (match) anyRowMatch = true;
       });
-      const groupMatch = headText.includes(q) || anyRowMatch || (rows.length === 0 && (group.textContent || '').toLowerCase().includes(q));
+      // 组头 / 隐藏关键词 / 行命中任一为真即显示整组；
+      // 非行类内容（field-group / details 折叠说明等）命中时也整组显示，避免半生半隐
+      const nonRowMatch = headText.includes(q) || groupHaystack.includes(q);
+      const groupMatch = anyRowMatch || nonRowMatch;
+      if (groupMatch && !anyRowMatch) {
+        rows.forEach((row) => { row.hidden = false; });
+      }
       group.hidden = !groupMatch;
       if (groupMatch) visibleGroups += 1;
     });
@@ -914,7 +1014,7 @@ export async function renderSettingsView(container, actions) {
     const saved = await api.putTranslateConfig(payload);
     if (saved && typeof saved === 'object') store.translateConfig = saved;
     bridge.haptic('success');
-    showToast('多模态 AI 翻译配置已保存', 'success');
+    showToast('AI 翻译配置已保存', 'success');
     renderSettingsView(container, actions);
   });
 

@@ -562,8 +562,28 @@
   -webkit-backdrop-filter: blur(24px) saturate(185%);
   border-bottom: 1px solid var(--glass-border);
   will-change: transform, opacity;
-  transition: transform var(--t-base) var(--ease-apple),
-              opacity var(--t-base) var(--ease-apple);
+  /* v7.5 U11 · HUD 退场干脆：快出无过冲；进场见 .hud-visible 弹簧 keyframe */
+  transition: transform var(--t-fast) var(--ease-sheet),
+              opacity var(--t-fast) ease-out;
+}
+
+/* v7.5 U11 · 进场用 --ease-spring-gentle 带轻过冲浮入（有质量的浮层） */
+.reader-root.hud-visible .reader-topbar {
+  animation: readerHudTopIn var(--t-view) var(--ease-spring-gentle) both;
+}
+
+@keyframes readerHudTopIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -86%, 0);
+  }
+  62% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
 }
 
 .reader-root:not(.hud-visible) .reader-topbar {
@@ -624,8 +644,28 @@
   flex-direction: column;
   gap: 6px;
   will-change: transform, opacity;
-  transition: transform var(--t-base) var(--ease-apple),
-              opacity var(--t-base) var(--ease-apple);
+  /* v7.5 U11 · 退场干脆快出；进场弹簧浮入见下方 .hud-visible 规则 */
+  transition: transform var(--t-fast) var(--ease-sheet),
+              opacity var(--t-fast) ease-out;
+}
+
+/* v7.5 U11 · 底栏弹簧浮入：从下方带轻过冲升起 */
+.reader-root.hud-visible .reader-bottombar {
+  animation: readerHudBottomIn var(--t-view) var(--ease-spring-gentle) both;
+}
+
+@keyframes readerHudBottomIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(-50%, calc(72% + 20px), 0) scale(0.985);
+  }
+  62% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(-50%, 0, 0) scale(1);
+  }
 }
 
 .reader-root:not(.hud-visible) .reader-bottombar {
@@ -1444,6 +1484,289 @@ body:has(#reader-root:not([hidden])) {
   background: var(--accent-soft) !important;
 }
 
+/* ══════════════════════════════════════════════════════════════════════
+   v7.5 · U9/U10/U11 阅读器沉浸小巧思（低频标记时刻才配编排，翻页零装饰）
+   ══════════════════════════════════════════════════════════════════════ */
+
+/* ── U9 · 页码 pill 里程碑微光：跨 25/50/75/100% 时边缘闪过一次极淡主色 rim ── */
+.reader-corner-pill.is-milestone-flash {
+  animation: readerPillMilestoneFlash 540ms ease-out both;
+}
+
+@keyframes readerPillMilestoneFlash {
+  0% {
+    box-shadow: 0 0 0 0 rgba(0, 0, 0, 0);
+  }
+  28% {
+    box-shadow: 0 0 0 1.5px var(--accent),
+                0 0 18px 2px var(--accent-soft, rgba(0, 122, 255, 0.25));
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(0, 0, 0, 0);
+  }
+}
+
+/* ── U9 · 书签缎带：从阅读区顶边落入（轻摆 settle）→ 收向角落淡出 ── */
+.reader-bookmark-ribbon {
+  position: absolute;
+  top: 0;
+  /* RTL 日漫书口在右，缎带落在右上侧更符合书签的物理位置 */
+  right: calc(18% + var(--safe-right));
+  z-index: calc(var(--z-reader-hud) + 4);
+  width: 22px;
+  height: 34px;
+  color: var(--accent);
+  filter: drop-shadow(0 4px 8px rgba(0, 0, 0, 0.28));
+  pointer-events: none;
+  transform-origin: top center;
+  animation: readerRibbonDropIn 560ms var(--ease-spring-gentle) both;
+}
+
+@keyframes readerRibbonDropIn {
+  0% {
+    transform: translateY(-110%) rotate(0deg);
+    opacity: 0;
+  }
+  55% {
+    transform: translateY(0) rotate(3.5deg);
+    opacity: 1;
+  }
+  78% {
+    transform: translateY(0) rotate(-2.2deg);
+    opacity: 1;
+  }
+  100% {
+    transform: translateY(0) rotate(0deg);
+    opacity: 1;
+  }
+}
+
+.reader-bookmark-ribbon.is-retiring {
+  animation: readerRibbonRetire 400ms var(--ease-inout-circ) both;
+}
+
+@keyframes readerRibbonRetire {
+  0% {
+    transform: translateY(0) scale(1);
+    opacity: 1;
+  }
+  100% {
+    transform: translateY(-6px) scale(0.42);
+    opacity: 0;
+  }
+}
+
+/* reduced-motion 用的角落书签闪现指示 */
+.reader-bookmark-corner-flash {
+  position: absolute;
+  top: calc(12px + var(--safe-top));
+  right: calc(16px + var(--safe-right));
+  z-index: calc(var(--z-reader-hud) + 4);
+  width: 14px;
+  height: 20px;
+  border-radius: 3px 3px 2px 2px;
+  background: var(--accent);
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 72%, 0 100%);
+  opacity: 0;
+  pointer-events: none;
+  animation: readerBookmarkFlash 1100ms ease-out both;
+}
+
+@keyframes readerBookmarkFlash {
+  0% { opacity: 0; }
+  18% { opacity: 0.95; }
+  70% { opacity: 0.95; }
+  100% { opacity: 0; }
+}
+
+/* ── U10 · 读完一卷的温暖庆祝时刻（非阻塞 · 点任意处消散） ── */
+.reader-complete-layer {
+  position: absolute;
+  inset: 0;
+  z-index: calc(var(--z-reader-pop) + 4);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  /* 非阻塞：事件穿透阅读区，仅靠自身 dismiss 监听（层自身仍接收 pointerdown） */
+  pointer-events: auto;
+  animation: readerCompleteFadeIn 240ms ease-out both;
+}
+
+.reader-complete-layer.is-dismissing {
+  animation: readerCompleteFadeOut 240ms ease-in both;
+}
+
+@keyframes readerCompleteFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes readerCompleteFadeOut {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+
+.reader-complete-glow {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 340px;
+  height: 340px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(232, 185, 74, 0.22) 0%, rgba(217, 100, 74, 0.10) 42%, rgba(0, 0, 0, 0) 70%);
+  pointer-events: none;
+  animation: readerCompleteGlow 1.5s ease-out both;
+}
+
+@keyframes readerCompleteGlow {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.5);
+  }
+  45% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0.75;
+    transform: translate(-50%, -50%) scale(1.25);
+  }
+}
+
+.reader-complete-stack {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  max-width: min(400px, calc(100vw - 48px));
+  padding: 20px;
+}
+
+/* 朱砂水墨印章：盖章式弹簧入场（1.3 → 0.95 → 1），做旧纹理由 SVG turbulence 承担 */
+.reader-complete-seal {
+  color: #C0392B;
+  opacity: 0.94;
+  filter: drop-shadow(0 2px 6px rgba(192, 57, 43, 0.30));
+  animation: readerSealStamp 620ms cubic-bezier(0.34, 1.3, 0.5, 1) both;
+}
+
+:root[data-theme="warm_paper"] .reader-complete-seal,
+:root[data-theme="sepia"] .reader-complete-seal {
+  color: #B03A2E;
+}
+
+@keyframes readerSealStamp {
+  0% {
+    opacity: 0;
+    transform: scale(1.3) rotate(-7deg);
+  }
+  46% {
+    opacity: 1;
+    transform: scale(0.95) rotate(1.2deg);
+  }
+  70% {
+    transform: scale(1.02) rotate(-0.5deg);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) rotate(0deg);
+  }
+}
+
+.reader-complete-caption {
+  font-size: var(--text-subhead);
+  font-weight: 700;
+  color: var(--ink);
+  text-shadow: 0 1px 8px var(--bg-reader, rgba(255, 255, 255, 0.55));
+  animation: readerCompleteTextIn 460ms 240ms var(--ease-out-expo) both;
+}
+
+@keyframes readerCompleteTextIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.reader-complete-pills {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  animation: readerCompleteTextIn 460ms 420ms var(--ease-out-expo) both;
+}
+
+.reader-complete-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: var(--touch-min, 44px);
+  padding: 0 18px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--glass-border);
+  background: var(--glass-thick);
+  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  box-shadow: var(--shadow-float), inset 0 1px 0 var(--glass-highlight);
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: transform var(--t-press) var(--ease-apple),
+              background-color var(--t-fast) var(--ease-apple);
+}
+
+.reader-complete-pill:active {
+  transform: scale(0.95);
+}
+
+.reader-complete-pill.is-primary {
+  background: var(--accent);
+  border-color: transparent;
+  color: #fff;
+}
+
+/* ── U11 · 放大镜激活同族呼吸微光环 ── */
+.reader-root.is-loupe-glow .reader-loupe-btn {
+  animation: readerHaloBreath 2.6s ease-in-out infinite;
+}
+
+.reader-root.is-loupe-glow .reader-loupe-ring {
+  animation: readerHaloBreathInset 2.6s ease-in-out infinite;
+}
+
+@keyframes readerHaloBreath {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(0, 0, 0, 0);
+  }
+  50% {
+    box-shadow: 0 0 0 1.5px var(--accent),
+                0 0 16px 1px var(--accent-soft, rgba(0, 122, 255, 0.3));
+  }
+}
+
+@keyframes readerHaloBreathInset {
+  0%, 100% {
+    box-shadow:
+      inset 0 0 0 1px rgba(0, 0, 0, 0.16),
+      inset 0 2px 6px rgba(255, 255, 255, 0.45);
+  }
+  50% {
+    box-shadow:
+      inset 0 0 0 1.5px var(--accent),
+      inset 0 2px 6px rgba(255, 255, 255, 0.45),
+      0 0 18px 1px var(--accent-soft, rgba(0, 122, 255, 0.28));
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .reader-paged-canvas.is-zoom-animating,
   .reader-topbar,
@@ -1466,5 +1789,46 @@ body:has(#reader-root:not([hidden])) {
   .reader-chapter-end-card,
   .reader-tap-preview {
     animation: none !important;
+  }
+
+  /* v7.5 reduced-motion 回退：去位移/过冲/粒子/脉动，保留 opacity/color/即时态 */
+  .reader-root.hud-visible .reader-topbar,
+  .reader-root.hud-visible .reader-bottombar,
+  .reader-corner-pill.is-milestone-flash,
+  .reader-bookmark-ribbon,
+  .reader-bookmark-ribbon.is-retiring,
+  .reader-complete-seal,
+  .reader-complete-caption,
+  .reader-complete-pills,
+  .reader-complete-glow {
+    animation: none !important;
+  }
+  /* HUD 与庆祝层保留纯淡入淡出语义 */
+  .reader-complete-layer,
+  .reader-complete-layer.is-dismissing {
+    animation-duration: 120ms !important;
+  }
+  .reader-complete-seal,
+  .reader-complete-caption,
+  .reader-complete-pills,
+  .reader-complete-glow {
+    opacity: 1 !important;
+    transform: none !important;
+  }
+  .reader-complete-glow {
+    opacity: 0.7 !important;
+  }
+  /* 呼吸光环静态常亮不脉动 */
+  .reader-root.is-loupe-glow .reader-loupe-btn {
+    animation: none !important;
+    box-shadow: 0 0 0 1.5px var(--accent),
+                0 0 12px 1px var(--accent-soft, rgba(0, 122, 255, 0.28));
+  }
+  .reader-root.is-loupe-glow .reader-loupe-ring {
+    animation: none !important;
+    box-shadow:
+      inset 0 0 0 1.5px var(--accent),
+      inset 0 2px 6px rgba(255, 255, 255, 0.45),
+      0 0 14px 1px var(--accent-soft, rgba(0, 122, 255, 0.26));
   }
 }

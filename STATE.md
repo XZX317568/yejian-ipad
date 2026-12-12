@@ -124,6 +124,11 @@
 - ✅ **v7.4 · 详情/发现/更新/设置四视图与 4 主题编辑级 UI 精修（2026-12-12，独立证伪 `PASS`）**
   - **编辑级排版与主题精修**：10 个产品文件（`css/{base,discover,library,settings,shell,tokens}.css` + `js/views/{detail,discover,settings,updates}.js`）合计 **`+724 / -279`** 行；`tokens.css` 重排 4 主题（纯净白/暖纸/柔灰/OLED 黑）语义令牌，`detail.js` 编辑级详情排版重塑，发现/更新/设置三视图同步降噪对齐。
   - **独立证伪证据（113/113 checks green，0 P0 / 0 P1 / 0 P2）**：29/29 JS `node --check` EXIT=0；真实 `yejian-desktop.exe` 本地服务 + Chrome 159 CDP 独立证伪 **`PASS`**——25 个 UI 状态 × 3 套 iPad 视口（`820×1180` / `1180×820` / `375×1180`）零横向溢出、零运行时错误、零失败 HTTP。报告：`reports/2026-12-12-v74-falsifier-report.md`；下一步设计蓝图：`reports/2026-12-12-v75-c-end-design-blueprint.md`。
+- ✅ **v7.5 · C-end 美学·微愉悦·动效升级与消费者 UX 降噪（2026-12-12，两轮独立证伪闭环 `PASS`）**
+  - **设计参考实查落地**（`reports/2026-12-12-v75-c-end-design-blueprint.md`）：本轮按用户长期工作方式先实查 60fps.design（真实应用动效语料）、beui.dev（组件落地）与 recent.design（近期网页案例）选定动效语言与组件形态后再动手；Mobbin 因登录墙未能深入，已在蓝图中如实标注，未将未核实的『最佳』当事实。
+  - **Workstream A · 零依赖物理动效引擎与全站动效语汇（U1–U5, U13a/b）**：新增 `js/motion.js` 零依赖物理动效引擎（弹簧/FLIP/粒子，无第三方库）；磁性液态导航与分段控件液态滑块 pill（含内层重渲染自愈）；方向感视图转场；带 scale-back 纵深与退场/拖拽手势的弹簧 Sheet；描边 ✓ 语义堆叠 Toast；主题切换柔纱过渡。
+  - **Workstream C · 微愉悦与消费者 UX 降噪（U6–U12, U13c/d）**：时间感知书库问候头与空书库纯净留白；活封面微光与丝绸光泽；收藏心形粒子迸发；系列扇形展开；阅读器页码微变形与书签缎带；读完水墨圆章金粉庆祝；HUD 弹簧与 AI/放大镜呼吸光环；4 套手绘感 SVG 空态插画；下载进度环；全站表层文案去工程词与详情页主 CTA + 溢出菜单降噪。22 个产品文件合计 **`+2805 / -259`** 行（另新增未跟踪 `js/motion.js`）。
+  - **独立证伪两轮闭环证据（`reports/2026-12-12-v75-falsifier-report.md`，写手与证伪者分离）**：Round 1 真实编译产物 `yejian-desktop.exe` + 真实 Headless Chrome 159 CDP 捕获 **2 项 P1**（分段液态 pill 内层重渲染后永久丢失；完成庆祝与章节结束卡双 UI 叠罗汉）**+ P2 若干** → 外科修复 → Round 2 同一真后端真浏览器全量重验 **`PASS`：171/171 项行为检查全绿，P0 = 0 / P1 = 0**（唯一 1 个 FAIL 经专项探针复验确认为 harness stale-reference 测量 artifact，产品行为正确）；3 套 iPad 视口（`820×1180` / `1180×820` / `375×1180`）× 暖纸/OLED 双主题 × 7 界面态矩阵全程零 console.error / 零 pageerror / 零非预期 ≥400 / 零水平溢出 / 触控目标 ≥44px；7 张重拍 @2x 真机截图已经 lead 目检复核；证伪全程产品代码零污染（diff hash 前后一致 `a5caa222…`）。语法门 30/30 JS `node --check` EXIT=0、CSS 大括号平衡 8/8 PASS。仍开放的非阻塞项（sheet 半开 snap 档、motion.js 体积债务、hero 滚动收起、阅读花环独立素材、下载环首帧闪烁等）建议排入 v7.6 债务清单。
 - ⏳ **待核实 / 待用户授权项**
   - **待核实**：GitHub Actions `ipad-sim.yml` iPad 模拟器真跑 `YejianUITests/IPadRotationTests.swift`，以及 **iPad Air 5 真机**安装/触控手势/原生分享与文件选择面板实测。macOS 真机目标编译链接已由下述 IPA 构建验证。
   - **已获打包授权（2026-12-08 09:02 +08:00）**：用户确认推送 `work/v6-books-reader` 至公开仓库并触发云端 macOS IPA 构建；不推主线、不改写历史。
