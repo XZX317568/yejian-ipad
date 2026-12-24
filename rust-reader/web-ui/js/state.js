@@ -27,7 +27,7 @@ export function setMilkFrogSkin(enabled) {
     else localStorage.removeItem(MILK_FROG_SKIN_STORAGE);
   } catch { /* ignore */ }
   applyThemeDom();
-  store.emit('theme', store.appSettings);
+  store.notify('theme');
   return on;
 }
 
