@@ -8,19 +8,23 @@
    ========================================================================== */
 
 import { api } from '../api.js';
+import { openMigrationImport } from './migration.js';
+import { bindIconSettings, iconSettingsRow } from '../app-icons.js';
 import { bridge } from '../bridge.js';
 import { iconHtml } from '../icons.js';
-import { crossfadeTheme } from '../motion.js';
+import { crossfadeTheme, haptic, burstParticles, prefersReducedMotion } from '../motion.js';
+import { frogInteractiveArt, bindFrogInteractions, milkFrogMark, currentCoverTitle } from '../mugi.js';
 import {
   store,
   updateAppSettings,
   setGlobalIncognito,
+  isMilkFrogSkin,
+  setMilkFrogSkin,
   openModal,
   showToast,
   esc,
   formatBytes,
 } from '../state.js';
-import { haptic } from '../motion.js';
 import {
   DOWNLOAD_FILTERS,
   normalizeDownloadFilter,
@@ -32,10 +36,10 @@ import {
 } from './detail-batch.js';
 
 const THEME_ITEMS = [
-  { id: 'pure_white', name: '纯净白', sample: '日间清爽通透', cls: 'theme-swatch-pure', bg: '#FFFFFF', card: '#F5F5F7', ink: '#1C1C1E', accent: '#007AFF' },
-  { id: 'warm_paper', name: '暖纸白', sample: '纸质柔和护眼', cls: 'theme-swatch-warm', bg: '#F8F3E8', card: '#FDFBF6', ink: '#231E1A', accent: '#A65B17' },
-  { id: 'soft_gray', name: '柔灰', sample: '低反差静谧阅读', cls: 'theme-swatch-gray', bg: '#F2F2F5', card: '#F8F8FA', ink: '#1F1F24', accent: '#007AFF' },
-  { id: 'oled_black', name: 'OLED 纯黑', sample: '深邃暗夜零炫光', cls: 'theme-swatch-oled', bg: '#000000', card: '#131316', ink: '#F2F2F7', accent: '#0A84FF' },
+  { id: 'pure_white', name: '纯净白', sample: '日间清爽通透', cls: 'theme-swatch-pure', bg: '#FFFFFF', card: '#F5F5F7', ink: '#1C1C1E', sub: '#525258', accent: '#146F5D', accentInk: '#FFFFFF' },
+  { id: 'warm_paper', name: '暖纸白', sample: '纸质柔和护眼', cls: 'theme-swatch-warm', bg: '#F8F3E8', card: '#FDFBF6', ink: '#231E1A', sub: '#544B41', accent: '#AE402B', accentInk: '#FFFFFF' },
+  { id: 'soft_gray', name: '柔灰', sample: '低反差静谧阅读', cls: 'theme-swatch-gray', bg: '#F2F2F5', card: '#F8F8FA', ink: '#1F1F24', sub: '#4E4E56', accent: '#146F5D', accentInk: '#FFFFFF' },
+  { id: 'oled_black', name: 'OLED 纯黑', sample: '深邃暗夜零炫光', cls: 'theme-swatch-oled', bg: '#000000', card: '#131316', ink: '#F2F2F7', sub: '#B8B8C0', accent: '#51BB9D', accentInk: '#091C17' },
 ];
 
 const AI_TEMPLATES = [
@@ -219,13 +223,13 @@ function renderDownloadRingHtml({ pct, justCompleted }) {
 function renderDownloadsListHtml(tasks, filter = activeDownloadFilter) {
   const allTasks = Array.isArray(tasks) ? tasks : [];
   if (allTasks.length === 0) {
-    return `<p class="text-muted" style="margin:4px 0 0;font-size:13px;">下载队列空闲。在「探索」中点开任意在线漫画章节即可加入离线下载。</p>`;
+    return `<p class="text-muted settings-empty-note">下载队列空闲。在「探索」中点开任意在线漫画章节即可加入离线下载。</p>`;
   }
   const currentFilter = normalizeDownloadFilter(filter);
   const visibleTasks = filterDownloadTasks(allTasks, currentFilter);
   if (visibleTasks.length === 0) {
     const label = DOWNLOAD_FILTERS.find((item) => item.id === currentFilter)?.label || '当前筛选';
-    return `<p class="text-muted" style="margin:4px 0 0;font-size:13px;">「${esc(label)}」分类下暂无下载任务。</p>`;
+    return `<p class="text-muted settings-empty-note">「${esc(label)}」分类下暂无下载任务。</p>`;
   }
   return visibleTasks.map((t) => {
     const st = downloadStatusInfo(t.status);
@@ -270,11 +274,11 @@ function renderDownloadsListHtml(tasks, filter = activeDownloadFilter) {
             ) : ''}
             ${!isDone && !isFailed ? `<button type="button" class="btn btn-ghost btn-sm" data-dl-act="prioritize" data-dl-id="${esc(t.id)}">插队</button>` : ''}
             ${isFailed ? `<button type="button" class="btn btn-primary btn-sm" data-dl-act="retry" data-dl-id="${esc(t.id)}">${iconHtml('refresh', 'icon-sm')}<span>重试</span></button>` : ''}
-            ${!isDone ? `<button type="button" class="icon-btn" data-dl-act="cancel" data-dl-id="${esc(t.id)}" aria-label="取消任务" style="color:var(--red);">${iconHtml('close', 'icon-sm')}</button>` : ''}
+            ${!isDone ? `<button type="button" class="icon-btn settings-danger-icon" data-dl-act="cancel" data-dl-id="${esc(t.id)}" aria-label="取消任务">${iconHtml('close', 'icon-sm')}</button>` : ''}
           </div>
         </div>
         ${!isActive && !justCompleted ? `<div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>` : ''}
-        ${t.error ? `<div style="font-size:12px;color:var(--red);">${esc(t.error)}</div>` : ''}
+        ${t.error ? `<div class="download-task-error">${esc(t.error)}</div>` : ''}
       </div>
     `;
   }).join('');
@@ -402,9 +406,9 @@ function renderStorageHtml(storage, health) {
   ];
 
   return `
-    <div style="display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap;">
-      <div style="font-size:14px;font-weight:700;">页间占用总计：${esc(formatBytes(total))}</div>
-      ${health?.disk_free_bytes ? `<div class="text-muted" style="font-size:13px;">所在磁盘可用：${esc(formatBytes(health.disk_free_bytes))}</div>` : ''}
+    <div class="storage-summary-head">
+      <div class="storage-summary-total">Sumi 占用总计：${esc(formatBytes(total))}</div>
+      ${health?.disk_free_bytes ? `<div class="storage-summary-free">所在磁盘可用：${esc(formatBytes(health.disk_free_bytes))}</div>` : ''}
     </div>
     <div class="storage-bar" role="img" aria-label="存储空间分类占用">
       ${segs.map((seg) => {
@@ -416,8 +420,8 @@ function renderStorageHtml(storage, health) {
       ${segs.map((seg) => `
         <div class="storage-legend-item">
           <span class="legend-dot ${seg.cls}"></span>
-          <span>${esc(seg.label)}</span>
-          <strong style="margin-left:auto;font-variant-numeric:tabular-nums;">${esc(formatBytes(seg.bytes))}</strong>
+          <span class="storage-legend-label">${esc(seg.label)}</span>
+          <strong class="storage-legend-val">${esc(formatBytes(seg.bytes))}</strong>
         </div>
       `).join('')}
     </div>
@@ -479,54 +483,180 @@ export async function renderSettingsView(container, actions) {
   const kitsu = trackers.kitsu || {};
   const health = store.health || {};
   const appCfg = store.appSettings;
+  const currentThemeName = THEME_ITEMS.find((t) => t.id === appCfg.theme)?.name || '暖纸白';
+  const appearanceSummary = () => `${isMilkFrogSkin() ? '奶蛙皮肤' : (THEME_ITEMS.find((t) => t.id === store.appSettings.theme)?.name || '暖纸白')} · ${currentCoverTitle()}`;
+  const translateSummary = () => (store.translateConfig?.enabled ? (store.health?.translator_ready ? '已就绪' : '待填 Key') : '已关闭');
+  const storageSummary = () => {
+    const s = storageRes || {};
+    const total = Number(s.total_bytes)
+      || ((Number(s.archives_bytes) || 0) + (Number(s.downloads_bytes) || 0) + (Number(s.covers_bytes) || 0) + (Number(s.cache_bytes) || 0) + (Number(s.translation_db_bytes) || 0));
+    return total > 0 ? formatBytes(total) : '已整理';
+  };
 
   container.innerHTML = `
-    <section class="settings-view">
-      <header class="page-header">
+    <section class="settings-view is-settings-index" id="settings-view-root">
+      <!-- 一级首页顶栏 -->
+      <header class="page-header sumi-heading-row settings-index-head">
         <div class="page-title-group">
           <h1 class="page-title">设置</h1>
-          <p class="page-subtitle">外观护眼 · 多模态 AI 翻译 · 离线队列 · 存储与备份</p>
         </div>
       </header>
 
-      <div class="settings-search-wrap">
+      <!-- 二级子页固定返回栏（仅进入子页时显示） -->
+      <header class="settings-subbar" id="settings-subbar" hidden>
+        <button type="button" class="settings-sub-back" id="settings-sub-back" aria-label="返回设置首页">
+          ${iconHtml('chevron-left', 'icon-sm')}<span>设置</span>
+        </button>
+        <h1 class="settings-sub-title" id="settings-sub-title">外观与图标</h1>
+        <span class="settings-sub-spacer" aria-hidden="true"></span>
+      </header>
+
+      <div class="settings-search-wrap" id="settings-search-wrap">
         <label class="search-field" aria-label="即时搜索设置项">
           ${iconHtml('search', 'icon-sm')}
-          <input id="settings-search-input" type="search" placeholder="搜索设置项（如：无痕、翻译、缓存、备份、追踪、主题…）" autocomplete="off" />
+          <input id="settings-search-input" type="search" placeholder="搜索设置" autocomplete="off" />
           <button type="button" class="search-clear" id="settings-search-clear" aria-label="清空搜索" hidden>${iconHtml('close', 'icon-sm')}</button>
         </label>
         <div id="settings-search-empty" class="text-muted" style="font-size:12px;margin-top:6px;" hidden>未找到匹配的设置项，换个关键词试试。</div>
       </div>
 
-      <div class="settings-stack">
+      <!-- 一屏清爽首页：3 个高频一键开关 + 5 个分组二级入口 -->
+      <div class="settings-index" id="settings-index">
+        <div class="settings-nav-card">
+          <div class="settings-nav-row is-toggle-row">
+            <span class="settings-nav-icon is-frog" id="quick-frog-icon" aria-hidden="true">${milkFrogMark('reading')}</span>
+            <span class="settings-nav-label">
+              <span class="settings-nav-title">奶蛙主题皮肤</span>
+              <span class="settings-nav-hint">奶油柔黄 × 豆绿 · 含全套奶蛙彩蛋</span>
+            </span>
+            <label class="switch" aria-label="开启奶蛙主题皮肤">
+              <input type="checkbox" id="set-quick-frog" ${isMilkFrogSkin() ? 'checked' : ''} />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          <div class="settings-nav-row is-toggle-row">
+            <span class="settings-nav-icon is-indigo" aria-hidden="true">${iconHtml('moon', 'icon-sm')}</span>
+            <span class="settings-nav-label">
+              <span class="settings-nav-title">临时夜读</span>
+              <span class="settings-nav-hint">不覆盖日间主题，随时切回</span>
+            </span>
+            <label class="switch" aria-label="临时夜读">
+              <input type="checkbox" id="set-quick-night" ${appCfg.night_override ? 'checked' : ''} />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          <div class="settings-nav-row is-toggle-row">
+            <span class="settings-nav-icon is-slate" aria-hidden="true">${iconHtml('eye-off', 'icon-sm')}</span>
+            <span class="settings-nav-label">
+              <span class="settings-nav-title">无痕阅读</span>
+              <span class="settings-nav-hint">不记录翻页进度与阅读历史</span>
+            </span>
+            <label class="switch" aria-label="无痕阅读">
+              <input type="checkbox" id="set-quick-incognito" ${store.incognito ? 'checked' : ''} />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="settings-nav-card">
+          <button type="button" class="settings-nav-row" data-open-pane="appearance" data-pane-title="外观与图标">
+            <span class="settings-nav-icon is-amber" aria-hidden="true">${iconHtml('sun', 'icon-sm')}</span>
+            <span class="settings-nav-label"><span class="settings-nav-title">外观与图标</span></span>
+            <span class="settings-nav-val" id="nav-val-appearance">${esc(appearanceSummary())}</span>
+            <span class="settings-nav-chev" aria-hidden="true">${iconHtml('chevron-right', 'icon-sm')}</span>
+          </button>
+          <button type="button" class="settings-nav-row" data-open-pane="translate" data-pane-title="AI 漫画翻译">
+            <span class="settings-nav-icon is-violet" aria-hidden="true">${iconHtml('sparkles', 'icon-sm')}</span>
+            <span class="settings-nav-label"><span class="settings-nav-title">AI 漫画翻译</span></span>
+            <span class="settings-nav-val" id="nav-val-translate">${esc(translateSummary())}</span>
+            <span class="settings-nav-chev" aria-hidden="true">${iconHtml('chevron-right', 'icon-sm')}</span>
+          </button>
+        </div>
+
+        <div class="settings-nav-card">
+          <button type="button" class="settings-nav-row" data-open-pane="data" data-pane-title="迁入与备份">
+            <span class="settings-nav-icon is-teal" aria-hidden="true">${iconHtml('upload', 'icon-sm')}</span>
+            <span class="settings-nav-label"><span class="settings-nav-title">迁入与备份</span></span>
+            <span class="settings-nav-val">备份 · 追踪</span>
+            <span class="settings-nav-chev" aria-hidden="true">${iconHtml('chevron-right', 'icon-sm')}</span>
+          </button>
+          <button type="button" class="settings-nav-row" data-open-pane="storage" data-pane-title="下载与存储">
+            <span class="settings-nav-icon is-rose" aria-hidden="true">${iconHtml('download', 'icon-sm')}</span>
+            <span class="settings-nav-label"><span class="settings-nav-title">下载与存储</span></span>
+            <span class="settings-nav-val" id="nav-val-storage">${esc(storageSummary())}</span>
+            <span class="settings-nav-chev" aria-hidden="true">${iconHtml('chevron-right', 'icon-sm')}</span>
+          </button>
+        </div>
+
+        <div class="settings-nav-card">
+          <button type="button" class="settings-nav-row" data-open-pane="system" data-pane-title="局域网与系统">
+            <span class="settings-nav-icon is-sage" aria-hidden="true">${iconHtml('globe', 'icon-sm')}</span>
+            <span class="settings-nav-label"><span class="settings-nav-title">局域网与系统</span></span>
+            <span class="settings-nav-val">${health.lan_mode ? '局域网' : '仅本机'}</span>
+            <span class="settings-nav-chev" aria-hidden="true">${iconHtml('chevron-right', 'icon-sm')}</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="settings-stack" id="settings-stack">
         <!-- 1. 外观与护眼主题 -->
-        <section class="settings-group">
+        <section class="settings-group" data-pane="appearance" data-search-keywords="外观 主题 护眼 暖纸 纯净 柔灰 OLED 夜读 奶蛙 皮肤 图标 桌面 封面 无痕">
           <div class="settings-group-head">
             <div>
-              <h2 class="settings-group-title">外观与护眼主题</h2>
-              <p class="settings-group-desc">四套低视觉杂讯护眼纸面；临时夜读与日间主题完全独立，退出后无缝回到原日间配色。</p>
+              <h2 class="settings-group-title">护眼主题与皮肤</h2>
+              <p class="settings-group-desc">四套低视觉杂讯护眼纸面，外加可选奶蛙主题皮肤。</p>
             </div>
           </div>
           <div class="theme-grid" role="radiogroup" aria-label="主主题选择">
             ${THEME_ITEMS.map((th) => `
               <button type="button" class="theme-swatch ${th.cls} ${appCfg.theme === th.id ? 'active' : ''}"
-                      data-set-theme="${th.id}" role="radio" aria-checked="${appCfg.theme === th.id}">
-                <span class="theme-swatch-preview" aria-hidden="true"
-                      style="--ts-bg:${th.bg};--ts-card:${th.card};--ts-ink:${th.ink};--ts-accent:${th.accent};">
-                  <span class="ts-bar" style="width:62%;"></span>
-                  <span class="ts-bar is-short" style="width:38%;"></span>
-                  <span class="ts-dot"></span>
+                      data-set-theme="${th.id}" role="radio" aria-checked="${appCfg.theme === th.id}"
+                      style="--ts-bg:${th.bg};--ts-card:${th.card};--ts-ink:${th.ink};--ts-sub:${th.sub};--ts-accent:${th.accent};--ts-accent-ink:${th.accentInk};">
+                <span class="theme-swatch-preview" aria-hidden="true">
+                  <span class="ts-topbar">
+                    <span class="ts-title-line"></span>
+                    <span class="ts-dot"></span>
+                  </span>
+                  <span class="ts-canvas">
+                    <span class="ts-cover"></span>
+                    <span class="ts-lines">
+                      <span class="ts-bar is-head"></span>
+                      <span class="ts-bar is-short"></span>
+                      <span class="ts-progress"><span class="ts-progress-fill"></span></span>
+                    </span>
+                  </span>
                 </span>
-                <span class="theme-swatch-name">${th.name}</span>
-                <span class="theme-swatch-sample">${th.sample}</span>
+                <span class="theme-swatch-meta">
+                  <span class="theme-swatch-name">${th.name}</span>
+                  <span class="theme-swatch-sample">${th.sample}</span>
+                </span>
+                <span class="theme-swatch-check" aria-hidden="true">${iconHtml('check', 'icon-sm')}</span>
               </button>
             `).join('')}
+          </div>
+
+          <div class="frog-skin-card ${isMilkFrogSkin() ? 'is-active' : ''}" id="frog-skin-card"
+               data-search-keywords="奶蛙 皮肤 主题 奶油 豆绿 抽象 彩蛋 滑块 圆章">
+            <div class="frog-skin-preview" id="frog-skin-preview" aria-hidden="true">
+              ${milkFrogMark('reading')}
+            </div>
+            <div class="frog-skin-copy">
+              <div class="frog-skin-title">
+                <span>奶蛙主题皮肤</span>
+                <span class="frog-skin-pill" id="frog-skin-pill">${isMilkFrogSkin() ? '已开启' : '专属皮肤'}</span>
+              </div>
+              <div class="frog-skin-sub">奶油柔黄 × 豆绿点缀（夜读自动切古典暗夜油画），解锁进度条奶蛙头、读完狂笑圆章与书架暗中观察。</div>
+            </div>
+            <label class="switch" title="开启或关闭奶蛙主题皮肤">
+              <input type="checkbox" id="set-milkfrog-skin" ${isMilkFrogSkin() ? 'checked' : ''} />
+              <span class="switch-track"></span>
+            </label>
           </div>
 
           <div class="settings-row">
             <div class="settings-row-copy">
               <div class="settings-row-title">临时夜读模式</div>
-              <div class="settings-row-sub">临时切换至真黑夜间护眼，绝不覆盖上方选中的「${esc(THEME_ITEMS.find((t) => t.id === appCfg.theme)?.name || '暖纸白')}」日间主题</div>
+              <div class="settings-row-sub">临时切至夜间护眼，不覆盖当前选中的「${esc(currentThemeName)}」</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="set-night-override" ${appCfg.night_override ? 'checked' : ''} />
@@ -534,32 +664,22 @@ export async function renderSettingsView(container, actions) {
             </label>
           </div>
 
+          ${iconSettingsRow()}
+
           <div class="settings-row">
             <div class="settings-row-copy">
               <div class="settings-row-title">全局无痕阅读模式</div>
-              <div class="settings-row-sub">开启后后端完全拦截翻页进度、阅读历史与心流统计写入（⌘K 也可随时一键切换）</div>
+              <div class="settings-row-sub">暂停记录翻页进度、阅读历史与心流统计</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="set-incognito-toggle" ${store.incognito ? 'checked' : ''} />
               <span class="switch-track"></span>
             </label>
           </div>
-
-          <div class="settings-row">
-            <div class="settings-row-copy">
-              <div class="settings-row-title">打开漫画时默认翻译显示</div>
-              <div class="settings-row-sub">阅读器顶栏与快捷键 T 随时可瞬时切换</div>
-            </div>
-            <div class="segmented" id="set-def-tr-mode">
-              <button type="button" class="segmented-item ${appCfg.default_translate_mode === 'original' ? 'active' : ''}" data-mode="original">原图</button>
-              <button type="button" class="segmented-item ${appCfg.default_translate_mode === 'translated' ? 'active' : ''}" data-mode="translated">译文</button>
-              <button type="button" class="segmented-item ${appCfg.default_translate_mode === 'bilingual' ? 'active' : ''}" data-mode="bilingual">双语</button>
-            </div>
-          </div>
         </section>
 
         <!-- 2. 多模态大模型漫画翻译设置 -->
-        <section class="settings-group" data-search-keywords="翻译 气泡 坐标 直出 SQLite 缓存 术语 Gemini OpenAI API 协议 视觉模型 多模态 Token">
+        <section class="settings-group" data-pane="translate" data-search-keywords="翻译 气泡 坐标 直出 SQLite 缓存 术语 Gemini OpenAI API 协议 视觉模型 多模态 Token 原图 双语">
           <div class="settings-group-head">
             <div>
               <h2 class="settings-group-title">AI 漫画翻译</h2>
@@ -569,6 +689,18 @@ export async function renderSettingsView(container, actions) {
               <input type="checkbox" id="tr-enabled" ${trCfg.enabled ? 'checked' : ''} />
               <span class="switch-track"></span>
             </label>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-copy">
+              <div class="settings-row-title">打开漫画时默认翻译显示</div>
+              <div class="settings-row-sub">阅读器顶栏随时可切换</div>
+            </div>
+            <div class="segmented" id="set-def-tr-mode">
+              <button type="button" class="segmented-item ${appCfg.default_translate_mode === 'original' ? 'active' : ''}" data-mode="original">原图</button>
+              <button type="button" class="segmented-item ${appCfg.default_translate_mode === 'translated' ? 'active' : ''}" data-mode="translated">译文</button>
+              <button type="button" class="segmented-item ${appCfg.default_translate_mode === 'bilingual' ? 'active' : ''}" data-mode="bilingual">双语</button>
+            </div>
           </div>
 
           <details class="settings-tech-details">
@@ -731,7 +863,7 @@ export async function renderSettingsView(container, actions) {
         </section>
 
         <!-- 3. 离线下载队列管理 -->
-        <section class="settings-group" data-search-keywords="下载 SSE 离线 插队 断点 重试 队列 进度">
+        <section class="settings-group" data-pane="storage" data-search-keywords="下载 SSE 离线 插队 断点 重试 队列 进度">
           <div class="settings-group-head">
             <div>
               <h2 class="settings-group-title">离线下载队列</h2>
@@ -746,7 +878,7 @@ export async function renderSettingsView(container, actions) {
         </section>
 
         <!-- 4. 存储空间明细（E14 透明分项） -->
-        <section class="settings-group">
+        <section class="settings-group" data-pane="storage" data-search-keywords="存储 空间 缓存 清理 离线 漫画">
           <div class="settings-group-head">
             <div>
               <h2 class="settings-group-title">存储空间明细</h2>
@@ -760,7 +892,7 @@ export async function renderSettingsView(container, actions) {
         </section>
 
         <!-- 5. 备份、恢复与进度追踪 -->
-        <section class="settings-group">
+        <section class="settings-group" data-pane="data" data-search-keywords="迁入 书架 备份 恢复 导出 导入 Komikku VeneraNext AniList Kitsu 追踪">
           <div class="settings-group-head">
             <div>
               <h2 class="settings-group-title">数据备份与外部追踪</h2>
@@ -768,6 +900,13 @@ export async function renderSettingsView(container, actions) {
             </div>
           </div>
 
+          <div class="settings-row" style="flex-wrap:wrap;">
+            <div class="settings-row-copy">
+              <div class="settings-row-title">迁入书架</div>
+              <div class="settings-row-sub">先预览收藏、分类与阅读记录，再合并到本机。</div>
+            </div>
+            <button type="button" class="btn btn-secondary migration-entry" id="migration-import">从 Komikku / VeneraNext 导入</button>
+          </div>
           <div class="settings-row" style="flex-wrap:wrap;">
             <div class="settings-row-copy">
               <div class="settings-row-title">全量元数据备份与恢复</div>
@@ -823,7 +962,7 @@ export async function renderSettingsView(container, actions) {
         </section>
 
         <!-- 6. 系统健康与局域网访问 -->
-        <section class="settings-group" data-search-keywords="系统健康 局域网 LAN 回环 127.0.0.1 Token 无线传书 访问地址">
+        <section class="settings-group" data-pane="system" data-search-keywords="系统健康 局域网 LAN 回环 127.0.0.1 Token 无线传书 访问地址">
           <div class="settings-group-head">
             <div>
               <h2 class="settings-group-title">系统健康与局域网连接</h2>
@@ -843,11 +982,15 @@ export async function renderSettingsView(container, actions) {
           </div>
         </section>
       </div>
+
+      <footer class="sumi-quiet-footer" aria-label="Sumi">
+        ${frogInteractiveArt('reading', { size: 'mini', label: 'Sumi' })}
+        <span>Sumi</span>
+      </footer>
     </section>
   `;
 
   // v7.4 iPadOS 分组内嵌卡片：将每组 settings-group-head 之后的内容整体包入卡身
-  // （纯 DOM 节点搬移，绝不重排 innerHTML，全部 id / data-* / 事件绑定零破坏）
   container.querySelectorAll('.settings-group').forEach((group) => {
     const head = group.querySelector(':scope > .settings-group-head');
     if (!head) return;
@@ -862,11 +1005,73 @@ export async function renderSettingsView(container, actions) {
     group.appendChild(body);
   });
 
+  // ── 二级分组路由 + 首页快捷开关双向联动 + 跨页即时搜索 ──
+  const viewRoot = container.querySelector('#settings-view-root');
+  const subBar = container.querySelector('#settings-subbar');
+  const subTitle = container.querySelector('#settings-sub-title');
+  const subBack = container.querySelector('#settings-sub-back');
+  const quickFrog = container.querySelector('#set-quick-frog');
+  const quickNight = container.querySelector('#set-quick-night');
+  const quickIncognito = container.querySelector('#set-quick-incognito');
+  const realFrog = container.querySelector('#set-milkfrog-skin');
+  const realNight = container.querySelector('#set-night-override');
+  const realIncognito = container.querySelector('#set-incognito-toggle');
+  let activePane = null;
+
+  const refreshNavSummaries = () => {
+    const appVal = container.querySelector('#nav-val-appearance');
+    if (appVal) appVal.textContent = appearanceSummary();
+    const trVal = container.querySelector('#nav-val-translate');
+    if (trVal) trVal.textContent = translateSummary();
+    if (quickFrog) quickFrog.checked = isMilkFrogSkin();
+    if (realFrog) realFrog.checked = isMilkFrogSkin();
+    if (quickNight) quickNight.checked = Boolean(store.appSettings.night_override);
+    if (realNight) realNight.checked = Boolean(store.appSettings.night_override);
+    if (quickIncognito) quickIncognito.checked = Boolean(store.incognito);
+    if (realIncognito) realIncognito.checked = Boolean(store.incognito);
+  };
+
+  const openPane = (paneId, titleText) => {
+    activePane = paneId || null;
+    if (!viewRoot) return;
+    if (activePane) {
+      viewRoot.classList.remove('is-settings-index', 'is-settings-searching');
+      viewRoot.classList.add('is-settings-subpage');
+      if (subBar) subBar.hidden = false;
+      if (subTitle && titleText) subTitle.textContent = titleText;
+      container.querySelectorAll('.settings-group').forEach((g) => {
+        const match = g.dataset.pane === activePane;
+        g.hidden = !match;
+        if (match) g.querySelectorAll('.settings-row').forEach((r) => { r.hidden = false; });
+      });
+      container.closest('#view-root')?.scrollTo({ top: 0, behavior: 'instant' });
+      window.scrollTo?.({ top: 0, behavior: 'instant' });
+    } else {
+      viewRoot.classList.remove('is-settings-subpage', 'is-settings-searching');
+      viewRoot.classList.add('is-settings-index');
+      if (subBar) subBar.hidden = true;
+      refreshNavSummaries();
+      container.closest('#view-root')?.scrollTo({ top: 0, behavior: 'instant' });
+      window.scrollTo?.({ top: 0, behavior: 'instant' });
+    }
+  };
+
+  container.querySelectorAll('[data-open-pane]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      haptic('light');
+      openPane(btn.dataset.openPane, btn.dataset.paneTitle || btn.textContent.trim());
+    });
+  });
+
+  subBack?.addEventListener('click', () => {
+    haptic('light');
+    openPane(null);
+  });
+
   // ── 1. 主题与外观事件 ──
   container.querySelectorAll('[data-set-theme]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const themeId = btn.dataset.setTheme;
-      // v7.5 U13a · 主题柔纱过渡：目标主题表面色淡入掩护 → 切换 data-theme → 揭开
       const targetColor = THEME_ITEMS.find((t) => t.id === themeId)?.bg;
       await crossfadeTheme(async () => {
         await updateAppSettings({ theme: themeId });
@@ -877,22 +1082,66 @@ export async function renderSettingsView(container, actions) {
         b.classList.toggle('active', active);
         b.setAttribute('aria-checked', String(active));
       });
+      refreshNavSummaries();
     });
   });
 
-  container.querySelector('#set-night-override')?.addEventListener('change', async (e) => {
-    await updateAppSettings({ night_override: e.target.checked });
+  const handleNightToggle = async (checked) => {
+    await updateAppSettings({ night_override: checked });
     haptic('light');
-  });
+    refreshNavSummaries();
+  };
+  realNight?.addEventListener('change', (e) => handleNightToggle(e.target.checked));
+  quickNight?.addEventListener('change', (e) => handleNightToggle(e.target.checked));
 
-  container.querySelector('#set-incognito-toggle')?.addEventListener('change', async (e) => {
-    const next = await setGlobalIncognito(e.target.checked);
+  const handleFrogSkinToggle = (on, anchorEl) => {
+    crossfadeTheme(() => setMilkFrogSkin(on));
+    const card = container.querySelector('#frog-skin-card');
+    const pill = container.querySelector('#frog-skin-pill');
+    const preview = container.querySelector('#frog-skin-preview');
+    const quickIcon = container.querySelector('#quick-frog-icon');
+    card?.classList.toggle('is-active', on);
+    if (pill) pill.textContent = on ? '已开启' : '专属皮肤';
+    refreshNavSummaries();
+    haptic(on ? 'medium' : 'light');
+    const targetIcon = anchorEl || preview;
+    if (on && targetIcon) {
+      targetIcon.innerHTML = milkFrogMark('laughing');
+      targetIcon.classList.add('is-convulse');
+      if (!prefersReducedMotion()) {
+        burstParticles(targetIcon, { count: 12, colors: ['#FFCA41', '#80AF5F', '#F76051', '#FFF0BE'], spread: 40, duration: 720, shape: 'dot' });
+      }
+      window.setTimeout(() => {
+        if (!targetIcon.isConnected) return;
+        targetIcon.classList.remove('is-convulse');
+        targetIcon.innerHTML = milkFrogMark('serious');
+        window.setTimeout(() => {
+          if (targetIcon.isConnected) targetIcon.innerHTML = milkFrogMark('reading');
+          if (preview && preview !== targetIcon && preview.isConnected) preview.innerHTML = milkFrogMark('reading');
+          if (quickIcon && quickIcon !== targetIcon && quickIcon.isConnected) quickIcon.innerHTML = milkFrogMark('reading');
+        }, 420);
+      }, 540);
+    } else {
+      if (preview) { preview.classList.remove('is-convulse'); preview.innerHTML = milkFrogMark('reading'); }
+      if (quickIcon) { quickIcon.classList.remove('is-convulse'); quickIcon.innerHTML = milkFrogMark('reading'); }
+    }
+  };
+  realFrog?.addEventListener('change', (e) => handleFrogSkinToggle(Boolean(e.target.checked), container.querySelector('#frog-skin-preview')));
+  quickFrog?.addEventListener('change', (e) => handleFrogSkinToggle(Boolean(e.target.checked), container.querySelector('#quick-frog-icon')));
+
+  bindIconSettings(container);
+  bindFrogInteractions(container, { onHaptic: (style) => haptic(style) });
+
+  const handleIncognitoToggle = async (checked) => {
+    const next = await setGlobalIncognito(checked);
     haptic('light');
+    refreshNavSummaries();
     showToast(next ? '已开启全局无痕阅读模式' : '已关闭全局无痕阅读模式', 'info', 1800);
-  });
+  };
+  realIncognito?.addEventListener('change', (e) => handleIncognitoToggle(e.target.checked));
+  quickIncognito?.addEventListener('change', (e) => handleIncognitoToggle(e.target.checked));
 
-  // v7.0 设置页即时搜索过滤（OpenComic v2.0.1 风格）
-  // v7.5 U12c：data-search-keywords 收纳被人性化文案替换掉的旧工程术语，搜旧词仍能命中
+  // 设置页跨页即时搜索：输入关键词时自动跨二级页展开匹配项，清空立刻回到清爽首页
   const searchHaystack = (el) => (
     `${el.textContent || ''} ${el.dataset?.searchKeywords || ''}`
   ).toLowerCase();
@@ -903,14 +1152,21 @@ export async function renderSettingsView(container, actions) {
     const q = String(rawQuery || '').trim().toLowerCase();
     if (setSearchClear) setSearchClear.hidden = !q;
     const groups = container.querySelectorAll('.settings-group');
+    if (!q) {
+      if (setSearchEmpty) setSearchEmpty.hidden = true;
+      groups.forEach((g) => {
+        g.hidden = activePane ? (g.dataset.pane !== activePane) : false;
+        g.querySelectorAll('.settings-row').forEach((row) => { row.hidden = false; });
+      });
+      viewRoot?.classList.remove('is-settings-searching');
+      viewRoot?.classList.toggle('is-settings-index', !activePane);
+      viewRoot?.classList.toggle('is-settings-subpage', Boolean(activePane));
+      return;
+    }
+    viewRoot?.classList.remove('is-settings-index', 'is-settings-subpage');
+    viewRoot?.classList.add('is-settings-searching');
     let visibleGroups = 0;
     groups.forEach((group) => {
-      if (!q) {
-        group.hidden = false;
-        group.querySelectorAll('.settings-row').forEach((row) => { row.hidden = false; });
-        visibleGroups += 1;
-        return;
-      }
       const groupHaystack = searchHaystack(group);
       const headText = (
         (group.querySelector('.settings-group-head')?.textContent || '')
@@ -924,8 +1180,6 @@ export async function renderSettingsView(container, actions) {
         row.hidden = !match;
         if (match) anyRowMatch = true;
       });
-      // 组头 / 隐藏关键词 / 行命中任一为真即显示整组；
-      // 非行类内容（field-group / details 折叠说明等）命中时也整组显示，避免半生半隐
       const nonRowMatch = headText.includes(q) || groupHaystack.includes(q);
       const groupMatch = anyRowMatch || nonRowMatch;
       if (groupMatch && !anyRowMatch) {
@@ -934,7 +1188,7 @@ export async function renderSettingsView(container, actions) {
       group.hidden = !groupMatch;
       if (groupMatch) visibleGroups += 1;
     });
-    if (setSearchEmpty) setSearchEmpty.hidden = !q || visibleGroups > 0;
+    if (setSearchEmpty) setSearchEmpty.hidden = visibleGroups > 0;
   };
   let setSearchComposing = false;
   setSearchInput?.addEventListener('compositionstart', () => { setSearchComposing = true; });
@@ -1119,6 +1373,7 @@ export async function renderSettingsView(container, actions) {
   });
 
   // ── 5. 备份与恢复 ──
+  container.querySelector('#migration-import')?.addEventListener('click', () => openMigrationImport(actions));
   container.querySelector('#backup-export-btn')?.addEventListener('click', async (e) => {
     const btn = e.currentTarget;
     btn.disabled = true;
@@ -1220,7 +1475,7 @@ function openBackupRestoreModal(actions, initialPath = '') {
     wide: true,
     bodyHtml: `
       <p class="text-muted" style="margin:0 0 12px;font-size:13px;">
-        选择之前导出的页间 ZIP 备份（或 Mangayomi JSON 备份），先由后端安全解析预览差异与警告，确认后再执行恢复。
+        选择 Sumi 或旧版导出的 ZIP 备份（或 Mangayomi JSON 备份），先由后端安全解析预览差异与警告，确认后再执行恢复。
       </p>
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
         <button type="button" class="btn btn-secondary btn-sm" id="bk-pick-file">

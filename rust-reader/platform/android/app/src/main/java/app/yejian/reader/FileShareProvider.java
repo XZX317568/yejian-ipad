@@ -13,19 +13,13 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.util.List;
 
-/**
- * Read-only content provider for files copied into {@code cacheDir/share}.
- *
- * <p>Deliberately dependency-free (no AndroidX {@code FileProvider}) so the
- * Gradle build stays offline-friendly. It only exposes the single
- * {@code share} directory and never resolves outside it, so the app does not
- * need to grant access to its whole storage.
- */
+/** Temporary read grants for one generated image or one named server backup. */
 public class FileShareProvider extends ContentProvider {
-    static final String AUTHORITY = "app.yejian.reader.rust.files";
-    private static final String SHARE_DIRECTORY = "share";
+    static final String AUTHORITY = "app.yejian.reader.mobile.files";
+    static boolean isBackup(String name) {
+        return name.matches("yejian-backup-[0-9]{8}-[0-9]{6}-[0-9a-f]{4}[.]zip");
+    }
 
-    /** Builds the URI for a file that lives directly inside {@code share}. */
     static Uri uriFor(File file) {
         return new Uri.Builder()
                 .scheme("content")
@@ -52,11 +46,9 @@ public class FileShareProvider extends ContentProvider {
     public String getType(Uri uri) {
         String name = uri.getLastPathSegment();
         String lower = name == null ? "" : name.toLowerCase(java.util.Locale.ROOT);
-        if (lower.endsWith(".json")) {
-            return "application/json";
-        }
-        if (lower.endsWith(".zip") || lower.endsWith(".cbz")) {
-            return "application/zip";
+        if (isBackup(lower)) return "application/zip";
+        if (lower.matches("yejian-[0-9a-f-]{36}[.](jpeg|png|webp|gif)")) {
+            return "image/" + lower.substring(lower.lastIndexOf('.') + 1);
         }
         return "application/octet-stream";
     }
@@ -109,11 +101,18 @@ public class FileShareProvider extends ContentProvider {
         if (segments.size() != 1) {
             throw new FileNotFoundException("expected one path segment: " + uri);
         }
-        File directory = new File(getContext().getCacheDir(), SHARE_DIRECTORY);
-        File file = new File(directory, segments.get(0));
+        String name = segments.get(0);
+        File directory;
+        if (isBackup(name)) {
+            directory = new File(EmbeddedServer.dataDir(getContext()), "backups");
+        } else if (name.matches("yejian-[0-9a-f-]{36}[.](jpeg|png|webp|gif)")) {
+            directory = new File(getContext().getCacheDir(), "share");
+        } else {
+            throw new FileNotFoundException();
+        }
+        File file = new File(directory, name);
         try {
-            String root = directory.getCanonicalPath() + File.separator;
-            if (!file.getCanonicalPath().startsWith(root)) {
+            if (!file.equals(file.getCanonicalFile())) {
                 throw new FileNotFoundException("path escapes the share directory: " + uri);
             }
         } catch (IOException error) {

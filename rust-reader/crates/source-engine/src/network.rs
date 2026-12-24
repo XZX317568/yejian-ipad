@@ -5,7 +5,10 @@
 //! - Automatic Cloudflare challenge solver (FlareSolverr `/v1` compatible) with per-origin cooldown, same-proxy passthrough, automatic `cf_clearance` + `User-Agent` injection, and transparent retry
 //! - Per-source live latency (EMA) & reliability telemetry powering cross-source dedup auto-best ranking
 
-use std::cell::RefCell;
+mod probe;
+
+pub use probe::{current_source_id, remember_probe_winner, with_probe_route, with_source_context};
+pub(crate) use probe::{begin_attempt, capture_context, probing};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -25,31 +28,6 @@ const AUTO_ROUTE_TTL_SECS: u64 = 30 * 60;
 const CF_COOLDOWN_SECS: u64 = 15;
 const DEFAULT_AUTO_FALLBACK_TIMEOUT_MS: u64 = 4_500;
 const DEFAULT_CF_SOLVER_TIMEOUT_MS: u64 = 45_000;
-
-thread_local! {
-    static ACTIVE_SOURCE_ID: RefCell<Option<String>> = const { RefCell::new(None) };
-}
-
-/// Runs `f` with `source_id` bound in thread-local context so every HTTP call
-/// performed by Aidoku WASM, Suwayomi, QuickJS, or OPDS inherits that source's
-/// proxy route, telemetry bucket, and CF auto-solver configuration.
-pub fn with_source_context<T>(source_id: &str, f: impl FnOnce() -> T) -> T {
-    struct ResetGuard(Option<String>);
-    impl Drop for ResetGuard {
-        fn drop(&mut self) {
-            ACTIVE_SOURCE_ID.with(|cell| {
-                *cell.borrow_mut() = self.0.take();
-            });
-        }
-    }
-    let prev = ACTIVE_SOURCE_ID.with(|cell| cell.borrow_mut().replace(source_id.to_string()));
-    let _guard = ResetGuard(prev);
-    f()
-}
-
-pub fn current_source_id() -> Option<String> {
-    ACTIVE_SOURCE_ID.with(|cell| cell.borrow().clone())
-}
 
 fn default_true() -> bool {
     true
@@ -275,6 +253,8 @@ pub struct NetworkRuntimeStatus {
 /// Concrete routing plan resolved for a single HTTP request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoutePlan {
+    /// Policy denied the request or the specified proxy is unavailable.
+    Blocked(&'static str),
     Direct,
     Proxy(ProxyProfile),
     AutoFallback {
@@ -294,6 +274,7 @@ struct NetworkRuntime {
     config: RwLock<NetworkConfig>,
     clients: Mutex<HashMap<ClientCacheKey, Arc<Client>>>,
     auto_route_cache: Mutex<HashMap<String, (String, Instant)>>,
+    winners: Mutex<HashMap<String, probe::Winner>>,
     cf_cooldown: Mutex<HashMap<String, Instant>>,
     telemetry: Mutex<BTreeMap<String, SourceTelemetry>>,
     cf_auto_solved_total: Mutex<u64>,
@@ -306,6 +287,7 @@ static RUNTIME: Lazy<NetworkRuntime> = Lazy::new(|| NetworkRuntime {
     config: RwLock::new(NetworkConfig::default()),
     clients: Mutex::new(HashMap::new()),
     auto_route_cache: Mutex::new(HashMap::new()),
+    winners: Mutex::new(HashMap::new()),
     cf_cooldown: Mutex::new(HashMap::new()),
     telemetry: Mutex::new(BTreeMap::new()),
     cf_auto_solved_total: Mutex::new(0),
@@ -334,9 +316,10 @@ fn now_ms() -> i64 {
 /// clients / auto-learned routes so changes apply immediately.
 pub fn set_active_network_config(mut cfg: NetworkConfig) {
     cfg.normalize();
-    *RUNTIME.config.write() = cfg;
+    let mut active = RUNTIME.config.write();
+    *active = cfg;
+    clear_auto_route_cache();
     RUNTIME.clients.lock().clear();
-    RUNTIME.auto_route_cache.lock().clear();
 }
 
 pub fn get_active_network_config() -> NetworkConfig {
@@ -362,7 +345,12 @@ pub fn get_network_runtime_status() -> NetworkRuntimeStatus {
     }
 }
 
+pub(crate) fn forget_probe_winner(source_id: &str) {
+    RUNTIME.winners.lock().remove(source_id);
+}
+
 pub fn clear_auto_route_cache() {
+    RUNTIME.winners.lock().clear();
     RUNTIME.auto_route_cache.lock().clear();
 }
 
@@ -438,17 +426,41 @@ pub fn get_all_source_telemetry() -> BTreeMap<String, SourceTelemetry> {
     RUNTIME.telemetry.lock().clone()
 }
 
-/// Returns `true` when `host` is loopback or private LAN (should never be sent
-/// into a remote proxy unless explicitly overridden).
+/// URL hosts are canonicalized by `url` (including non-decimal IPv4 forms).
 pub fn is_local_or_lan_host(host: &str) -> bool {
-    let h = host.trim().to_ascii_lowercase();
-    if h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "[::1]" || h.ends_with(".local") {
-        return true;
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let bare = h.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<std::net::Ipv6Addr>() {
+        if let Some(v4) = ip.to_ipv4() {
+            return is_local_or_lan_host(&v4.to_string());
+        }
+        return ip.is_unique_local()
+            || ip.is_unicast_link_local()
+            || ip.is_multicast()
+            || ip.segments()[0] & 0xffc0 == 0xfec0;
     }
-    if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() {
-        return ip.is_loopback() || ip.is_private() || ip.is_link_local();
+    if let Ok(ip) = bare.parse::<std::net::Ipv4Addr>() {
+        let [a, b, ..] = ip.octets();
+        return ip.is_loopback()
+            || ip.is_private()
+            || ip.is_link_local()
+            || a == 0
+            || a >= 224
+            || (a == 100 && (64..=127).contains(&b))
+            || (a == 198 && matches!(b, 18 | 19));
     }
-    false
+    !h.contains('.')
+        || [
+            "localhost",
+            "local",
+            "lan",
+            "home",
+            "home.arpa",
+            "internal",
+            "localdomain",
+        ]
+        .iter()
+        .any(|suffix| h == *suffix || h.ends_with(&format!(".{suffix}")))
 }
 
 /// Matches simple domain wildcard patterns (`*.mangadex.org`, `mangadex.org`, `192.168.*`).
@@ -470,17 +482,35 @@ pub fn domain_pattern_matches(pattern: &str, host: &str) -> bool {
     false
 }
 
-/// Resolves the exact routing plan for a request given `(source_id, url)`.
-///
-/// Precedence:
-/// 1. Explicit per-source override (`source_routes[source_id]`, when `mode != "follow"`)
-/// 2. Explicit matching domain rule (`domain_rules`)
-/// 3. Built-in LAN/loopback direct bypass (protects local Suwayomi/Komga/Kavita)
-/// 4. Learned `auto_fallback` host cache (when `default_mode == "auto_fallback"`)
-/// 5. Global `default_mode` (`direct` | `proxy` | `auto_fallback`)
+fn concrete_route(cfg: &NetworkConfig, route: &str) -> RoutePlan {
+    if route == "direct" {
+        return RoutePlan::Direct;
+    }
+    let Some(id) = route
+        .strip_prefix("proxy:")
+        .filter(|id| !id.trim().is_empty())
+    else {
+        return RoutePlan::Blocked("invalid probe route");
+    };
+    cfg.proxies
+        .iter()
+        .find(|p| p.enabled && p.id == id)
+        .cloned()
+        .map(RoutePlan::Proxy)
+        .unwrap_or(RoutePlan::Blocked("specified proxy unavailable"))
+}
+
+/// An old failure must not invalidate a newer measurement or a route
+/// selected by explicit policy. Return a token only when a winner was used.
+pub(crate) fn request_plan(
+    source_id: Option<&str>,
+    url: &url::Url,
+) -> (RoutePlan, Option<probe::Winner>) {
+    select_route(&RUNTIME.config.read(), source_id, url, true)
+}
+
 pub fn resolve_route_plan(source_id: Option<&str>, url: &url::Url) -> RoutePlan {
-    let cfg = RUNTIME.config.read().clone();
-    resolve_route_plan_with_config(&cfg, source_id, url, true)
+    request_plan(source_id, url).0
 }
 
 pub fn resolve_route_plan_with_config(
@@ -489,56 +519,111 @@ pub fn resolve_route_plan_with_config(
     url: &url::Url,
     use_learned_cache: bool,
 ) -> RoutePlan {
-    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    select_route(cfg, source_id, url, use_learned_cache).0
+}
 
-    let mode_to_plan = |mode: &str, proxy_id: Option<&str>| -> RoutePlan {
-        match mode {
-            "direct" => RoutePlan::Direct,
-            "proxy" => match cfg.find_proxy(proxy_id) {
-                Some(p) => RoutePlan::Proxy(p),
-                None => RoutePlan::Direct,
-            },
-            "auto_fallback" => match cfg.find_proxy(proxy_id) {
-                Some(p) => {
-                    if use_learned_cache
-                        && let Some(learned_pid) = lookup_learned_proxy(&host)
-                        && let Some(lp) = cfg.find_proxy(Some(&learned_pid))
-                    {
-                        return RoutePlan::Proxy(lp);
-                    }
-                    RoutePlan::AutoFallback {
-                        proxy: p,
-                        probe_timeout_ms: cfg.auto_fallback_timeout_ms,
-                    }
-                }
-                None => RoutePlan::Direct,
-            },
-            _ => RoutePlan::Direct,
+fn select_route(
+    cfg: &NetworkConfig,
+    source_id: Option<&str>,
+    url: &url::Url,
+    use_cache: bool,
+) -> (RoutePlan, Option<probe::Winner>) {
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+    let probe_route = probe::requested_route();
+    let forced = probe_route
+        .as_deref()
+        .filter(|r| *r != "configured")
+        .map(|r| concrete_route(cfg, r));
+    let source = source_id
+        .and_then(|id| cfg.source_routes.get(id))
+        .filter(|rule| rule.mode != "follow");
+    let domain = cfg
+        .domain_rules
+        .iter()
+        .find(|r| domain_pattern_matches(&r.pattern, host));
+    // Explicit source mode wins. Source auto still respects domain policies.
+    let rule = source
+        .filter(|r| r.mode != "auto_fallback")
+        .map(|r| (r.mode.as_str(), r.proxy_id.as_deref()))
+        .or_else(|| domain.map(|r| (r.mode.as_str(), r.proxy_id.as_deref())))
+        .or_else(|| source.map(|r| (r.mode.as_str(), r.proxy_id.as_deref())));
+    let (mode, proxy_id) = rule.unwrap_or((&cfg.default_mode, cfg.default_proxy_id.as_deref()));
+    if is_local_or_lan_host(host) {
+        if forced.as_ref().is_some_and(|p| *p != RoutePlan::Direct)
+            || (probe_route.is_some() && rule.is_some() && mode == "proxy")
+        {
+            return (
+                RoutePlan::Blocked("proxy probe forbidden for local host"),
+                None,
+            );
         }
+        return (RoutePlan::Direct, None);
+    }
+    let fixed = match mode {
+        "direct" => Some(RoutePlan::Direct),
+        "proxy" => Some(
+            match proxy_id
+                .or(cfg.default_proxy_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(id) => concrete_route(cfg, &format!("proxy:{id}")),
+                None => cfg
+                    .find_proxy(None)
+                    .map(RoutePlan::Proxy)
+                    .unwrap_or(RoutePlan::Blocked("no enabled proxy")),
+            },
+        ),
+        _ => None,
     };
-
-    // 1. Per-source explicit override
-    if let Some(sid) = source_id
-        && let Some(rule) = cfg.source_routes.get(sid)
-        && rule.mode != "follow"
-    {
-        return mode_to_plan(&rule.mode, rule.proxy_id.as_deref());
+    // A forced benchmark may compare against the global default, never
+    // against an explicit conflicting source/domain policy.
+    let allowed_auto_proxy = |plan: &RoutePlan| {
+        !matches!(plan, RoutePlan::Proxy(p) if rule.is_some()
+            && proxy_id.map(str::trim).is_some_and(|id| !id.is_empty() && p.id != id))
+    };
+    if let Some(plan) = forced {
+        if rule.is_some() && fixed.as_ref().is_some_and(|required| *required != plan)
+            || (fixed.is_none() && !allowed_auto_proxy(&plan))
+        {
+            return (
+                RoutePlan::Blocked("probe conflicts with routing policy"),
+                None,
+            );
+        }
+        return (plan, None);
     }
-
-    // 2. Explicit domain rules
-    for rule in &cfg.domain_rules {
-        if domain_pattern_matches(&rule.pattern, &host) {
-            return mode_to_plan(&rule.mode, rule.proxy_id.as_deref());
+    if let Some(plan) = fixed {
+        return (plan, None);
+    }
+    if use_cache
+        && domain.is_none()
+        && probe_route.is_none()
+        && let Some(winner) = source_id.and_then(probe::winner)
+    {
+        let plan = winner.plan(cfg);
+        if !matches!(plan, RoutePlan::Blocked(_)) && allowed_auto_proxy(&plan) {
+            return (plan, Some(winner));
         }
     }
-
-    // 3. Built-in LAN/loopback safety bypass
-    if is_local_or_lan_host(&host) {
-        return RoutePlan::Direct;
+    let Some(proxy) = cfg.find_proxy(proxy_id).filter(|p| {
+        rule.is_none()
+            || proxy_id
+                .map(str::trim)
+                .is_none_or(|id| id.is_empty() || p.id == id)
+    }) else {
+        return (RoutePlan::Direct, None);
+    };
+    if use_cache && lookup_learned_proxy(host).as_deref() == Some(proxy.id.as_str()) {
+        return (RoutePlan::Proxy(proxy), None);
     }
-
-    // 4. Global default mode
-    mode_to_plan(&cfg.default_mode, cfg.default_proxy_id.as_deref())
+    (
+        RoutePlan::AutoFallback {
+            proxy,
+            probe_timeout_ms: cfg.auto_fallback_timeout_ms,
+        },
+        None,
+    )
 }
 
 fn lookup_learned_proxy(host: &str) -> Option<String> {
@@ -863,6 +948,178 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
+    // These fixtures install process-wide config. Cargo's build job limit
+    // does not serialize individual test functions.
+    static CONFIG_TEST: Mutex<()> = Mutex::new(());
+
+    fn probe_config(addr: &str) -> NetworkConfig {
+        NetworkConfig {
+            proxies: vec![ProxyProfile {
+                id: "probe-p".into(),
+                name: "fixture".into(),
+                url: format!("http://{addr}"),
+                username: None,
+                password: None,
+                enabled: true,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn probe_rejects_conflicts_private_hosts_and_missing_profiles() {
+        let mut cfg = probe_config("127.0.0.1:1234");
+        cfg.default_mode = "proxy".into();
+        cfg.domain_rules.push(DomainRouteRule {
+            pattern: "*.fixed.invalid".into(),
+            mode: "direct".into(),
+            proxy_id: None,
+            note: None,
+        });
+        let plan = |cfg: &NetworkConfig, route: &str, target: &str| {
+            let (plan, labels) = with_probe_route("fixture", route, || {
+                let url = url::Url::parse(target).unwrap();
+                resolve_route_plan_with_config(cfg, Some("fixture"), &url, false)
+            });
+            assert!(labels.is_empty());
+            plan
+        };
+        let target = "http://origin.invalid/";
+        for route in ["proxy:", "proxy:missing", "unknown"] {
+            assert!(matches!(plan(&cfg, route, target), RoutePlan::Blocked(_)));
+        }
+        for host in [
+            "localhost.",
+            "api.localhost",
+            "nas",
+            "nas.lan",
+            "nas.home.arpa",
+            "127.1",
+            "10.0.0.1",
+            "192.168.1.1",
+            "172.31.0.1",
+            "169.254.1.2",
+            "100.64.1.2",
+            "[::]",
+            "[::1]",
+            "[fd11::1]",
+            "[fe80::1]",
+            "[::ffff:192.168.1.1]",
+        ] {
+            let url = format!("http://{host}/");
+            assert!(
+                matches!(plan(&cfg, "proxy:probe-p", &url), RoutePlan::Blocked(_)),
+                "{host}"
+            );
+            assert_eq!(plan(&cfg, "configured", &url), RoutePlan::Direct);
+        }
+        assert!(matches!(
+            plan(&cfg, "proxy:probe-p", "http://sub.fixed.invalid./"),
+            RoutePlan::Blocked(_)
+        ));
+        cfg.source_routes.insert(
+            "fixture".into(),
+            SourceRouteRule {
+                mode: "proxy".into(),
+                proxy_id: Some("probe-p".into()),
+            },
+        );
+        assert!(matches!(
+            plan(&cfg, "direct", target),
+            RoutePlan::Blocked(_)
+        ));
+        assert!(matches!(
+            plan(&cfg, "configured", target),
+            RoutePlan::Proxy(_)
+        ));
+        cfg.proxies[0].enabled = false;
+        assert!(matches!(
+            plan(&cfg, "configured", target),
+            RoutePlan::Blocked(_)
+        ));
+    }
+
+    #[test]
+    fn probe_http_is_scoped_and_winner_expires_on_failure_or_config_change() {
+        let _guard = CONFIG_TEST.lock();
+        struct Restore(NetworkConfig);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_active_network_config(std::mem::take(&mut self.0));
+            }
+        }
+        let _restore = Restore(get_active_network_config());
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cfg = probe_config(&proxy.local_addr().unwrap().to_string());
+        set_active_network_config(cfg.clone());
+        let server = thread::spawn(move || {
+            for status in [
+                "302 Found\r\nLocation: http://127.0.0.1/private",
+                "400 Bad Request",
+            ] {
+                let (mut stream, _) = proxy.accept().unwrap();
+                let _ = stream.read(&mut [0; 4096]).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+        });
+        let id = "js:probe-only";
+        let url = url::Url::parse("http://public.invalid/test").unwrap();
+        let http = NativeHttp::new().unwrap();
+        let request = NetRequestData {
+            method: "GET".into(),
+            url: url.to_string(),
+            headers: vec![],
+            body: None,
+            timeout_ms: 2000,
+        };
+        let (bad, labels) = with_probe_route(id, "proxy:missing", || http.send(request.clone()));
+        assert!(bad.error.is_some() && labels.is_empty());
+        let (bad, labels) = with_probe_route(id, "direct", || {
+            http.send(NetRequestData {
+                headers: vec![("bad name".into(), "x".into())],
+                ..request.clone()
+            })
+        });
+        assert!(bad.error.is_some() && labels.is_empty());
+        let (redirect, labels) = with_probe_route(id, "proxy:probe-p", || {
+            let (_, inner) = with_probe_route("nested", "direct", || ());
+            assert!(inner.is_empty());
+            http.send(request.clone())
+        });
+        assert!(redirect.error.is_some());
+        assert_eq!(labels, ["proxy:probe-p"]);
+        assert!(!get_all_source_telemetry().contains_key(id));
+        assert!(lookup_learned_proxy("public.invalid").is_none());
+
+        let plan = || resolve_route_plan(Some(id), &url);
+        remember_probe_winner(id, "proxy:probe-p");
+        assert!(matches!(plan(), RoutePlan::Proxy(_)));
+        assert!(matches!(
+            resolve_route_plan(Some("other"), &url),
+            RoutePlan::AutoFallback { .. }
+        ));
+        assert_eq!(
+            resolve_route_plan(Some(id), &"http://[::1]/".parse().unwrap()),
+            RoutePlan::Direct
+        );
+        let response = with_source_context(id, || http.send(request));
+        assert_eq!(response.status_code, 400);
+        server.join().unwrap();
+        assert!(matches!(plan(), RoutePlan::AutoFallback { .. }));
+        remember_probe_winner(id, "direct");
+        assert_eq!(plan(), RoutePlan::Direct);
+        clear_auto_route_cache();
+        assert!(matches!(plan(), RoutePlan::AutoFallback { .. }));
+        remember_probe_winner(id, "direct");
+        cfg.auto_fallback_timeout_ms += 1;
+        set_active_network_config(cfg);
+        assert!(matches!(plan(), RoutePlan::AutoFallback { .. }));
+    }
+
     #[test]
     fn route_precedence_respects_source_override_domain_rules_and_lan_bypass() {
         let mut cfg = NetworkConfig {
@@ -998,6 +1255,7 @@ mod tests {
         });
 
         // Activate CF solver config (reset after test)
+        let _guard = CONFIG_TEST.lock();
         let prev = get_active_network_config();
         let mut cfg = NetworkConfig::default();
         cfg.default_mode = "direct".into();
@@ -1041,6 +1299,7 @@ mod tests {
             }
         });
 
+        let _guard = CONFIG_TEST.lock();
         let prev = get_active_network_config();
         let mut cfg = NetworkConfig::default();
         cfg.default_mode = "direct".into();

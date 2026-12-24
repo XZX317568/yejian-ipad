@@ -1,0 +1,196 @@
+/* The shelf and Home share one navigation bar. Leave the content width to
+   the artwork even in landscape. Controls use the existing theme tokens. */
+:root {
+  --sumi-edge: clamp(32px, 4.6vw, 72px);
+  --sumi-title: 'New York', 'Songti SC', 'STSong', 'Noto Serif CJK SC', 'Source Han Serif SC', 'SimSun', Georgia, serif;
+  --sumi-caption: var(--ink-2);
+  --sumi-gap: clamp(22px, 2.75vw, 42px);
+  --sumi-cols: 5;
+  --sumi-cover-ratio: 7 / 10;
+  /* Pure white default: crisp neutral gallery shadows + delicate hardcover rim */
+  --sumi-line: 0 1px 2px rgba(18, 20, 26, 0.08), 0 4px 10px -2px rgba(18, 20, 26, 0.11), 0 12px 24px -10px rgba(18, 20, 26, 0.16);
+  --sumi-line-hover: 0 2px 5px rgba(18, 20, 26, 0.10), 0 9px 20px -4px rgba(18, 20, 26, 0.15), 0 18px 34px -12px rgba(18, 20, 26, 0.22);
+  --sumi-cover-rim: rgba(18, 20, 26, 0.085);
+  --sumi-cover-top: rgba(255, 255, 255, 0.34);
+  --sumi-cover-edge: rgba(255, 255, 255, 0.26);
+  --sumi-cover-crease: linear-gradient(90deg, rgba(16, 10, 4, 0.20) 0%, rgba(255, 255, 255, 0.24) 1.3%, rgba(28, 16, 6, 0.12) 2.5%, rgba(255, 255, 255, 0.10) 3.4%, transparent 5.6%);
+}
+:root[data-theme="warm_paper"] {
+  --sumi-line: 0 1px 2px rgba(42, 28, 14, 0.10), 0 4px 10px -2px rgba(42, 28, 14, 0.14), 0 12px 24px -10px rgba(42, 28, 14, 0.19);
+  --sumi-line-hover: 0 2px 5px rgba(42, 28, 14, 0.13), 0 9px 20px -4px rgba(42, 28, 14, 0.17), 0 18px 34px -12px rgba(42, 28, 14, 0.25);
+  --sumi-cover-rim: rgba(72, 54, 32, 0.11);
+  --sumi-cover-top: rgba(255, 252, 245, 0.38);
+  --sumi-cover-edge: rgba(255, 252, 245, 0.28);
+}
+:root[data-theme="soft_gray"] {
+  --sumi-line: 0 1px 2px rgba(24, 24, 32, 0.09), 0 4px 10px -2px rgba(24, 24, 32, 0.13), 0 12px 24px -10px rgba(24, 24, 32, 0.18);
+  --sumi-line-hover: 0 2px 5px rgba(24, 24, 32, 0.12), 0 9px 20px -4px rgba(24, 24, 32, 0.16), 0 18px 34px -12px rgba(24, 24, 32, 0.24);
+  --sumi-cover-rim: rgba(24, 24, 32, 0.10);
+  --sumi-cover-top: rgba(255, 255, 255, 0.30);
+  --sumi-cover-edge: rgba(255, 255, 255, 0.22);
+}
+:root:is([data-night-override="1"], [data-theme="oled_black"]) {
+  --sumi-caption: var(--ink-2);
+  --sumi-line: 0 0 0 0.75px rgba(255, 255, 255, 0.10), 0 4px 12px rgba(0, 0, 0, 0.60), 0 12px 26px -6px rgba(0, 0, 0, 0.70);
+  --sumi-line-hover: 0 0 0 0.75px rgba(255, 255, 255, 0.14), 0 6px 18px rgba(0, 0, 0, 0.70), 0 18px 36px -6px rgba(0, 0, 0, 0.80);
+  --sumi-cover-rim: rgba(255, 255, 255, 0.11);
+  --sumi-cover-top: rgba(255, 255, 255, 0.08);
+  --sumi-cover-edge: rgba(255, 255, 255, 0.045);
+  --sumi-cover-crease: linear-gradient(90deg, rgba(0, 0, 0, 0.44) 0%, rgba(255, 255, 255, 0.09) 1.3%, rgba(0, 0, 0, 0.24) 2.6%, rgba(255, 255, 255, 0.04) 3.5%, transparent 5.8%);
+}
+.app-shell { display: block; }
+#main-viewport { padding: calc(var(--safe-top) + 88px) calc(var(--sumi-edge) + var(--safe-right)) calc(var(--safe-bottom) + 44px) calc(var(--sumi-edge) + var(--safe-left)); }
+#view-root { max-width: 1360px; }
+#view-root.is-view-entering:not(.view-enter-back,.view-enter-forward) { animation: sumi-arrive .19s ease-out both; }
+@keyframes sumi-arrive { from { opacity: .36; transform: translateY(3px); } to { opacity:1; transform: none; } }
+#sidebar-nav {
+  position: fixed; inset: 0 0 auto; z-index: var(--z-nav); width: 100%; height: auto;
+  padding: calc(var(--safe-top) + 12px) max(var(--sumi-edge), (100vw - 1360px)/2) 12px;
+  flex: none; display: grid; grid-template-columns: 1fr auto 1fr; gap: 12px;
+  align-items: center; overflow: visible; background: var(--glass-thick); border: none;
+  backdrop-filter: blur(20px) saturate(1.25); -webkit-backdrop-filter: blur(20px) saturate(1.25);
+}
+#sidebar-nav .sidebar-brand { display:flex; flex-direction: row; justify-content:flex-start; align-items:center; gap: 9px; padding:0; margin:0; border:none; }
+#sidebar-nav .brand-mark { display:block; width:36px; height:36px; padding:0; border-radius: 9px; background:none; box-shadow:none; }
+#sidebar-nav .brand-name { font: 650 23px/1.15 'New York', Georgia, serif; color: var(--ink); letter-spacing: -.8px; }
+#sidebar-nav .brand-copy { margin:0; }
+#sidebar-links { flex:none; display:flex; flex-flow: row nowrap; justify-self:center; gap:2px; align-items: center; width:auto; padding:3px; border-radius: 40px; overflow: visible; background: var(--fill); }
+#sidebar-links .sidebar-item, #sidebar-links .sumi-command, #sidebar-nav .sidebar-footer button {
+  display: inline-flex; align-items:center; justify-content:center; flex-direction: row; gap:5px;
+  flex:none; width:auto; height:44px; min-height:44px; min-width:44px; margin:0; padding: 0 21px;
+  border:none; box-shadow:none; border-radius: 32px; background: none; color:var(--ink);
+  font: 550 15px/1 var(--font-sans); white-space:nowrap; transition: background-color .16s, transform .16s;
+}
+#sidebar-links .sidebar-item .icon, #sidebar-nav .night-label, #sidebar-nav .sidebar-liquid-bar { display:none; }
+#sidebar-links .sidebar-item.active, #sidebar-nav .sidebar-footer button[aria-pressed="true"] { background:var(--fill-2); color:var(--ink); font-weight:700; }
+#sidebar-links .sidebar-item .nav-badge {
+  position: static;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  background: var(--cta-bg);
+  color: var(--cta-ink);
+}
+#sidebar-links .sumi-command, #sidebar-nav .sidebar-footer button { width:44px; padding:0; }
+#sidebar-nav .sidebar-footer { display:flex; flex-direction:row-reverse; align-items:center; justify-self:end; padding:0; margin:0; gap:4px; border:0; }
+#sidebar-nav .sidebar-footer .icon { width:21px; height:21px; }
+#sidebar-sse-status:not(.is-offline) { display:none; }
+#sidebar-sse-status.is-offline { position:absolute; top:100%; right:var(--sumi-edge); background:var(--bg); padding: 3px 8px; border-radius: 10px; }
+#bottom-nav { display:none; }
+#bottom-nav .nav-liquid-pill { display:none; }
+#bottom-nav .bottom-nav-item.active { background:var(--fill-2); color:var(--ink); }
+.sumi-heading-row.page-header { display:flex; position:relative; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; margin:0 0 28px; padding:0; border:0; z-index:8; }
+.sumi-heading-row .page-title-group { flex:1 1 0; min-width:0; }
+.sumi-heading-row h1.page-title { margin:0; font: 750 clamp(32px,3.5vw,42px)/1.22 var(--sumi-title); letter-spacing:-.045em; text-wrap:balance; color:var(--ink); }
+.sumi-actions, .sumi-modes { display:flex; align-items:center; gap:6px; }
+/* The navigation magnifier opens the library field. Ctrl+K still opens commands. */
+.sumi-actions > button.sumi-find { display:none; }
+.sumi-actions > button, .sumi-picker summary, .sumi-book-info, .sumi-filter, .sumi-input, #sumi-lookup > button { min-height:44px; }
+.sumi-actions > button:not(.sumi-done):not(.discover-add-btn):not(.updates-check-btn), .sumi-picker summary { display:grid;place-items:center; width:44px; background:var(--fill); color:var(--ink); border-radius:50%; cursor:pointer; }
+.sumi-actions .icon { width:21px; height:21px; }
+.sumi-actions .sumi-done, .sumi-actions .discover-add-btn, .sumi-actions .updates-check-btn { display:inline-flex; align-items:center; justify-content:center; color:var(--cta-ink); background:var(--cta-bg); width:auto; border-radius:var(--r-pill); padding:0 18px; }
+.sumi-picker { position:relative; }
+.sumi-picker summary { list-style:none; }
+.sumi-picker summary::-webkit-details-marker { display:none; }
+.sumi-picker[open] summary { background:var(--ink); color:var(--bg); }
+.sumi-pop {
+  position:absolute; z-index:10; top:calc(100% + 8px); right:-50px; width:min(310px, calc(100vw - 32px));
+  max-height:min(660px,calc(100dvh - 205px - var(--safe-top) - var(--safe-bottom))); overflow:auto; overscroll-behavior:contain;
+  padding:10px; border-radius:22px; background:var(--glass-thick); color:var(--ink); border:1px solid var(--border-hairline);
+  backdrop-filter:blur(28px) saturate(160%); -webkit-backdrop-filter:blur(28px) saturate(160%); box-shadow:var(--shadow-float);
+}
+.sumi-modes { padding:3px; gap:0; border-radius:14px; background:var(--fill); }
+.sumi-modes button { min-height:44px; flex:1; display:flex; justify-content:center; align-items:center; gap:8px; border-radius:11px; font-size:14px; }
+.sumi-modes [aria-pressed="true"] { background:var(--bg-elevated); box-shadow:0 1px 4px #0002; font-weight:600; }
+.sumi-pop h2 { margin:2px 0 0; padding:12px 10px 4px; font:600 13px/1.4 var(--font-sans);color:var(--ink-2);border-top:1px solid var(--sep); }
+.sumi-choice, .sumi-sort { display:flex;align-items:center; gap:10px; min-height:44px; width:100%; text-align:left; padding:0 10px; border-radius:10px; }
+.sumi-choice > span:first-child { flex:1; overflow-wrap:anywhere; }
+.sumi-count { color:var(--ink-2); font-size:14px; font-variant-numeric:tabular-nums; }
+.sumi-sort { margin:4px 0;justify-content:space-between; }
+.sumi-sort select { min-height:44px; color:var(--ink-2); background:transparent; border:none; border-radius:0; text-align:right; padding:0 4px; cursor:pointer; }
+.sumi-sort option { background:var(--bg-elevated);color:var(--ink); }
+.sumi-filter { order:4; flex-basis:100%; display:flex;align-items:center; gap:6px; text-align:left; color:var(--ink-2); min-width:0; }
+.sumi-filter span:first-child { overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
+#sumi-lookup { display:flex;align-items:center;gap:12px;flex-basis:100%;min-width:0; }
+.sumi-input { display:flex;align-items:center;gap:8px;flex:1;min-width:0;background:var(--fill);border-radius:14px;padding:0 14px;color:var(--ink-2); }
+#lib-search-input { height:44px; min-width:0;flex:1;border:0;outline:0;background:transparent;color:var(--ink);padding:0;font-size:16px; }
+.sumi-input:focus-within { outline:2px solid var(--accent); }
+#sumi-lookup > button { min-width:44px; }
+.sumi-empty-art { margin:0 auto 16px; }
+.sumi-empty-art svg { width:124px; height:auto; }
+.sumi-library .book-grid { display:grid; grid-template-columns:repeat(var(--sumi-cols), minmax(0, 1fr)); gap: clamp(30px,3vw,48px) var(--sumi-gap); align-items:stretch; }
+.sumi-library .book-card { gap:0; min-width:0; overflow:visible; }
+.sumi-library .book-card::before, .sumi-library .book-card .book-cover::after { display:none; }
+.sumi-art-slot { display:block; width:100%; aspect-ratio:var(--sumi-cover-ratio); padding:0; margin:0; border:0; background:transparent; position:relative; }
+.sumi-library .book-card .book-cover, .sumi-home .book-cover {
+  position:relative; border-radius:2px 6px 6px 2px; border:none; overflow:hidden; box-shadow:var(--sumi-line);
+  transform:none; transition: transform 240ms var(--ease-out-expo), box-shadow 240ms var(--ease-apple);
+}
+/* One canvas per shelf item, independent of image decoding or a missing cover. */
+:is(.sumi-library .sumi-art-slot, .sumi-home .sumi-volume-art, .sumi-home .sumi-lead-art) > .book-cover {
+  position:absolute; inset:0; width:100%; height:100%; aspect-ratio:auto;
+}
+:is(.sumi-library .sumi-art-slot, .sumi-home) .book-cover > img {
+  position:absolute; inset:0; width:100%; height:100%; object-fit:cover; object-position:50% 32%;
+}
+/* Keep the entire image visible for panoramas and unusually tall covers. */
+:is(.sumi-library .sumi-art-slot, .sumi-home) .cover-fit-frame {inset:0;}
+:is(.sumi-library .sumi-art-slot, .sumi-home) .cover-fit-frame > img {width:100%; height:100%; object-fit:contain; border-radius:0;}
+.sumi-art-slot .book-cover::before, .sumi-home .book-cover::before {
+  content:""; position:absolute; inset:0; z-index:2; pointer-events:none; border-radius:inherit;
+  background: var(--sumi-cover-crease);
+  box-shadow: inset 0 0 0 1px var(--sumi-cover-rim),
+              inset 0 1px 0 var(--sumi-cover-top),
+              inset -1px 0 0 var(--sumi-cover-edge),
+              inset 0 -1px 0 rgba(0, 0, 0, 0.12);
+}
+.sumi-library .book-card .book-card-head { display:flex; align-items:start; margin:8px 0 0; gap:4px; }
+.sumi-book-info { text-align:start; flex:1; min-width:0; display:flex; flex-flow:column; gap:3px; justify-content:flex-start; padding:0; }
+.sumi-book-info .book-card-title, .sumi-library .is-series .book-card-title { display:block; width:100%;max-width:100%; margin:0; overflow:hidden; text-overflow:ellipsis;white-space:nowrap; font:600 15px/1.42 var(--font-sans);color:var(--ink);letter-spacing:0; }
+.sumi-library .is-series .book-card-title { margin-top:8px; }
+.sumi-library .sumi-book-info .book-card-title { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; white-space:normal; text-wrap:balance; overflow-wrap:anywhere; font-weight:550; }
+.sumi-library .sumi-book-info .book-card-title .sumi-edition { display:block; font-weight:500; }
+.sumi-library .sumi-book-meta { font-size:12px; gap:5px; }
+.sumi-library .sumi-book-meta span+span::before { padding-right:4px; }
+.sumi-library .book-card-head .sumi-book-info { flex:1 1 auto; }
+.sumi-library .book-card-head .book-card-inline-menu { margin-right:-10px; }
+@media(max-width:540px){ .sumi-library .sumi-book-info .book-card-title {font-size:14px;} .sumi-library .sumi-book-meta span:first-child:not(:only-child) {display:none;} .sumi-library .sumi-book-meta span + span::before {content:none;} }
+.sumi-book-meta { display:flex; align-items:center; max-width:100%; gap:7px; color:var(--ink-2); font-size:13px; line-height:1.4; font-variant-numeric:tabular-nums; }
+.sumi-book-meta span { overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
+.sumi-book-meta span:last-child { flex:none; color:var(--ink-2); }
+.sumi-book-meta span + span::before { content:'·'; padding-right:6px; }
+.sumi-library .book-card-inline-menu { margin:-6px -7px 0 0; flex:0 0 44px; width:44px; height:44px; background:none; border-radius:50%; color:var(--ink-2); }
+.sumi-library .book-card-inline-menu .icon { width:20px; height:20px; }
+.sumi-library .book-card-inline-menu:before { display:none; }
+.sumi-art-slot:active .book-cover { transform:scale(.972); transition-duration: 110ms; }
+.sumi-actions > button:not(.sumi-done):not(.discover-add-btn):not(.updates-check-btn):active, .sumi-choice:active, .sumi-settings:active, .sumi-picker summary:active { background:var(--fill-2); }
+.sumi-library :is(button,summary):focus-visible, .sumi-home :is(button,summary):focus-visible, #sidebar-nav button:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
+@media (hover:hover) {
+  .sumi-actions > button:not(.sumi-done):not(.discover-add-btn):not(.updates-check-btn):hover,.sumi-choice:hover,.sumi-picker:not([open]) summary:hover,.sumi-library .book-card-inline-menu:hover,#sidebar-links button:not(.active):hover,#sidebar-nav .sidebar-footer button:hover { background:var(--fill-2); }
+  .sumi-actions .sumi-done:hover { background:var(--cta-hover); }
+  .sumi-library .sumi-art-slot:hover .book-cover { transform:translateY(-3px) scale(1.01); box-shadow:var(--sumi-line-hover); }
+}
+@media(min-width:1300px){ :root { --sumi-cols:6; } }
+@media(max-width:999px){ :root { --sumi-cols:4; } #sidebar-links .sidebar-item {padding:0 16px;} }
+@media(max-width:739px){ :root { --sumi-cols:3; --sumi-edge:24px; --sumi-gap:20px; } }
+@media(max-width:679px){
+  #sidebar-nav { display:none; }
+  #main-viewport { padding-top:calc(var(--safe-top) + 28px); padding-bottom:calc(var(--safe-bottom) + 104px); }
+  #bottom-nav { display:flex; width:min(416px, calc(100vw - 20px)); gap:2px; padding:4px; box-shadow:0 3px 20px #0001, inset 0 1px 1px var(--glass-highlight); }
+  #bottom-nav .bottom-nav-item { font-size:11px; gap:3px; min-width:44px; min-height:50px; padding:3px 0; }
+  .sumi-picker { position:static; }
+  .sumi-pop { top:52px; right:0; max-height:calc(100dvh - 202px - var(--safe-top) - var(--safe-bottom)); }
+  .sumi-heading-row.page-header { margin-bottom:22px; }
+  .sumi-actions { gap:2px; }
+  .sumi-actions > button:not(.sumi-done):not(.discover-add-btn):not(.updates-check-btn),.sumi-picker summary { background:none; }
+  .sumi-actions .icon { width:22px; height:22px; }
+}
+@media(max-width:540px){ :root { --sumi-cols:2; --sumi-edge:20px; --sumi-gap:20px; } }
+@media(max-width:359px){ :root { --sumi-edge:16px; --sumi-gap:16px; } .sumi-heading-row.page-header {gap:4px;} .sumi-heading-row h1.page-title {font-size:28px;} .sumi-book-info .book-card-title {font-size:14px;} }
+@media(prefers-reduced-motion:reduce){ .sumi-library .book-cover, .sumi-home .book-cover, #view-root.is-view-entering { animation:none;transition:none; } .sumi-library .sumi-art-slot:is(:hover,:active) .book-cover { transform:none; } }
+@media(prefers-reduced-transparency:reduce){ #sidebar-nav, #bottom-nav, .sumi-pop {background:var(--bg-elevated);backdrop-filter:none;-webkit-backdrop-filter:none;} }

@@ -12,7 +12,9 @@ const EVENT_TYPES = [
   'translate_done',
   'translate_failed',
   'updates_checked',
+  'updates_changed',
   'library_changed',
+  'incognito_changed',
 ];
 
 class SseClient {

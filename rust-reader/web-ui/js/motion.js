@@ -87,11 +87,11 @@ export function haptic(style = 'light') {
         via = 'yejianHaptic';
       } catch { /* 专用通道写入失败，继续往下降级 */ }
     }
-    if (!bridged && bridge && typeof bridge.haptic === 'function' && bridge.isIosNative?.()) {
+    if (!bridged && bridge && typeof bridge.haptic === 'function' && (bridge.isIosNative?.() || bridge.isAndroidNative?.())) {
       try {
         bridge.haptic(normalized);
         bridged = true;
-        via = 'yejianNative';
+        via = bridge.isAndroidNative?.() ? 'sumiNative' : 'yejianNative';
       } catch { /* 旧通道写入失败，继续往下降级 */ }
     }
     if (!bridged) {
@@ -630,7 +630,8 @@ export function attachSheetDrag(backdropEl, panelEl, onDismiss) {
   let movedDistance = 0;
 
   /* ── v8 两档吸附状态（仅窄屏纵向底部抽屉启用） ── */
-  const snapActive = vertical && isSheet;
+  const isScrollSheet = backdropEl.classList.contains('is-scroll-sheet');
+  const snapActive = vertical && isSheet && !isScrollSheet;
   let snapCfg = null;          // { mode:'snap'|'natural', fullH, peekH, naturalH, top, peekOffset }
   let snapMeasured = false;
   let snapRestOffset = 0;      // 当前吸附静止档位对应的 translateY
@@ -791,7 +792,11 @@ export function attachSheetDrag(backdropEl, panelEl, onDismiss) {
   const canStart = (e) => {
     const t = e.target;
     if (t.closest('.modal-grabber')) return true;
-    if (header && header.contains(t) && !t.closest('button')) return true;
+    if (t.closest('button, a, input, label, select, textarea, summary, [role="radio"], [role="button"]')) return false;
+    if (header && header.contains(t)) return true;
+    // Dynamic lists and file inputs must retain their native touch targets,
+    // even when the list is at its top. Only the header may start a drag.
+    if (isScrollSheet && body?.contains(t)) return false;
     if (body && body.contains(t) && body.scrollTop <= 0) return true;
     return t === panelEl;
   };

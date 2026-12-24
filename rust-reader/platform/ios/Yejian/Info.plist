@@ -10,7 +10,7 @@
     <string>$(EXECUTABLE_NAME)</string>
     <key>CFBundleIdentifier</key>
     <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
-    <!-- 图标来自 Assets.xcassets/AppIcon.appiconset（与 Android 矢量同一套书本线条）。 -->
+    <!-- 默认图标为小宇宙，替代图标由 Xcode 从 Assets.xcassets 编入。 -->
     <key>CFBundleIconName</key>
     <string>AppIcon</string>
     <key>CFBundleInfoDictionaryVersion</key>

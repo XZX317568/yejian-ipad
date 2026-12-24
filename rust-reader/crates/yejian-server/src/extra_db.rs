@@ -320,6 +320,8 @@ impl ExtraDb {
         )
         .context("initialize yejian_v6.sqlite3 schema")?;
 
+        crate::online_shelf::init_online_works_schema(&conn)?;
+
         // Any download that was mid-flight when the process previously exited returns to queued.
         let _ = conn.execute(
             "UPDATE download_tasks SET status = 'queued', updated_at = ?1 WHERE status = 'downloading'",
@@ -330,6 +332,10 @@ impl ExtraDb {
             data_dir: data_dir.to_path_buf(),
             conn: Mutex::new(conn),
         })
+    }
+
+    pub(crate) fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+        self.lock()
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {

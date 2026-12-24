@@ -1,0 +1,348 @@
+/* Shared chrome: liquid optical glass navigation that keeps covers in front. */
+:root {
+  --sumi-accent: var(--accent);
+  --sumi-panel: color-mix(in srgb, var(--bg) 94%, var(--ink));
+  --sumi-active: var(--bg-elevated);
+  --sumi-shadow: 0 1px 2px rgba(24, 18, 12, 0.05), 0 4px 14px -2px rgba(24, 18, 12, 0.07);
+  --sumi-nav-glass: color-mix(in srgb, var(--bg) 78%, transparent);
+  --sumi-nav-glass-scrolled: color-mix(in srgb, var(--glass) 92%, var(--bg-elevated));
+  --sumi-nav-shadow-scrolled:
+    inset 0 -1px 0 color-mix(in srgb, var(--border-subtle) 90%, transparent),
+    0 4px 18px -6px rgba(24, 18, 12, 0.06),
+    0 12px 30px -16px rgba(24, 18, 12, 0.09);
+  --sumi-dock-shadow:
+    inset 0 1px 0 var(--glass-highlight),
+    inset 0 0 0 1px var(--glass-border),
+    0 4px 12px rgba(24, 18, 12, 0.08),
+    0 14px 32px -4px rgba(24, 18, 12, 0.14);
+  --sumi-pill-shadow:
+    0 1px 2px rgba(20, 16, 12, 0.08),
+    0 3px 10px -2px rgba(20, 16, 12, 0.10),
+    inset 0 1px 0 var(--glass-highlight),
+    inset 0 0 0 0.5px var(--border-subtle);
+}
+:root:is([data-theme="oled_black"], [data-night-override="1"]) {
+  --sumi-accent: var(--accent);
+  --sumi-active: #34343B;
+  --sumi-panel: #1B1B20;
+  --sumi-shadow: 0 2px 6px rgba(0, 0, 0, 0.42), 0 8px 20px -4px rgba(0, 0, 0, 0.48);
+  --sumi-nav-glass: color-mix(in srgb, var(--bg) 72%, transparent);
+  --sumi-nav-glass-scrolled: color-mix(in srgb, var(--glass) 90%, var(--bg-elevated));
+  --sumi-nav-shadow-scrolled:
+    inset 0 -1px 0 var(--border-subtle),
+    0 8px 24px -6px rgba(0, 0, 0, 0.54),
+    0 16px 36px -14px rgba(0, 0, 0, 0.46);
+  --sumi-dock-shadow:
+    inset 0 1px 0 var(--glass-highlight),
+    inset 0 0 0 1px var(--glass-border),
+    0 6px 18px rgba(0, 0, 0, 0.56),
+    0 16px 38px rgba(0, 0, 0, 0.68);
+  --sumi-pill-shadow:
+    0 2px 8px rgba(0, 0, 0, 0.44),
+    inset 0 1px 0 var(--glass-highlight),
+    inset 0 0 0 0.5px var(--border-hairline);
+}
+
+/* Top iPad/desktop bar: whisper-frosted glass from scroll=0, deepening smoothly on scroll without a hard divider. */
+#sidebar-nav {
+  padding-block: calc(var(--safe-top) + 10px) 10px;
+  padding-inline: max(calc(var(--sumi-edge) + var(--safe-left)), (100vw - 1360px) / 2) max(calc(var(--sumi-edge) + var(--safe-right)), (100vw - 1360px) / 2);
+  background: var(--sumi-nav-glass);
+  backdrop-filter: blur(18px) saturate(145%);
+  -webkit-backdrop-filter: blur(18px) saturate(145%);
+  box-shadow: inset 0 -1px 0 transparent, 0 8px 24px -16px transparent;
+  transition: background-color 280ms var(--ease-apple),
+              box-shadow 280ms var(--ease-apple),
+              backdrop-filter 280ms var(--ease-apple),
+              -webkit-backdrop-filter 280ms var(--ease-apple);
+}
+#sidebar-nav::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  height: 14px;
+  pointer-events: none;
+  z-index: -1;
+  background: linear-gradient(to bottom, color-mix(in srgb, var(--bg) 34%, transparent), transparent);
+  opacity: 0;
+  transition: opacity 280ms var(--ease-apple);
+}
+.sumi-scrolled #sidebar-nav {
+  background: var(--sumi-nav-glass-scrolled);
+  backdrop-filter: blur(28px) saturate(185%);
+  -webkit-backdrop-filter: blur(28px) saturate(185%);
+  box-shadow: var(--sumi-nav-shadow-scrolled);
+}
+.sumi-scrolled #sidebar-nav::after {
+  opacity: 1;
+}
+
+/* Keep book positions stable when a contextual sheet covers the shelf. */
+#app.is-sheet-present:has(.sumi-library) { transform: none; border-radius: 0; }
+
+#sidebar-nav .sidebar-brand {
+  width: max-content;
+  min-height: 44px;
+  gap: 8px;
+  border-radius: 12px;
+  transition: opacity 160ms var(--ease-apple), transform 160ms var(--ease-spring);
+}
+#sidebar-nav .sidebar-brand:active { opacity: 0.72; transform: scale(0.975); }
+#sidebar-nav .brand-mark, #sidebar-nav .brand-mark > :is(img, svg) { display: block; width: 32px; height: 32px; }
+#sidebar-nav .brand-mark { transition: transform 220ms var(--ease-spring); }
+@media (hover: hover) {
+  #sidebar-nav .sidebar-brand:hover .brand-mark { transform: scale(1.04); }
+}
+
+/* Keep Milk Frog's sunny palette intact; only swap the icon tile paper for night reading. */
+:root:is([data-theme="oled_black"], [data-night-override="1"]) .sumi-frog .sumi-frog-bg { fill: #20222C; }
+#sidebar-nav .brand-name { font: 700 22px/1.2 'New York', Georgia, serif; letter-spacing: -0.055em; }
+
+/* Central floating capsule & mobile dock glass surface */
+#sidebar-links, #bottom-nav {
+  isolation: isolate;
+  border: none;
+}
+#sidebar-links {
+  position: relative;
+  padding: 4px;
+  gap: 2px;
+  background: color-mix(in srgb, var(--sumi-panel) 86%, transparent);
+  backdrop-filter: blur(22px) saturate(170%);
+  -webkit-backdrop-filter: blur(22px) saturate(170%);
+  box-shadow:
+    inset 0 1px 0 var(--glass-highlight),
+    inset 0 0 0 1px var(--glass-border),
+    inset 0 -0.5px 0 rgba(0, 0, 0, 0.04),
+    var(--sumi-shadow);
+}
+:root:is([data-theme="oled_black"], [data-night-override="1"]) #sidebar-links {
+  box-shadow:
+    inset 0 1px 0 var(--glass-highlight),
+    inset 0 0 0 1px var(--glass-border),
+    var(--sumi-shadow);
+}
+
+#sidebar-links .sidebar-item, #sidebar-links .sumi-command {
+  position: relative;
+  z-index: 1;
+  height: 44px;
+  padding-inline: 20px;
+  font-size: 15px;
+  color: var(--ink-2);
+  font-weight: 550;
+  transition: color 180ms var(--ease-apple),
+              background-color 180ms var(--ease-apple),
+              transform 150ms var(--ease-spring);
+}
+#sidebar-links .sumi-command { padding: 0; margin-left: 2px; }
+#sidebar-links .sumi-command .icon { width: 19px; height: 19px; }
+#sidebar-links .sidebar-item:active, #sidebar-links .sumi-command:active {
+  transform: scale(0.96);
+}
+#sidebar-links .sidebar-item.active, #bottom-nav .bottom-nav-item.active {
+  color: var(--ink);
+  font-weight: 650;
+  background: transparent;
+}
+
+#sidebar-links .nav-liquid-pill, #bottom-nav .nav-liquid-pill {
+  display: block;
+  position: absolute;
+  z-index: 0;
+  left: 0;
+  top: 0;
+  border-radius: 999px;
+  background: var(--sumi-active);
+  box-shadow: var(--sumi-pill-shadow);
+  transform-origin: left center;
+  pointer-events: none;
+}
+
+#sidebar-nav .sidebar-footer { gap: 4px; }
+#sidebar-nav .sidebar-footer button {
+  color: var(--ink-2);
+  transition: color 160ms var(--ease-apple),
+              background-color 160ms var(--ease-apple),
+              box-shadow 160ms var(--ease-apple),
+              transform 150ms var(--ease-spring);
+}
+#sidebar-nav .sidebar-footer button[aria-pressed="true"] {
+  color: var(--ink);
+  background: var(--sumi-panel);
+  box-shadow: inset 0 0 0 1px var(--border-subtle), inset 0 1px 0 var(--glass-highlight);
+}
+#sidebar-nav .sidebar-footer button:active, #sidebar-links .sumi-command:active {
+  background: var(--fill-2);
+  transform: scale(0.94);
+}
+@media (hover: hover) {
+  #sidebar-links .sidebar-item:not(.active):hover,
+  #sidebar-links button.sumi-command:hover {
+    color: var(--ink);
+    background: color-mix(in srgb, var(--fill) 82%, transparent);
+  }
+  #sidebar-nav .sidebar-footer button:hover {
+    color: var(--ink);
+    background: var(--sumi-panel);
+  }
+}
+
+#main-viewport { padding-top: calc(var(--safe-top) + 85px); }
+#view-root .sumi-heading-row { margin-block: 0 24px; }
+#view-root .sumi-heading-row .page-title {
+  font-size: clamp(32px, 3.25vw, 40px);
+  font-weight: 700;
+  letter-spacing: -0.035em;
+  line-height: 1.32;
+}
+#view-root .sumi-heading-row .sumi-actions { gap: 6px; }
+.sumi-actions > button:not(.sumi-done):not(.discover-add-btn):not(.updates-check-btn),
+.sumi-picker:not([open]) summary {
+  color: var(--ink);
+  background: var(--sumi-panel);
+  box-shadow: inset 0 0 0 0.5px var(--border-subtle);
+  transition: background-color 180ms var(--ease-apple),
+              box-shadow 180ms var(--ease-apple),
+              transform 160ms var(--ease-spring);
+}
+.sumi-actions > button:not(.sumi-done):not(.discover-add-btn):not(.updates-check-btn):active,
+.sumi-picker:not([open]) summary:active {
+  transform: scale(0.94);
+  background: var(--fill-2);
+}
+.sumi-heading-row #sumi-lookup { scroll-margin-top: calc(84px + var(--safe-top)); }
+.sumi-input:focus-within { outline: 0; box-shadow: 0 0 0 1.5px var(--sep-strong); }
+.sumi-picker .sumi-pop[open] {
+  transform-origin: 78% 0;
+  animation: sumi-unfold-menu 200ms cubic-bezier(0.22, 0.84, 0.32, 1) both;
+}
+@keyframes sumi-unfold-menu {
+  from { opacity: 0; transform: scale(0.95) translateY(-5px); }
+  to { opacity: 1; transform: none; }
+}
+#view-root .sumi-empty-art .sumi-mugi { width: 68px; height: auto; }
+#view-root .sumi-empty-art .sumi-frog-bg { fill: none; }
+#view-root.is-view-exiting { transform: none; transition: opacity 120ms ease; }
+#view-root:is(.view-enter-forward, .view-enter-back) { animation: sumi-detail-in 210ms ease-out both; }
+@keyframes sumi-detail-in { from { opacity: 0.38; } to { opacity: 1; } }
+
+@media (min-width: 680px) and (max-width: 850px) {
+  #sidebar-links .sidebar-item { padding-inline: 14px; }
+  #sidebar-nav { column-gap: 4px; }
+}
+
+/* Mobile floating liquid-glass dock */
+@media (max-width: 679px) {
+  /* Leave room for the floating tab bar on focus and scroll-to-result. */
+  html:has(.sumi-library, .sumi-home) { scroll-padding-bottom: calc(84px + var(--safe-bottom)); }
+  #main-viewport { padding-top: calc(var(--safe-top) + 18px); padding-bottom: calc(var(--safe-bottom) + 104px); }
+  #bottom-nav {
+    width: min(398px, calc(100vw - var(--safe-left) - var(--safe-right) - 32px));
+    gap: 2px;
+    padding: 5px;
+    bottom: calc(var(--safe-bottom) + 12px);
+    background: color-mix(in srgb, var(--glass) 88%, transparent);
+    backdrop-filter: blur(28px) saturate(195%);
+    -webkit-backdrop-filter: blur(28px) saturate(195%);
+    box-shadow: var(--sumi-dock-shadow);
+  }
+  #bottom-nav .nav-liquid-pill {
+    background: color-mix(in srgb, var(--sumi-active) 92%, var(--accent) 4%);
+  }
+  :root:is([data-theme="oled_black"], [data-night-override="1"]) #bottom-nav .nav-liquid-pill {
+    background: color-mix(in srgb, var(--sumi-active) 88%, var(--accent) 10%);
+  }
+  #bottom-nav .bottom-nav-item {
+    min-height: 50px;
+    gap: 2px;
+    font-size: 11px;
+    letter-spacing: 0.01em;
+    color: var(--ink-2);
+    transition: color 180ms var(--ease-apple), transform 140ms var(--ease-spring);
+  }
+  #bottom-nav .bottom-nav-item .icon {
+    width: 22px;
+    height: 22px;
+    transition: transform 200ms var(--ease-spring);
+  }
+  #bottom-nav .bottom-nav-item.active {
+    color: var(--accent-text, var(--accent));
+    font-weight: 650;
+  }
+  #bottom-nav .bottom-nav-item.active .icon {
+    transform: translateY(-0.5px);
+  }
+  #view-root .sumi-heading-row { margin-bottom: 16px; }
+  #view-root .sumi-heading-row .sumi-actions { gap: 6px; }
+  #view-root .sumi-actions > button.sumi-find { display: grid; }
+  #view-root .sumi-actions > button:not(.sumi-done):not(.discover-add-btn):not(.updates-check-btn),
+  #view-root .sumi-picker:not([open]) summary {
+    background: transparent;
+    box-shadow: none;
+  }
+  #view-root .sumi-actions > button:not(.sumi-done):not(.discover-add-btn):not(.updates-check-btn):active {
+    background: var(--fill);
+  }
+  #view-root .sumi-heading-row .page-title { font-size: 30px; }
+  #view-root .is-vault-mode .page-title-group { flex-basis: 100%; }
+  .sumi-heading-row #sumi-lookup { scroll-margin-top: calc(10px + var(--safe-top)); }
+}
+
+@media (max-width: 360px) {
+  #bottom-nav {
+    width: calc(100vw - var(--safe-left) - var(--safe-right) - 16px);
+    padding: 4px;
+  }
+}
+
+@media (max-height: 480px) and (min-width: 680px) {
+  #sidebar-nav { padding-block: var(--safe-top) 0; }
+  #main-viewport { padding-top: calc(var(--safe-top) + 60px); }
+  #view-root .sumi-heading-row { margin-bottom: 12px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #sidebar-nav,
+  #sidebar-nav::after,
+  #sidebar-nav .sidebar-brand,
+  #sidebar-nav .brand-mark,
+  #sidebar-links .sidebar-item,
+  #sidebar-links .sumi-command,
+  #sidebar-nav .sidebar-footer button,
+  #bottom-nav .bottom-nav-item,
+  #bottom-nav .bottom-nav-item .icon,
+  #view-root.is-view-entering,
+  #view-root.is-view-exiting,
+  .sumi-picker .sumi-pop[open] {
+    animation: none;
+    transition: none;
+    transform: none;
+  }
+  #sidebar-nav .sidebar-brand:active,
+  #sidebar-nav .sidebar-brand:hover .brand-mark,
+  #sidebar-links .sidebar-item:active,
+  #sidebar-links .sumi-command:active,
+  #sidebar-nav .sidebar-footer button:active,
+  #bottom-nav .bottom-nav-item:active,
+  #bottom-nav .bottom-nav-item.active .icon,
+  .sumi-actions > button:not(.sumi-done):not(.discover-add-btn):not(.updates-check-btn):active,
+  .sumi-picker:not([open]) summary:active {
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  #sidebar-nav,
+  .sumi-scrolled #sidebar-nav,
+  #sidebar-links,
+  #bottom-nav {
+    background: var(--bg-elevated);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  #sidebar-nav::after { display: none; }
+  .sumi-scrolled #sidebar-nav { box-shadow: inset 0 -1px 0 var(--sep); }
+}

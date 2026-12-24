@@ -408,6 +408,9 @@ pub struct TranslationStats {
 2. **书库与追更**
    - `GET /api/library?q=&category=&sort=&include_trash=0` → `{ books: [...], categories: [...], trash_count }`
    - `POST /api/library/import`（支持 JSON `{ paths: [...] }` 或原始二进制上传 `?filename=xxx.cbz`）→ `{ imported: [...], failed: [...] }`
+   - `POST /api/migration/preview` 逐份上传原始 Komikku 或 VeneraNext 备份，返回预览 `id` 和作品统计。每批使用 1–4 个互不重复的 `id`。
+   - `POST /api/migration/forecast` 接收 `{ ids }`，只读核对。有效预览返回 `{ existing, imported, merged, unchanged, total, examples }`，仍需确认。整批已提交则返回 `{ committed: { imported, merged, unchanged, total } }`，表示该次提交的实际结果，无须再次提交。
+   - `POST /api/migration/commit` 接收 `{ ids }`，事务成功后返回 `{ imported, merged, unchanged, total }`。重复提交相同的一组 `id` 只返回原结果。回执仅在当前服务内存中保留，最多 15 分钟、最近 32 批。过期、被淘汰或服务重启后，旧 `id` 无法核对时返回 `422`，可查看迁入书架或重选备份。不能凭书架数量推断本批是否成功。
    - `GET /api/library/:id` → `{ book, chapters, bookmarks, chapter_link, reading_state }`
    - `PATCH /api/library/:id` → `{ category?, favorite?, mark_read?, mark_unread?, title? }`
    - `DELETE /api/library/:id`（软删进回收站） / `POST /api/library/:id/restore` / `DELETE /api/library/:id/permanent`

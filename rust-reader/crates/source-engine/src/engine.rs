@@ -184,24 +184,27 @@ impl SourceEngine {
         let worker_poisoned = poisoned.clone();
         let fuel_per_call = Arc::new(AtomicU64::new(DEFAULT_FUEL_PER_CALL));
         let worker_fuel = fuel_per_call.clone();
+        let init_context = crate::network::capture_context();
 
         std::thread::Builder::new()
             .name(format!("yejian-source-{source_id}"))
             .stack_size(WORKER_STACK_BYTES)
             .spawn(move || {
-                let init = catch_unwind(AssertUnwindSafe(|| {
-                    seed_defaults(&worker_manifest, settings_json.as_deref());
-                    let interpreter = AidokuInterpreter::create(
-                        &wasm,
-                        worker_manifest.id.clone(),
-                        request_handler,
-                        print_handler,
-                        partial_handler,
-                        worker_fuel,
-                    )?;
-                    let features: SourceFeatures = interpreter.features.into();
-                    Ok::<_, SourceError>((interpreter, features))
-                }));
+                let init = init_context.run(|| {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        seed_defaults(&worker_manifest, settings_json.as_deref());
+                        let interpreter = AidokuInterpreter::create(
+                            &wasm,
+                            worker_manifest.id.clone(),
+                            request_handler,
+                            print_handler,
+                            partial_handler,
+                            worker_fuel,
+                        )?;
+                        let features: SourceFeatures = interpreter.features.into();
+                        Ok::<_, SourceError>((interpreter, features))
+                    }))
+                });
                 let (interpreter, features) = match init {
                     Ok(Ok(value)) => value,
                     Ok(Err(error)) => {
@@ -285,9 +288,10 @@ impl SourceEngine {
         }
         let (reply_tx, reply_rx) = futures_channel::oneshot::channel();
         let poisoned = self.poisoned.clone();
+        let context = crate::network::capture_context();
         let packed: Job =
             Box::new(
-                move |state| match catch_unwind(AssertUnwindSafe(|| job(state))) {
+                move |state| match catch_unwind(AssertUnwindSafe(|| context.run(|| job(state)))) {
                     Ok(value) => {
                         let _ = reply_tx.send(value);
                     }
@@ -1033,6 +1037,57 @@ mod tests {
         assert_eq!(page.entries.len(), 1);
         assert_eq!(page.entries[0].source_key, "test.source");
         assert_eq!(engine.manifest().id, "test.source");
+    }
+
+    #[test]
+    fn probe_context_is_per_wasm_job_and_collects_worker_http() {
+        use crate::network::{current_source_id, probing, with_probe_route, with_source_context};
+        use std::io::{Read, Write};
+
+        let (engine, routes) = with_probe_route("init", "configured", || {
+            SourceEngine::load_wasm(manifest(), catalogue_module(), EngineOptions::default())
+                .unwrap()
+        });
+        assert!(routes.is_empty());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let mut stream = stream.unwrap();
+                let _ = stream.read(&mut [0; 2048]).unwrap();
+                stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+            }
+        });
+        let (id, routes) = with_probe_route("aidoku:worker", "direct", || {
+            with_source_context("nested", || {
+                for _ in 0..2 {
+                    let res = pollster::block_on(engine.http_request(NetRequestData {
+                        method: "GET".into(),
+                        url: url.clone(),
+                        headers: vec![],
+                        body: None,
+                        timeout_ms: 2000,
+                    }))
+                    .unwrap();
+                    assert_eq!(res.status_code, 204, "{res:?}");
+                }
+                pollster::block_on(engine.submit(|_| Ok(current_source_id()))).unwrap()
+            })
+        });
+        server.join().unwrap();
+        assert_eq!(id.as_deref(), Some("aidoku:worker"));
+        assert_eq!(routes, ["direct"]);
+        assert!(!crate::network::get_all_source_telemetry().contains_key("aidoku:worker"));
+        let next = with_source_context("daily", || {
+            pollster::block_on(engine.submit(|_| Ok((current_source_id(), probing())))).unwrap()
+        });
+        assert_eq!(next, (Some("daily".into()), false));
+        assert_eq!(
+            pollster::block_on(engine.submit(|_| Ok(current_source_id()))).unwrap(),
+            None
+        );
     }
 
     #[test]

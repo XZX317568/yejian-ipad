@@ -365,3 +365,15 @@ export function handleReaderKeyDown(e, ctx) {
 
   return false;
 }
+
+/**
+ * 统一处理 Android 原生实体音量键翻页事件（sumi-volume-page）
+ * @returns {boolean} 是否已消费该事件
+ */
+export function handleReaderVolumePage(e, ctx) {
+  if (!ctx) return false;
+  const delta = Number(e?.detail?.delta);
+  if (delta !== 1 && delta !== -1) return false;
+  ctx.stepPage?.(delta);
+  return true;
+}

@@ -1,111 +1,37 @@
-# Android 外壳
+# 页间 Android 手机端
 
-这是一个独立的、最小的 `NativeActivity` 工程，不引用、不修改旧的 `app/android` Flutter 工程。它复用项目 `.tools/gradle` 缓存和同一套 Gradle 9.3.1 / AGP 9.1.1 版本。
+独立应用 ID `app.yejian.reader.mobile`，与 Flutter 版及旧 Rust 版可以并装。仅面向 `arm64-v8a`，minSdk 24，compileSdk 和 targetSdk 36。入口为 `app.yejian.reader.RustActivity`，使用系统 WebView。请使用支持现代 JavaScript 模块的新版 Android System WebView。
 
-## 标识
+## 本地构建
 
-- applicationId：`app.yejian.reader.rust`
-- Java 类：`app.yejian.reader.RustActivity`
-- Native library：`libyejian.so`（`android.app.lib_name=yejian`）
-- minSdk 24 / targetSdk 36 / compileSdk 36
+在 Windows 仓库根目录使用 PowerShell 7。需要 SDK 36、Build Tools 36.0.0、NDK 28.2.13676358、Android Studio JBR 以及项目 `.tools/gradle` 中的 Gradle 9.3.1 和 AGP 9.1.1 离线缓存。脚本优先取 `ANDROID_HOME`，否则使用本机默认 SDK 位置。可传 `-AndroidSdk` 和 `-JavaHome` 覆盖。重任务串行执行，开始前检查磁盘空间。
 
-独立 applicationId 让新 Rust 客户端与现有 `app.yejian.reader` 并装，不会覆盖旧应用的 Isar 数据。
-
-## 构建
-
-从仓库根目录：
+已有 `rust-reader/target/aarch64-linux-android/debug/libyejian_server.a` 时直接执行以下命令。
 
 ```powershell
-.\tools\build-rust-android.ps1
-.\tools\build-rust-android.ps1 -Profile release
+pwsh -NoProfile -File .\tools\build-rust-android.ps1 -SkipRust
 ```
 
-脚本只负责构建和打包，不安装到设备、不发布。默认使用 arm64-v8a；其他 ABI 用 `-Abi` 指定。Gradle 使用 `.tools/gradle`，`-Xmx768m`、单 worker、`--no-daemon`。
+只链接并检查 ELF 可追加 `-SkipGradle`。静态库放在别处可追加 `-StaticLib <路径>`。`-Profile release -SkipRust` 默认使用 `release` 目录的静态库，输出未签名 APK。
 
-APK 输出在 `app/build/outputs/apk/{debug,release}/`。
+需要从头编译时可省略 `-SkipRust`。其 debug Rust 步骤等价于在 `rust-reader` 下执行以下命令。
 
-## Java → Rust 契约
-
-`RustActivity` 提供以下 **public static** 方法：
-
-| 方法 | 签名 | 说明 |
-| --- | --- | --- |
-| `pickComics` | `(I)J` | 打开 `ACTION_OPEN_DOCUMENT` 多选；`0`=漫画归档，`1`=zip/json 备份。返回请求号，`-1` 表示当前不可用或已有选择器 |
-| `pollImport` | `()Ljava/lang/String;` | 取出下一个已完成批次 JSON；空闲返回 `null` |
-| `isImporting` | `()Z` | 选择器打开中或仍在复制时为 `true`；Rust 只用它在导入期间按 250 ms 轮询 |
-| `inboxDir` | `()Ljava/lang/String;` | 创建并返回 `filesDir/inbox` |
-| `appDataDir` | `()Ljava/lang/String;` | 返回 `filesDir` |
-| `safeInsetsPx` | `()Ljava/lang/String;` | 返回 `left,top,right,bottom` 物理像素 |
-| `shareFile` | `(Ljava/lang/String;)Z` | 把 app 内文件交给系统分享/保存面板；`false` 表示文件不存在或 Activity 未就绪 |
-| `exportFile` | `(Ljava/lang/String;)Z` | 打开 `ACTION_CREATE_DOCUMENT`“另存为”，用户选目录后后台写入；`false` 表示文件不存在或 Activity 未就绪 |
-| `finishApp` | `()V` | Rust 在根页面请求退出时调用；内部在 UI 线程 `finish()` |
-
-Rust 侧通过 `ndk-context` 拿到 Activity 的 class（避免 native 线程用系统 ClassLoader 找不到应用类），再调用这些静态方法。主 crate 不需要写任何 JNI 导出。
-
-反方向只有一个导出：`RustActivity.enqueueResult` 在批次入队后调用 native 方法
-`Java_app_yejian_reader_RustActivity_nativeImportFinished`（由 `yejian-platform` 提供），
-用来唤醒 egui 的 `request_repaint`。符号缺失时 Java 捕获 `UnsatisfiedLinkError`，退回轮询。
-返回键另有 `Java_app_yejian_reader_RustActivity_nativeBackPressed`：Java 只置位“请求过返回”并唤醒，
-不会自己 `finish()`。
-
-批次 JSON：
-
-```json
-{
-  "requestId": 1,
-  "kind": "comics",
-  "status": "ok",
-  "files": [{"name": "Saga.cbz", "path": "/data/user/0/app.yejian.reader.rust/files/inbox/Saga.cbz"}],
-  "failed": [],
-  "message": null
-}
+```powershell
+cargo ndk -t arm64-v8a --platform 24 build --offline --locked -j 1 -p yejian-server --lib
 ```
 
-`kind` 为 `comics` 或 `backup`；`status` 为 `ok`、`partial`、`canceled`、`error`。`message` 只在错误或说明时出现。
+1. NDK clang 将 `crates/yejian-server/android/yejian_jni.c` 与静态库链接成 `app/build/generated/yejianJni/<profile>/arm64-v8a/libyejian_android.so`。使用 `aarch64-linux-android24` 和 16 KB 页对齐，脚本用 `llvm-readelf` 检查 LOAD 段。执行 Gradle clean 后需重新链接。
+2. Gradle 从工作树同步整个 `rust-reader/web-ui` 到 `assets/web-ui`，包括 `sources`，排除 `tests`。本地未跟踪文件也会参与打包，跨工作树集成时请确认源文件一起交付。调试与发布各用自己的 JNI 目录，忽略旧版 `src/main/jniLibs`。
+3. `--offline --max-workers=1 --no-daemon` 构建完成后，脚本用 `zipalign -c -P 16 4` 检查 APK，对照原生库路径、压缩方式及各 Web 文件 SHA-256。调试产物在 `app/build/outputs/apk/debug/app-debug.apk`。脚本不安装、不发布。
 
-## 导入行为
+## 运行契约
 
-- 只使用 SAF（`ACTION_OPEN_DOCUMENT` + `EXTRA_ALLOW_MULTIPLE`），不申请 `READ_EXTERNAL_STORAGE`、`MANAGE_EXTERNAL_STORAGE` 或任何“所有文件”权限。
-- 同样接受 `ACTION_VIEW`（文件管理器/邮件附件“用页间打开”）：冷启动在 `onCreate` 读 `getIntent()`，运行中在 `onNewIntent`（`singleTask`）处理，走同一条复制与入队路径。
-- MIME 过滤覆盖 zip/cbz/rar/cbr/tar/cbt/gzip 和 `application/octet-stream`，避免部分文件管理器把漫画归档标成未知类型。
-- 每个文件先写到同目录 `.import-<uuid>.part`，`fsync` 后 `renameTo` 最终名，完成后再入队；重名自动加 ` (2)`。
-- 复制在单线程后台 executor 完成，不阻塞 UI 线程。
-- 选择器取消、单个文件失败、全部失败都会产生一个批次，不会静默消失。
-- 备份选择模式只列 zip/json；`kind=backup` 让 Rust 把文件交给 `Command::Restore`。
-- `ACTION_VIEW` 的 `kind` 由 MIME 和扩展名判定：JSON 记为备份，其余记为漫画；纯 `.zip` 备份无法与 cbz 从元数据区分，会记为漫画。
+- 进程首次启动从 APK 重新展开内置资源至 `noBackupFilesDir/web-ui`，服务数据独立放在 `filesDir/server`。串行后台线程调用 `yejian_server_start(data, ui, 0)`，JNI 复制 UTF-8 JSON 并调用 `yejian_server_free_string`。最后一个 Activity 销毁后调用 `yejian_server_stop`。系统选择器、分享及切后台只暂停 WebView。
+- 校验成功标记、端口、凭据格式及回环 URL。WebView 以 HttpOnly、SameSite=Strict 会话 Cookie 访问干净首页。首页使用 APK 同一份 HTML 并附加 CSP，其他静态资源、上传、API、SSE 通过随机端口的本地服务。拒绝外部导航和新窗口，无通用 JavaScript 原生接口。需要外部网页的登录流程不会在这个 WebView 里打开。
+- 文件选择走标准浏览器 `<input type="file">` 和 SAF `ACTION_OPEN_DOCUMENT`。单选和多选均用 `*/*`，仅回传临时授权的 `content://`，不按文件后缀过滤。具体格式解析由 Web UI 和服务负责。未注册外部文件打开入口，不申请存储权限。
+- 仅向当前回环页面传递分享消息端口。现有设置页导出成功后，依据 `#backup-export-result .diag-title` 中的服务生成文件名分享备份 ZIP。阅读器下载的 JPEG、PNG、WebP、GIF 通过分块传输到临时缓存，单图上限 32 MiB。系统分享仅授予所选文件只读权限。上游调整导出 DOM 或备份命名时需要同步核对。
+- 允许竖屏小窗、旋转及分屏。API 30+ 取系统栏、刘海和 IME 联合边距，旧系统使用系统布局与 `adjustResize`。系统返回依次交给弹窗或阅读器的 Escape、详情返回、书库页签、历史和退出。
 
-## 轮询与唤醒
+## 集成验证建议
 
-- Java 在 `enqueueResult` 里调用 native `Java_app_yejian_reader_RustActivity_nativeImportFinished`，Rust 侧置位“队列可能有数据”并唤醒 egui。
-- 装了 waker 之后，Rust 的 `poll_import()` 在空闲帧只做一次原子读；没有 waker 时退回 `isImporting()` + 250 ms 轮询。
-
-## 图标与名称
-
-- 桌面名称来自 `strings.xml` 的 `app_name`（页间）。
-- 图标是原创矢量：`res/mipmap-anydpi/ic_launcher.xml`（API 24–25 整幅）、`res/mipmap-anydpi-v26/ic_launcher.xml`（自适应，背景 `@color/ic_launcher_background` + `@drawable/ic_launcher_foreground`），墨色纸面 + 米色书页 + 金色书签。
-
-## 导出备份
-
-`shareFile(path)` 先把文件复制到 `cacheDir/share/<名字>`，再用 `ACTION_SEND` +
-`FileShareProvider`（authority `app.yejian.reader.rust.files`，只读、只暴露这一个目录）
-打开系统分享面板。`exportFile(path)` 走 `ACTION_CREATE_DOCUMENT`，用户选好目录后由后台线程
-流式写入目标 URI，这是 Android 上真正可靠的“保存到 Downloads/云盘”。两者都不需要任何存储权限，
-也不会暴露整个 `filesDir`。
-
-清单只加了 `INTERNET`（书源查询和文件下载），没有任何存储权限。
-
-## 生命周期与界面
-
-- `RustActivity` 继承 `NativeActivity`，Rust 的 `android_main` 负责窗口、生命周期和绘制。
-- 返回键：API 33+ 注册 `OnBackInvokedCallback`（清单 `android:enableOnBackInvokedCallback="true"`），
-  API 24–32 覆盖 `onBackPressed()`；两者都只记录请求，等 Rust 决定“应用内后退”还是“根页面退出”。
-  3 键导航的 `KEYCODE_BACK` 会被 winit 当成 `BrowserBack` 消费，UI 侧要一并判断。
-- `configChanges` 包含旋转、窗口尺寸、深浅色、密度和导航变化，`screenOrientation` 不锁定；旋转不会重建 Activity，也不会锁死方向。
-- 主题是 `Theme.DeviceDefault.NoActionBar`，保留系统栏，便于 Rust 读取并使用 insets。
-- `onDestroy` 清空静态 Activity 引用、取消进行中的请求标记；导入线程是 daemon，进程销毁时随进程结束。
-
-## 当前缺口
-
-- 没有启动画面（只有桌面图标）；图标是矢量/自适应，商店素材需要另做 PNG。
-- 冷启动时系统可能重复投递同一个 `ACTION_VIEW`（例如进程被回收后重建），同一文件会再复制一份并加 ` (2)`。
-- 本机没有连接设备，也没有在这里启动 Gradle；APK 打包和真机行为由主模型统一构建后验收。
+在隔离的测试环境使用合成样例验证冷启动、快速退出重开、返回、旋转、软键盘和系统栏。多选 `.tachibk`、`.komibk`、`.komikkubk`、`.venera`、`.zip`、`.json`、`.db` 和未知扩展名，检查文件名与浏览器上传内容、取消后再次选择。验证备份及图片的系统分享只包含文件 URI，外链和其他回环端口被拒绝。避免在报告、日志和截图中记录凭据或私人数据。

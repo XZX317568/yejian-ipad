@@ -28,6 +28,7 @@ pub struct AppState {
     pub downloads: Arc<DownloadManager>,
     pub search_generation: AtomicU64,
     pub incognito: AtomicBool,
+    pub(crate) migrations: crate::migration::Importer,
 }
 
 impl AppState {
@@ -85,6 +86,7 @@ impl AppState {
             downloads,
             search_generation: AtomicU64::new(0),
             incognito: AtomicBool::new(false),
+            migrations: crate::migration::Importer::default(),
         }))
     }
 }

@@ -14,7 +14,7 @@ export const DEFAULT_PRO_PREFS = Object.freeze({
   ambientBg: true,             // 动态页缘环境色自适应
   splitWideSpreads: true,      // 竖屏/分屏单页模式下自动拆宽跨页
   hideHudOnTurn: true,         // 翻页时自动收起工具栏（Aidoku v0.8.2）
-  disableDoubleTapZoom: false, // 禁用双击缩放，0ms 瞬发单点翻页（Aidoku v0.8.3）
+  disableDoubleTapZoom: true,  // 默认 0ms 瞬发单点翻页（双指捏合缩放始终可用）
   doublePageGutter: 'paper',   // 'none' | 'paper' | 'gap'（YACReader / Tachimanga）
   webtoonWidth: 100,           // 60..100（%，仅条漫模式生效，严守 E21）
   webtoonGap: 0,               // 0 | 8 | 16（px，0px 无白缝，仅条漫模式生效）
@@ -37,7 +37,7 @@ export function normalizeProPrefs(raw = {}) {
     ambientBg: s.ambientBg === undefined ? DEFAULT_PRO_PREFS.ambientBg : Boolean(s.ambientBg),
     splitWideSpreads: s.splitWideSpreads === undefined ? DEFAULT_PRO_PREFS.splitWideSpreads : Boolean(s.splitWideSpreads),
     hideHudOnTurn: s.hideHudOnTurn === undefined ? DEFAULT_PRO_PREFS.hideHudOnTurn : Boolean(s.hideHudOnTurn),
-    disableDoubleTapZoom: Boolean(s.disableDoubleTapZoom),
+    disableDoubleTapZoom: s.disableDoubleTapZoom === undefined ? DEFAULT_PRO_PREFS.disableDoubleTapZoom : Boolean(s.disableDoubleTapZoom),
     doublePageGutter: gutter,
     webtoonWidth: Number.isFinite(wtW) ? clamp(Math.round(wtW), 60, 100) : DEFAULT_PRO_PREFS.webtoonWidth,
     webtoonGap: [0, 8, 16].includes(wtG) ? wtG : DEFAULT_PRO_PREFS.webtoonGap,

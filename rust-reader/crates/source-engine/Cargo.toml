@@ -34,11 +34,8 @@ wasmi = "2.0.0"
 webpki-roots = "1.0"
 zip = { version = "8.5.0", default-features = false, features = ["deflate"] }
 
-# rquickjs-sys ships pre-generated bindings only for common targets; none
-# cover iOS arm64/sim, so Apple targets must generate them with bindgen
-# (requires libclang at build time). All other targets keep the plain
-# `parallel` dep above and stay bindgen-free.
-[target.'cfg(target_os = "ios")'.dependencies]
+# rquickjs-sys 0.11 has no pre-generated iOS or Android bindings.
+[target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
 rquickjs = { version = "0.11", features = ["bindgen", "parallel"] }
 
 [dev-dependencies]

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 256 256">
+  <title>Sumi · 奶蛙的口袋漫画</title>
+  <rect x="0" y="0" width="256" height="256" fill="#FFFCF5" rx="0"/>
+  <g transform="rotate(-6 128 115)">
+    <path d="M44 155C45 132 59 119 61 93C64 52 87 28 128 28C169 28 192 52 195 93C197 119 211 132 212 155Z" fill="#FFCA41"/>
+    <circle cx="91.5" cy="81" r="17" fill="#80AF5F"/><circle cx="89.8" cy="82.6" r="10.4" fill="#101416"/><circle cx="164.5" cy="81" r="17" fill="#80AF5F"/><circle cx="166.2" cy="82.6" r="10.4" fill="#101416"/>
+    <path d="M109 102Q128 105.5 147 102" stroke="#191A18" stroke-width="3.7" stroke-linecap="round" fill="none"/>
+  </g>
+  <path d="M61 123Q41 140 39 164L216 164Q211 136 194 117Z" fill="#FFCA41"/>
+  <path d="M79 159Q81 118 128 118Q175 118 177 159Z" fill="#FFF0BE"/>
+  <path d="M128 145Q92 133 66 138Q46 134 45 148L48 196Q48 207 59 207Q91 206 119 222Q128 227 137 222Q165 206 197 207Q208 207 208 196L211 148Q210 134 190 138Q164 133 128 145Z" fill="#245F60"/>
+  <path d="M128 145Q94 128 60 128Q45 125 45 136L48 194Q48 202 57 202Q93 201 128 218Z" fill="#297872"/><g transform="translate(256 0) scale(-1 1)"><path d="M128 145Q94 128 60 128Q45 125 45 136L48 194Q48 202 57 202Q93 201 128 218Z" fill="#297872"/></g>
+  <path d="M128 145Q105 122 67 121Q61 121 61 128L61 133Q56 133 53 131L56 195Q91 194 128 213Z" fill="#F3E3C9"/><g transform="translate(256 0) scale(-1 1)"><path d="M128 145Q105 122 67 121Q61 121 61 128L61 133Q56 133 53 131L56 195Q91 194 128 213Z" fill="#F3E3C9"/></g><path d="M128 145Q104 123 67 121Q62 121 62 126L62 130Q89 130 128 148Z" fill="#F9F3DD"/><g transform="translate(256 0) scale(-1 1)"><path d="M128 145Q104 123 67 121Q62 121 62 126L62 130Q89 130 128 148Z" fill="#F9F3DD"/></g><path d="M128 147C108 134 81 129 58 128Q53 128 53 133L57 193Q95 192 128 210Z" fill="#FFFCED"/><g transform="translate(256 0) scale(-1 1)"><path d="M128 147C108 134 81 129 58 128Q53 128 53 133L57 193Q95 192 128 210Z" fill="#FFFCED"/></g><path d="M124 144Q128 146 132 144L131 209L128 211L125 209Z" fill="#E3D8C1"/>
+  <path d="M72 138Q92 141 114 151V183Q93 175 73 175Z" fill="#87CCBF"/><path d="M72.5 163Q83 154 95 162L114 175V184Q93 175 73 176Z" fill="#4AA797"/><path d="M73 180Q95 180 114 188V194Q93 186 73 186Z" fill="#A9D2C6"/><circle cx="92" cy="151" r="6" fill="#FF8363"/><path d="M142 165C142 154 151 145 163 143C176 141 183 147 183 156C183 167 177 174 165 176L151 186L152 176Q142 174 142 165Z" fill="#297872"/><circle cx="153" cy="162" r="2.7" fill="#FFFCED"/><circle cx="163" cy="160.4" r="2.7" fill="#FFFCED"/><circle cx="173" cy="158.8" r="2.7" fill="#FFFCED"/>
+  <path d="M45 154C51 150 65 150 69 158C74 167 66 182 55 185Q51 186 47 185Z" fill="#824F2B26"/><path d="M47 140C37 147 31 158 33 168C36 183 49 187 59 177L65 170C74 157 62 148 47 153Z" fill="#FFCA41"/><g transform="translate(256 0) scale(-1 1)"><path d="M45 154C51 150 65 150 69 158C74 167 66 182 55 185Q51 186 47 185Z" fill="#824F2B26"/><path d="M47 140C37 147 31 158 33 168C36 183 49 187 59 177L65 170C74 157 62 148 47 153Z" fill="#FFCA41"/></g>
+</svg>

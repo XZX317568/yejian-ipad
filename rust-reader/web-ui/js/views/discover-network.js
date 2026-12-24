@@ -6,6 +6,7 @@
    ========================================================================== */
 
 import { api } from '../api.js';
+import { renderSourceChecks } from './source-checks.js';
 import { bridge } from '../bridge.js';
 import { iconHtml } from '../icons.js';
 import { haptic } from '../motion.js';
@@ -15,7 +16,6 @@ import {
   showToast,
   esc,
   ecosystemLabel,
-  healthBadge,
   formatRelativeTime,
 } from '../state.js';
 
@@ -31,14 +31,6 @@ const GLOBAL_MODES = [
   { id: 'direct', label: '全局直连', desc: '默认直连，仅命中代理规则/单源指定的源走代理' },
   { id: 'proxy', label: '全局代理', desc: '除局域网/本地与直连规则外，默认全部走默认代理' },
 ];
-
-function routeBadgeText(routeUsed) {
-  if (!routeUsed) return '';
-  if (routeUsed === 'direct') return '直连';
-  if (routeUsed.startsWith('auto->proxy:')) return `自动切代理(${routeUsed.slice(12)})`;
-  if (routeUsed.startsWith('proxy:')) return `代理(${routeUsed.slice(6)})`;
-  return routeUsed;
-}
 
 function defaultNetConfig() {
   return {
@@ -88,7 +80,10 @@ export function openNetworkCenterModal({ onUpdated = null, initialTab = 'ranking
     learned_proxy_hosts: {},
     source_telemetry: {},
   };
-  let benchResults = null;
+  let checks = { sites: {}, rows: {}, enabled: false };
+  let query = '';
+  let pollTimer;
+  let closed = false;
   let benchmarking = false;
 
   openModal({
@@ -96,6 +91,7 @@ export function openNetworkCenterModal({ onUpdated = null, initialTab = 'ranking
     sheet: true,
     wide: true,
     bodyHtml: `<div id="net-center-body"><div class="empty-state" style="padding:36px 12px;"><div class="spinner"></div><p class="empty-desc" style="margin-top:10px;">正在读取网络与偏好设置…</p></div></div>`,
+    onClose: () => { closed = true; clearTimeout(pollTimer); },
     onMount: async (panel) => {
       const body = panel.querySelector('#net-center-body');
 
@@ -104,6 +100,8 @@ export function openNetworkCenterModal({ onUpdated = null, initialTab = 'ranking
           const res = await api.getNetworkConfig();
           if (res?.config) cfg = { ...defaultNetConfig(), ...res.config };
           if (res?.runtime) runtime = res.runtime;
+          if (res?.checks) checks = res.checks;
+          if (checks.running && !closed) pollTimer = setTimeout(load, 3500);
           store.networkConfig = cfg;
         } catch {
           // keep defaults
@@ -115,6 +113,7 @@ export function openNetworkCenterModal({ onUpdated = null, initialTab = 'ranking
         const res = await api.putNetworkConfig(cfg);
         if (res?.config) cfg = { ...defaultNetConfig(), ...res.config };
         if (res?.runtime) runtime = res.runtime;
+        if (res?.checks) checks = res.checks;
         store.networkConfig = cfg;
         haptic('success');
         if (toastMsg) showToast(toastMsg, 'success', 1600);
@@ -138,14 +137,13 @@ export function openNetworkCenterModal({ onUpdated = null, initialTab = 'ranking
 
       const renderRankingTab = () => {
         const sources = Array.isArray(store.sources) ? store.sources : [];
-        const telemMap = runtime.source_telemetry || {};
-        const priorities = cfg.source_priorities || {};
+
 
         return `
           <div class="eco-section">
             <h3 class="eco-section-title">来源挑选偏好</h3>
             <p class="field-hint" style="margin:0 0 10px;">
-              同一部漫画往往好几个地方都有。页间会默默比较每个来源的快慢、稳不稳、封面全不全，自动替你挑最顺的那个；万一它临时连不上，也会悄悄切到备选，不会打断你看漫画。
+              搜索同一部漫画时，优先展示实测可读的来源。抽查结果保留一小时，具体章节以打开时为准。
             </p>
             <div class="net-strategy-grid" role="radiogroup" aria-label="选优策略">
               ${RANK_STRATEGIES.map((st) => `
@@ -161,52 +159,7 @@ export function openNetworkCenterModal({ onUpdated = null, initialTab = 'ranking
             </div>
           </div>
 
-          <div class="eco-section">
-            <div class="net-section-head">
-              <h3 class="eco-section-title" style="margin:0;">各来源状态（${sources.length}）</h3>
-              <button type="button" class="btn btn-primary btn-sm" id="net-run-benchmark" ${benchmarking ? 'disabled' : ''}>
-                ${iconHtml('refresh', 'icon-sm')}<span>${benchmarking ? '正在检查…' : '检查所有来源状态'}</span>
-              </button>
-            </div>
-
-            ${sources.length === 0 ? `<p class="field-hint">还没有添加任何漫画来源，可以先去「添加漫画来源」逛一逛。</p>` : `
-              <div class="net-source-list">
-                ${sources.map((s) => {
-                  const hb = healthBadge(s.health);
-                  const t = telemMap[s.id] || null;
-                  const bRes = Array.isArray(benchResults)
-                    ? benchResults.find((x) => x.source_id === s.id)
-                    : null;
-                  const lat = bRes?.latency_ms ?? t?.avg_latency_ms;
-                  const routeLabel = routeBadgeText(bRes?.route_used || t?.last_route_used);
-                  const pri = Number(priorities[s.id]) || 0;
-                  const rateText = t && t.total_requests > 0
-                    ? `${Math.round((t.success_count / t.total_requests) * 100)}% 成功`
-                    : '';
-                  return `
-                    <div class="net-source-row">
-                      <div class="net-source-meta">
-                        <div class="net-source-name">
-                          <span>${esc(s.name)}</span>
-                          <span class="badge badge-neutral">${esc(ecosystemLabel(s.ecosystem))}</span>
-                          <span class="badge ${hb.cls}">${esc(hb.text)}</span>
-                          ${lat != null ? `<span class="badge badge-neutral">${lat}ms</span>` : ''}
-                          ${routeLabel ? `<span class="badge badge-accent">${esc(routeLabel)}</span>` : ''}
-                          ${rateText ? `<span class="text-muted" style="font-size:11px;">${esc(rateText)}</span>` : ''}
-                        </div>
-                        <div class="net-source-id">${esc(s.id)}</div>
-                      </div>
-                      <div class="segmented net-pin-seg" aria-label="设置 ${esc(s.name)} 的偏好">
-                        <button type="button" class="segmented-item ${pri > 0 ? 'active' : ''}" data-pin-source="${esc(s.id)}" data-pin-val="30">优先用它</button>
-                        <button type="button" class="segmented-item ${pri === 0 ? 'active' : ''}" data-pin-source="${esc(s.id)}" data-pin-val="0">默认</button>
-                        <button type="button" class="segmented-item ${pri < 0 ? 'active' : ''}" data-pin-source="${esc(s.id)}" data-pin-val="-25">少用</button>
-                      </div>
-                    </div>
-                  `;
-                }).join('')}
-              </div>
-            `}
-          </div>
+          ${renderSourceChecks({ sources, checks, cfg, query, busy: benchmarking || checks.running, esc, ecosystemLabel, formatRelativeTime })}
         `;
       };
 
@@ -362,7 +315,7 @@ export function openNetworkCenterModal({ onUpdated = null, initialTab = 'ranking
           <div class="eco-section">
             <h3 class="eco-section-title">Cloudflare 自动过盾引擎（FlareSolverr /v1 兼容）</h3>
             <p class="field-hint" style="margin:0 0 12px;">
-              当任意源撞到 Cloudflare 5 秒盾（403/503）时，页间会自动把<strong>该源对应的同一条代理线路</strong>一起交给本地/NAS 上的 FlareSolverr 过盾，拿到 <code>cf_clearance</code> 与匹配的浏览器 UA 后自动注入并透明重试，全程无需人工打断。
+              当任意源撞到 Cloudflare 5 秒盾（403/503）时，Sumi 会自动把<strong>该源对应的同一条代理线路</strong>一起交给本地/NAS 上的 FlareSolverr 过盾，拿到 <code>cf_clearance</code> 与匹配的浏览器 UA 后自动注入并透明重试，全程无需人工打断。
             </p>
 
             <div class="pop-row" style="margin-bottom:10px;">
@@ -423,14 +376,19 @@ export function openNetworkCenterModal({ onUpdated = null, initialTab = 'ranking
       };
 
       const render = () => {
+        const opened = new Set([...body.querySelectorAll('.net-site[open]')].map(el => el.dataset.siteKey));
         body.innerHTML = `
           ${renderTabsHtml()}
           <div class="net-center-panel">
             ${activeTab === 'ranking' ? renderRankingTab() : (activeTab === 'routing' ? renderRoutingTab() : renderCfTab())}
           </div>
         `;
+        for (const el of body.querySelectorAll('.net-site')) if (opened.has(el.dataset.siteKey)) el.open = true;
       };
 
+      body.addEventListener('input', (e) => {
+        if (e.target.id === 'net-check-query') query = e.target.value;
+      });
       body.addEventListener('click', async (e) => {
         const tabBtn = e.target.closest('[data-net-tab]');
         if (tabBtn) {
@@ -458,20 +416,24 @@ export function openNetworkCenterModal({ onUpdated = null, initialTab = 'ranking
           return;
         }
 
-        if (e.target.closest('#net-run-benchmark')) {
+        const checkBtn = e.target.closest('#net-run-benchmark, [data-check-source]');
+        if (checkBtn && !benchmarking && !checks.running) {
+          const source_id = checkBtn.dataset.checkSource;
           benchmarking = true;
           render();
           try {
-            const res = await api.benchmarkSources();
-            benchResults = Array.isArray(res?.results) ? res.results : [];
+            const res = await api.benchmarkSources({ body: { source_id, query: query.trim() || undefined } });
+            const results = Array.isArray(res?.results) ? res.results : [];
             if (res?.runtime) runtime = res.runtime;
-            const okCount = benchResults.filter((r) => r.ok).length;
-            showToast(`来源状态检查完成：${okCount} / ${benchResults.length} 个来源正常`, 'success', 2000);
+            if (res?.checks) checks = res.checks;
+            for (const row of results) checks.rows[row.source_id] = row;
+            const ok = results.filter((r) => r.ok).length;
+            if (!closed) showToast(results.length ? `正文验证可读：${ok} / ${results.length} 个来源` : '没有可检测的来源', ok ? 'success' : 'info', 2500);
           } catch (err) {
-            showToast(err?.message || '检查失败，请稍后再试', 'error');
+            if (!closed) showToast(err?.message || '检测失败，请稍后再试', 'error');
           } finally {
             benchmarking = false;
-            render();
+            if (!closed) render();
           }
           return;
         }
@@ -603,6 +565,20 @@ export function openNetworkCenterModal({ onUpdated = null, initialTab = 'ranking
       });
 
       body.addEventListener('change', async (e) => {
+        if (e.target.id === 'net-auto-check') {
+          const input = e.target;
+          input.disabled = true;
+          try {
+            const res = await api.setAutoCheck(input.checked);
+            checks.enabled = Boolean(res?.enabled);
+          } catch {
+            showToast('保存定期检测设置失败', 'error');
+          } finally {
+            input.checked = checks.enabled;
+            input.disabled = false;
+          }
+          return;
+        }
         if (e.target.id === 'net-default-proxy') {
           cfg.default_proxy_id = e.target.value || null;
           await saveConfig('已更新默认代理线路');

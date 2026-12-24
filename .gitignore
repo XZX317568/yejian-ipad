@@ -1,6 +1,7 @@
 .tools/
 .scratch/
 artifacts/
+Delivery/
 **/.dart_tool/
 **/build/
 **/.gradle/
@@ -23,3 +24,4 @@ NUL
 preview/design-20261123/review-notes.json
 preview/design-20261123/app-review-notes.json
 **/Dtmpcheck.json
+.alma-snapshots

@@ -4,11 +4,32 @@
 
 import { api } from './api.js';
 import { iconHtml } from './icons.js';
+import { milkFrogHeadMark } from './mugi.js';
 import { bridge } from './bridge.js';
 import { attachSheetDrag, enhanceSegmented, haptic } from './motion.js';
 
 export const VALID_THEMES = ['pure_white', 'warm_paper', 'soft_gray', 'oled_black'];
 const UI_PREFS_STORAGE = 'yejian_v6_ui_prefs';
+const MILK_FROG_SKIN_STORAGE = 'sumi.skin.milkFrog';
+
+export function isMilkFrogSkin() {
+  try {
+    return localStorage.getItem(MILK_FROG_SKIN_STORAGE) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setMilkFrogSkin(enabled) {
+  const on = Boolean(enabled);
+  try {
+    if (on) localStorage.setItem(MILK_FROG_SKIN_STORAGE, '1');
+    else localStorage.removeItem(MILK_FROG_SKIN_STORAGE);
+  } catch { /* ignore */ }
+  applyThemeDom();
+  store.emit('theme', store.appSettings);
+  return on;
+}
 
 /**
  * v8.0 · 暗色/OLED 主题统一判定（根治 `theme === 'oled'` 漏判 'oled_black' 一类 bug）。
@@ -71,6 +92,8 @@ export const store = {
   health: null,
   incognito: false,
   books: [],
+  onlineWorks: [],
+  onlineHistory: [],
   categories: [],
   opdsServers: [],
   trashCount: 0,
@@ -105,6 +128,8 @@ export function applyThemeDom() {
   const theme = VALID_THEMES.includes(store.appSettings.theme) ? store.appSettings.theme : 'warm_paper';
   root.setAttribute('data-theme', theme);
   root.setAttribute('data-night-override', store.appSettings.night_override ? '1' : '0');
+  if (isMilkFrogSkin()) root.setAttribute('data-skin', 'milk_frog');
+  else root.removeAttribute('data-skin');
   const metaStatus = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
   if (metaStatus) {
     const isDark = theme === 'oled_black' || store.appSettings.night_override;
@@ -217,10 +242,16 @@ export function showToast(message, type = 'info', durationMs = 2800) {
   if (!root || !message) return;
   const el = document.createElement('div');
   el.className = `toast is-${type}`;
-  const iconName = type === 'error' ? 'alert' : (type === 'success' ? 'check-circle' : 'info');
-  const iconMarkup = iconHtml(iconName, 'icon-sm');
-  // 用自定义 .toast-icon 容器承载，便于描边画出/轻摇等语义动效精确命中
-  el.innerHTML = `${iconMarkup.replace('class="icon icon-sm"', 'class="toast-icon"')}<span>${esc(message)}</span>`;
+  if (isMilkFrogSkin()) {
+    const frogPose = type === 'error' ? 'serious' : (type === 'success' ? 'laughing' : 'reading');
+    el.classList.add('is-frog-toast');
+    el.innerHTML = `<span class="toast-frog-icon" aria-hidden="true">${milkFrogHeadMark(frogPose)}</span><span>${esc(message)}</span>`;
+  } else {
+    const iconName = type === 'error' ? 'alert' : (type === 'success' ? 'check-circle' : 'info');
+    const iconMarkup = iconHtml(iconName, 'icon-sm');
+    // 用自定义 .toast-icon 容器承载，便于描边画出/轻摇等语义动效精确命中
+    el.innerHTML = `${iconMarkup.replace('class="icon icon-sm"', 'class="toast-icon"')}<span>${esc(message)}</span>`;
+  }
   root.appendChild(el);
 
   // v7.5 U5：成功反馈联动触感（iOS 原生桥存在时生效，其余环境静默）
@@ -358,7 +389,10 @@ export function openModal({ title, bodyHtml = '', footerHtml = '', sheet = false
   }
 
   const backdrop = document.createElement('div');
-  backdrop.className = `modal-backdrop ${sheet ? 'is-sheet' : ''}`;
+  // Long, changing lists need a real scrolling viewport. A translated half-sheet
+  // leaves the bottom of its scroll range outside the phone's visible area.
+  const scrollSheet = sheet === 'scroll';
+  backdrop.className = `modal-backdrop ${sheet ? 'is-sheet' : ''}${scrollSheet ? ' is-scroll-sheet' : ''}`;
   backdrop.innerHTML = `
     <div class="modal-panel ${wide ? 'is-wide' : ''}" role="dialog" aria-modal="true" aria-label="${esc(title)}">
       <div class="modal-grabber" aria-hidden="true"></div>

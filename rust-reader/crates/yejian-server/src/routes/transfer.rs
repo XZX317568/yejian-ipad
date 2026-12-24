@@ -618,7 +618,7 @@ fn render_unauthorized_html() -> String {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
-<title>页间 · Wi-Fi 无线传书</title>
+<title>Sumi · Wi-Fi 无线传书</title>
 <style>
   :root { color-scheme: light dark; --bg: #f5f5f7; --card: #ffffff; --ink: #1d1d1f; --sub: #6e6e73; --border: rgba(0,0,0,0.08); }
   @media (prefers-color-scheme: dark) { :root { --bg: #000000; --card: #1c1c1e; --ink: #f5f5f7; --sub: #98989d; --border: rgba(255,255,255,0.12); } }
@@ -632,7 +632,7 @@ fn render_unauthorized_html() -> String {
 <body>
   <main class="card">
     <h1>访问令牌无效或已过期</h1>
-    <p>请在 iPad 端打开「页间」书库，点击顶部「Wi-Fi 传书」重新扫码或复制最新网址。</p>
+    <p>请在阅读设备上打开 Sumi 书库，点击顶部「Wi-Fi 传书」重新扫码或复制最新网址。</p>
   </main>
 </body>
 </html>"##.to_string()
@@ -646,7 +646,7 @@ fn render_transfer_html(token: &str) -> String {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
-<title>页间 · Wi-Fi 无线传书</title>
+<title>Sumi · Wi-Fi 无线传书</title>
 <style>
   :root {{
     color-scheme: light dark;
@@ -869,7 +869,7 @@ fn render_transfer_html(token: &str) -> String {
 <body>
   <main class="shell">
     <header class="header">
-      <div class="badge"><span class="dot"></span>已连接至页间书库</div>
+      <div class="badge"><span class="dot"></span>已连接至 Sumi 书库</div>
       <h1>Wi-Fi 无线传书</h1>
       <p class="sub">选择或拖拽漫画归档，上传完成后 iPad 书库将自动刷新。</p>
     </header>
@@ -895,7 +895,7 @@ fn render_transfer_html(token: &str) -> String {
       <div id="queue-list" style="display:flex;flex-direction:column;gap:10px;"></div>
     </section>
 
-    <p class="footer-note">请保持当前设备与 iPad 处于同一局域网 Wi-Fi 下，传输过程中请勿关闭页间。</p>
+    <p class="footer-note">请让两台设备连接同一 Wi-Fi，传输过程中请勿关闭 Sumi。</p>
   </main>
 
 <script>

@@ -17,6 +17,7 @@ import {
   esc,
   bookProgressPercent,
   formatRelativeTime,
+  isMilkFrogSkin,
 } from '../state.js';
 import { burstParticles, springTo, haptic } from '../motion.js';
 import { extractCoverAmbient, applyAmbientGlow } from '../ambient.js';
@@ -257,21 +258,21 @@ function normalizeChapters(detail) {
 }
 
 function renderChapterStatus(ch) {
-  const badges = [];
+  const parts = [];
   if (ch.local !== false && ch.downloaded !== false) {
-    badges.push('<span class="badge badge-green">本地离线</span>');
+    parts.push('<span class="chapter-meta-chip is-local">本地离线</span>');
   } else {
-    badges.push('<span class="badge badge-neutral">在线</span>');
+    parts.push('<span class="chapter-meta-chip is-online">在线</span>');
   }
   if (ch.explicitly_unread) {
-    badges.push('<span class="badge badge-amber">手动标未读</span>');
+    parts.push('<span class="badge badge-amber chapter-state-badge">手动标未读</span>');
   } else if (ch.completed) {
-    badges.push('<span class="badge badge-neutral">已读</span>');
+    parts.push('<span class="chapter-meta-status is-read">已读</span>');
   } else if (Number(ch.current_page) > 0) {
     const total = Number(ch.page_count) || 0;
-    badges.push(`<span class="badge badge-accent">读到第 ${Number(ch.current_page) + 1}${total ? `/${total}` : ''} 页</span>`);
+    parts.push(`<span class="badge badge-accent chapter-state-badge">读到第 ${Number(ch.current_page) + 1}${total ? `/${total}` : ''} 页</span>`);
   }
-  return badges.join('');
+  return parts.join('');
 }
 
 export async function renderDetailView(container, actions, bookId) {
@@ -280,7 +281,12 @@ export async function renderDetailView(container, actions, bookId) {
     return;
   }
 
-  container.innerHTML = `<div class="empty-state"><div class="spinner"></div><p class="empty-desc" style="margin-top:12px;">正在加载作品详情…</p></div>`;
+  if (typeof container.__yejianDetailCleanup === 'function') {
+    container.__yejianDetailCleanup();
+    container.__yejianDetailCleanup = null;
+  }
+
+  container.innerHTML = `<div class="empty-state detail-loading-state"><div class="spinner"></div><p class="empty-desc detail-loading-desc">正在加载作品详情…</p></div>`;
 
   let detail;
   try {
@@ -319,15 +325,18 @@ export async function renderDetailView(container, actions, bookId) {
   const primaryReadText = (Number(book.current_page) > 0 && !isCompleted)
     ? `继续阅读（第 ${Number(book.current_page) + 1} 页）`
     : (isCompleted ? '重新阅读' : '开始阅读');
+  const sourceLabel = sourceId ? sourceId : '本地归档';
+  const hasTagStrip = isCompleted || isExplicitUnread || tags.length > 0;
+  const descText = typeof book.description === 'string' ? book.description.trim() : '';
 
   container.innerHTML = `
     <section class="detail-view">
       <div class="detail-backbar">
-        <button type="button" class="btn btn-ghost" data-action="back">
+        <button type="button" class="btn btn-ghost detail-back-btn" data-action="back">
           ${iconHtml('chevron-left', 'icon-sm')}<span>返回</span>
         </button>
         <div class="page-actions">
-          <button type="button" class="icon-btn" data-action="edit-meta" aria-label="编辑信息" title="编辑标题与分类">
+          <button type="button" class="icon-btn detail-edit-btn" data-action="edit-meta" aria-label="编辑信息" title="编辑标题与分类">
             ${iconHtml('edit')}
           </button>
         </div>
@@ -344,29 +353,61 @@ export async function renderDetailView(container, actions, bookId) {
               </div>
             </div>
             <div class="detail-cover-progress">
-              <div class="progress-track" style="max-width:none;"><div class="progress-fill" style="width:${pct}%"></div></div>
-              <div class="hero-progress-text" style="margin-top:6px;text-align:center;">
-                ${book.page_count ? `共 ${book.page_count} 页 · ${pct}%` : `${pct}%`}
+              <div class="progress-track detail-progress-track">
+                <div class="progress-fill ${isCompleted || pct >= 100 ? 'is-done' : ''}" style="width:${pct}%"></div>
+              </div>
+              <div class="hero-progress-text detail-progress-meta">
+                <span>${book.page_count ? `共 ${book.page_count} 页` : '阅读进度'}</span>
+                <span class="detail-progress-pct">${pct}%</span>
               </div>
             </div>
           </div>
 
           <div class="detail-meta-col">
             <h1 class="detail-title">${esc(book.title)}</h1>
-            <div class="detail-author">
-              ${esc(book.author || '未知作者')}
-              ${book.category ? ` · 分类：${esc(book.category)}` : ''}
-              ${sourceId ? ` · 来源：${esc(sourceId)}` : ' · 本地归档'}
+            <div class="detail-author">${esc(book.author || '未知作者')}</div>
+
+            <div class="detail-meta-pills">
+              ${book.category ? `
+                <span class="detail-meta-pill">
+                  ${iconHtml('folder', 'icon-sm')}
+                  <span>${esc(book.category)}</span>
+                </span>
+              ` : ''}
+              <span class="detail-meta-pill">
+                ${iconHtml(sourceId ? 'globe' : 'library', 'icon-sm')}
+                <span>${esc(sourceLabel)}</span>
+              </span>
+              ${book.last_read_at ? `
+                <span class="detail-meta-pill">
+                  ${iconHtml('updates', 'icon-sm')}
+                  <span>上次阅读 ${esc(formatRelativeTime(book.last_read_at))}</span>
+                </span>
+              ` : ''}
             </div>
 
-            <div class="detail-tags">
-              ${isCompleted ? '<span class="badge badge-green">已读完</span>' : ''}
-              ${isExplicitUnread ? '<span class="badge badge-amber">手动标未读</span>' : ''}
-              ${book.last_read_at ? `<span class="badge badge-neutral">上次阅读 ${esc(formatRelativeTime(book.last_read_at))}</span>` : ''}
-              ${tags.map((t) => `<span class="badge badge-neutral">${esc(t)}</span>`).join('')}
-            </div>
+            ${hasTagStrip ? `
+              <div class="detail-tags">
+                ${isCompleted ? '<span class="badge badge-green">已读完</span>' : ''}
+                ${isExplicitUnread ? '<span class="badge badge-amber">手动标未读</span>' : ''}
+                ${tags.map((t) => `<span class="badge badge-neutral">${esc(t)}</span>`).join('')}
+              </div>
+            ` : ''}
 
-            ${book.description ? `<p class="detail-desc">${esc(book.description)}</p>` : ''}
+            ${descText ? `
+              <div class="detail-desc-wrap" id="detail-desc-wrap">
+                <p class="detail-desc is-clamped" id="detail-desc-text">${esc(descText)}</p>
+                <button type="button"
+                        class="detail-desc-toggle"
+                        data-action="toggle-desc"
+                        aria-expanded="false"
+                        aria-controls="detail-desc-text"
+                        hidden>
+                  <span class="detail-desc-toggle-label">展开全部</span>
+                  ${iconHtml('chevron-down', 'icon-sm')}
+                </button>
+              </div>
+            ` : ''}
 
             <div class="detail-actions">
               <button type="button" class="btn btn-primary detail-read-cta" data-action="read-now">
@@ -393,40 +434,48 @@ export async function renderDetailView(container, actions, bookId) {
         <div id="detail-comicinfo-slot"></div>
 
         <div class="detail-section-title">
-          <span>章节与卷册（<span id="detail-chapter-count">${chapters.length}</span>）</span>
-          <div class="page-actions">
+          <span class="detail-section-heading">章节与卷册<span class="detail-section-count" id="detail-chapter-count">${chapters.length}</span></span>
+          <div class="page-actions detail-section-actions">
             <button type="button" class="btn btn-ghost btn-sm" data-action="mark-all-read">标已读</button>
             <button type="button" class="btn btn-ghost btn-sm" data-action="mark-all-unread">标未读</button>
           </div>
         </div>
 
         <div id="detail-scanlator-bar-slot"></div>
-        <div class="chapter-list" id="detail-chapter-list">
+        <div class="chapter-list" id="detail-chapter-list" role="list">
           ${chapters.map((ch, idx) => {
             const targetBookId = ch.book_id || book.id;
             const isRead = Boolean(ch.completed) && !ch.explicitly_unread;
             const isUnread = !isRead && !(Number(ch.current_page) > 0);
             const titleText = ch.title || (ch.chapter_number != null ? `第 ${ch.chapter_number} 话` : `章节 ${idx + 1}`);
+            const toggleLabel = isRead ? '标为未读' : '标为已读';
             return `
-              <div class="chapter-row ${isRead ? 'is-read' : ''} ${isUnread ? 'is-unread' : ''}">
-                <div class="chapter-main" data-chapter-read="${esc(targetBookId)}" data-chapter-page="${Number(ch.current_page) || 0}">
-                  <div class="chapter-title" title="${esc(titleText)}">${esc(titleText)}</div>
-                  <div class="chapter-sub">
-                    ${renderChapterStatus(ch)}
-                    ${ch.page_count ? `<span>${ch.page_count} 页</span>` : ''}
-                    ${ch.updated_at ? `<span>${esc(formatRelativeTime(ch.updated_at))}</span>` : ''}
+              <div class="chapter-row ${isRead ? 'is-read' : ''} ${isUnread ? 'is-unread' : ''}" role="listitem">
+                <div class="chapter-main"
+                     role="button"
+                     tabindex="0"
+                     data-chapter-read="${esc(targetBookId)}"
+                     data-chapter-page="${Number(ch.current_page) || 0}"
+                     aria-label="阅读 ${esc(titleText)}">
+                  <div class="chapter-copy">
+                    <div class="chapter-title" title="${esc(titleText)}">${esc(titleText)}</div>
+                    <div class="chapter-sub">
+                      ${renderChapterStatus(ch)}
+                      ${ch.page_count ? `<span class="chapter-meta-text">${ch.page_count} 页</span>` : ''}
+                      ${ch.updated_at ? `<span class="chapter-meta-text">${esc(formatRelativeTime(ch.updated_at))}</span>` : ''}
+                    </div>
                   </div>
+                  <span class="chapter-read-cue" aria-hidden="true">${iconHtml('chevron-right', 'icon-sm')}</span>
                 </div>
                 <div class="chapter-btns">
-                  <button type="button" class="btn btn-secondary btn-sm"
+                  <button type="button"
+                          class="chapter-toggle-btn ${isRead ? 'is-read' : ''}"
                           data-chapter-toggle-unread="${esc(targetBookId)}"
-                          data-next-unread="${isRead ? '1' : '0'}">
-                    ${isRead ? '标未读' : '标已读'}
-                  </button>
-                  <button type="button" class="btn btn-primary btn-sm"
-                          data-chapter-read="${esc(targetBookId)}"
-                          data-chapter-page="${Number(ch.current_page) || 0}">
-                    阅读
+                          data-next-unread="${isRead ? '1' : '0'}"
+                          aria-label="${toggleLabel}"
+                          aria-pressed="${isRead ? 'true' : 'false'}"
+                          title="${toggleLabel}">
+                    ${iconHtml(isRead ? 'check-circle' : 'check', 'icon-sm')}
                   </button>
                 </div>
               </div>
@@ -436,12 +485,12 @@ export async function renderDetailView(container, actions, bookId) {
 
         ${bookmarks.length ? `
           <div class="detail-section-title">
-            <span>书签与摘录（${bookmarks.length}）</span>
+            <span class="detail-section-heading">书签与摘录<span class="detail-section-count">${bookmarks.length}</span></span>
           </div>
-          <div>
+          <div class="detail-bookmark-list">
             ${bookmarks.map((bm) => `
               <div class="bookmark-row">
-                <div class="bookmark-body" data-bm-open="${Number(bm.page) || 0}">
+                <div class="bookmark-body" role="button" tabindex="0" data-bm-open="${Number(bm.page) || 0}">
                   <div class="bookmark-page">第 ${(Number(bm.page) || 0) + 1} 页</div>
                   ${bm.note || bm.excerpt ? `<div class="bookmark-note">${esc(bm.note || bm.excerpt)}</div>` : ''}
                 </div>
@@ -455,6 +504,48 @@ export async function renderDetailView(container, actions, bookId) {
       </div>
     </section>
   `;
+
+  // 简介 3 行折叠溢出检测：短简介绝不显示折叠按钮，长简介优雅切换展开/收起
+  const descWrap = container.querySelector('#detail-desc-wrap');
+  const descEl = container.querySelector('#detail-desc-text');
+  const descToggleBtn = container.querySelector('[data-action="toggle-desc"]');
+  let descResizeObserver = null;
+  let descRafId = 0;
+
+  const syncDescOverflow = () => {
+    if (!descWrap || !descEl || !descToggleBtn || !descEl.isConnected) return;
+    const isExpanded = descWrap.classList.contains('is-expanded');
+    if (isExpanded) {
+      descToggleBtn.hidden = false;
+      descWrap.classList.add('has-overflow');
+      return;
+    }
+    const overflows = descEl.scrollHeight > descEl.clientHeight + 2;
+    descToggleBtn.hidden = !overflows;
+    descWrap.classList.toggle('has-overflow', overflows);
+  };
+
+  if (descWrap && descEl && descToggleBtn) {
+    if (typeof requestAnimationFrame === 'function') {
+      descRafId = requestAnimationFrame(() => syncDescOverflow());
+    } else {
+      syncDescOverflow();
+    }
+    if (typeof ResizeObserver === 'function') {
+      descResizeObserver = new ResizeObserver(() => syncDescOverflow());
+      descResizeObserver.observe(descEl);
+    }
+    container.__yejianDetailCleanup = () => {
+      if (descRafId && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(descRafId);
+        descRafId = 0;
+      }
+      if (descResizeObserver) {
+        descResizeObserver.disconnect();
+        descResizeObserver = null;
+      }
+    };
+  }
 
   if (typeof container.__yejianArchiveCleanup === 'function') {
     container.__yejianArchiveCleanup();
@@ -515,12 +606,14 @@ export async function renderDetailView(container, actions, bookId) {
         <div class="detail-overflow-menu" role="menu">
           ${items.map((it) => `
             <button type="button" class="detail-overflow-item${it.cls ? ` ${it.cls}` : ''}" role="menuitem" data-overflow-act="${it.act}">
-              ${iconHtml(it.icon, 'icon-sm')}<span>${esc(it.label)}</span>
+              <span class="detail-overflow-icon" aria-hidden="true">${iconHtml(it.icon, 'icon-sm')}</span>
+              <span>${esc(it.label)}</span>
             </button>
           `).join('')}
           <div class="detail-overflow-divider" aria-hidden="true"></div>
           <button type="button" class="detail-overflow-item is-danger" role="menuitem" data-overflow-act="soft-delete">
-            ${iconHtml('trash', 'icon-sm')}<span>移入回收站</span>
+            <span class="detail-overflow-icon" aria-hidden="true">${iconHtml('trash', 'icon-sm')}</span>
+            <span>移入回收站</span>
           </button>
         </div>
       `,
@@ -594,6 +687,16 @@ export async function renderDetailView(container, actions, bookId) {
     const act = actionEl.getAttribute('data-action');
     if (act === 'back') {
       navigate(store.previousRoute || 'library');
+    } else if (act === 'toggle-desc') {
+      if (descWrap && descEl && descToggleBtn) {
+        const nextExpanded = !descWrap.classList.contains('is-expanded');
+        descWrap.classList.toggle('is-expanded', nextExpanded);
+        descEl.classList.toggle('is-clamped', !nextExpanded);
+        descToggleBtn.setAttribute('aria-expanded', nextExpanded ? 'true' : 'false');
+        const labelSpan = descToggleBtn.querySelector('.detail-desc-toggle-label');
+        if (labelSpan) labelSpan.textContent = nextExpanded ? '收起简介' : '展开全部';
+        haptic('selection');
+      }
     } else if (act === 'read-now') {
       actions.openReader({
         bookId: book.id,
@@ -609,7 +712,8 @@ export async function renderDetailView(container, actions, bookId) {
         springTo(1, 1, { stiffness: 260, damping: 11, velocity: 5.5 }, (v) => {
           favBtn.style.transform = `scale(${v})`;
         });
-        burstParticles(favBtn, { count: 10, shape: 'dot', spread: 34, duration: 560 });
+        const favColors = isMilkFrogSkin() ? ['#FFCA41', '#80AF5F', '#F76051', '#FFF0BE'] : undefined;
+        burstParticles(favBtn, { count: 10, shape: 'dot', spread: 34, duration: 560, ...(favColors ? { colors: favColors } : {}) });
         // v8.0：收藏心形爆破是明确的成功级情感节点，medium 才配得上粒子绽放
         haptic('medium');
       } else {
@@ -686,6 +790,14 @@ export async function renderDetailView(container, actions, bookId) {
     }
   };
 
+  container.onkeydown = (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const interactive = e.target.closest('.chapter-main[data-chapter-read], .bookmark-body[data-bm-open]');
+    if (!interactive) return;
+    e.preventDefault();
+    interactive.click();
+  };
+
   // v8.0 · P0-3：详情页氛围漫射统一走 ambient.js 取色管线（亮度感知衰减）。
   // 取代旧的 32x32 手工采样与整图 blur 漫射层——白封面/黑白封面在 OLED 下
   // 强烈衰减成克制的暖纸金微光，绝不把卡片上 2/3 洗成灰雾。
@@ -748,7 +860,7 @@ export async function renderDetailView(container, actions, bookId) {
             `).join('')}
           </dl>
         ` : ''}
-        ${info.summary && !book.description ? `<p class="detail-desc" style="margin:0;font-size:13px;">${esc(info.summary)}</p>` : ''}
+        ${info.summary && !book.description ? `<p class="detail-desc comicinfo-summary">${esc(info.summary)}</p>` : ''}
         ${ciTags.length ? `<div class="chip-row">${ciTags.map((t) => `<span class="badge badge-neutral">${esc(t)}</span>`).join('')}</div>` : ''}
         ${tocList.length ? `
           <div>
@@ -817,14 +929,14 @@ export async function renderDetailView(container, actions, bookId) {
     if (barSlot) {
       barSlot.innerHTML = `
         <div class="scanlator-filter-bar">
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <span class="text-muted">汉化组筛选：</span>
-            <select id="detail-scanlator-select" class="select" style="min-height:32px;padding:4px 10px;width:auto;">
+          <div class="scanlator-filter-group">
+            <label class="text-muted scanlator-filter-label" for="detail-scanlator-select">汉化组筛选</label>
+            <select id="detail-scanlator-select" class="select scanlator-select">
               <option value="">全部汉化组（${scanlators.length}）</option>
               ${scanlators.map((s) => `<option value="${esc(s)}" ${pref.preferred === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}
             </select>
           </div>
-          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+          <label class="scanlator-dup-toggle">
             <input type="checkbox" id="detail-skip-dup-chk" ${pref.skipDuplicates ? 'checked' : ''} />
             <span>自动跳过同话重复章</span>
           </label>

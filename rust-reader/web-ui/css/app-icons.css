@@ -1,0 +1,99 @@
+/* Adaptive / iOS masks are added by the OS. Apply rounded preview mask in Web UI. */
+.cover-icon {
+  display: block;
+  aspect-ratio: 1;
+  border-radius: 22.4%;
+  outline: 1px solid var(--border-hairline);
+  outline-offset: -1px;
+  box-shadow: var(--shadow-xs);
+}
+.brand-mark.cover-icon,
+.brand-mark > img.cover-icon { width: 36px; height: 36px; }
+.settings-row.icon-settings {
+  width: 100%;
+  flex-wrap: nowrap;
+  text-align: left;
+  gap: var(--sp-3);
+  cursor: pointer;
+}
+.icon-settings .settings-row-sub { display: block; }
+.icon-settings .icon-count, .icon-settings > .icon {
+  color: var(--ink-2);
+  font-size: var(--text-footnote);
+}
+.cover-picker .modal-body { overscroll-behavior: contain; padding: 0 24px 20px; }
+.cover-feature {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-5);
+  padding: 20px 14px;
+  margin-bottom: var(--sp-3);
+  border-bottom: 1px solid var(--sep);
+}
+.cover-feature .cover-icon { width: 108px; height: 108px; box-shadow: var(--shadow-cover); }
+.cover-feature strong { font-size: var(--text-title-2); letter-spacing: var(--track-title); }
+.cover-hint { margin-top: 5px; color: var(--ink-2); font-size: var(--text-footnote); }
+.cover-options {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+.cover-choice {
+  display: flex;
+  position: relative;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 4px 6px;
+  font-size: var(--text-footnote);
+  color: var(--ink-2);
+}
+.cover-choice input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  z-index: 1;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.cover-art { width: min(74px, 100%); position: relative; }
+.cover-choice .cover-icon { width: 100%; }
+.cover-tick {
+  display: none;
+  place-items: center;
+  position: absolute;
+  bottom: -5px;
+  right: -5px;
+  border: 2px solid var(--bg-elevated);
+  border-radius: 50%;
+  width: 23px;
+  height: 23px;
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+.cover-tick .icon { width: 14px; height: 14px; }
+.cover-tick .icon svg { stroke-width: 3; }
+.cover-choice input:checked + .cover-art .cover-tick { display: grid; }
+.cover-choice input:checked + .cover-art .cover-icon { outline: 2px solid var(--accent); outline-offset: 2px; }
+.cover-choice input:checked ~ span:last-child { color: var(--accent-text); font-weight: 700; }
+.cover-choice input:focus-visible ~ span:last-child { text-decoration: underline; text-underline-offset: 3px; }
+.cover-picker .modal-footer { justify-content: space-between; }
+.cover-picker .btn:disabled { opacity: .48; cursor: default; }
+@media (max-width: 490px) {
+  .cover-picker .modal-body { padding-inline: 14px; }
+  .cover-feature { padding: 16px 6px; gap: 14px; }
+  .cover-feature .cover-icon { width: 84px; height: 84px; }
+  .cover-picker .modal-footer { padding-inline: 12px; }
+  .cover-picker .btn { padding-inline: 12px; }
+}
+@media (max-width: 360px) {
+  .cover-options { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-height: 740px) {
+  .cover-feature { padding-block: 12px; }
+  .cover-feature .cover-icon { width: 64px; height: 64px; }
+  .cover-art { width: min(56px, 100%); }
+}

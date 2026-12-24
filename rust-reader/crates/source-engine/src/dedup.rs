@@ -5,7 +5,17 @@
 //! the same work can be grouped, deduplicated, and ranked by cross-source
 //! coverage.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+mod group;
+mod rank;
+mod site;
+
+#[cfg(test)]
+mod regression;
+
+pub use group::group_and_rank_global_search;
+pub use site::site_key;
+
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +32,10 @@ pub struct DedupRankContext {
     pub source_telemetry: BTreeMap<String, SourceTelemetry>,
     /// User-pinned priority overrides (`+30` preferred, `-25` demoted).
     pub source_priorities: BTreeMap<String, i32>,
+    /// Source ID -> opaque catalogue key returned by site_key.
+    pub source_sites: HashMap<String, String>,
+    /// Per-adapter sample, never work-specific chapter or freshness data.
+    pub probe_results: HashMap<String, serde_json::Value>,
 }
 
 /// A single source entry belonging to a deduplicated manga group.
@@ -34,13 +48,19 @@ pub struct DedupMangaItem {
     pub title: String,
     pub cover_url: Option<String>,
     pub url: Option<String>,
-    /// Composite quality/availability score (`0..=100`).
+    #[serde(default)]
+    pub site_key: String,
+    #[serde(default)]
+    pub probe_status: String,
+    #[serde(default)]
+    pub authors: Vec<String>,
+    /// Composite quality/availability score (0..=100).
     #[serde(default)]
     pub score: i32,
     /// `true` for the auto-selected best source (`items[0]`).
     #[serde(default)]
     pub is_recommended: bool,
-    /// Human-readable ranking reasons (e.g. `["状态正常", "延迟 180ms", "含封面"]`).
+    /// Human-readable measurements with their provenance.
     #[serde(default)]
     pub reasons: Vec<String>,
     #[serde(default = "default_healthy")]
@@ -61,6 +81,9 @@ pub struct DedupMangaGroup {
     pub normalized_title: String,
     pub canonical_title: String,
     pub cover_url: Option<String>,
+    /// Distinct sites. source_count remains the number of adapters.
+    #[serde(default)]
+    pub site_count: usize,
     pub source_count: usize,
     pub is_duplicate: bool,
     /// Auto-selected best source ID (`items[0].source_id`).
@@ -355,307 +378,12 @@ pub fn group_global_search_duplicates(
     group_and_rank_global_search(results, &DedupRankContext::default())
 }
 
-fn score_source_item(
-    source_res: &GlobalSearchSourceResult,
-    entry: &crate::unified::UnifiedManga,
-    has_cover: bool,
-    ctx: &DedupRankContext,
-) -> (i32, i32, i32, Vec<String>, SourceHealthState, Option<u64>, Option<String>) {
-    let sid = &source_res.source_id;
-    let health = ctx
-        .source_health
-        .get(sid)
-        .copied()
-        .unwrap_or_else(|| {
-            source_res
-                .error
-                .as_ref()
-                .map(|d| d.to_health_state())
-                .unwrap_or(SourceHealthState::Healthy)
-        });
-    let telem = ctx.source_telemetry.get(sid);
-    let latency_ms = telem
-        .and_then(|t| t.avg_latency_ms)
-        .or_else(|| (source_res.elapsed_ms > 0).then_some(source_res.elapsed_ms));
-    let route_used = telem.and_then(|t| t.last_route_used.clone());
-    let strategy = ctx.strategy.as_str();
-
-    let mut score: i32 = 50;
-    let mut reasons: Vec<String> = Vec::new();
-    let user_boost = ctx.source_priorities.get(sid).copied().unwrap_or(0);
-
-    // 1. User explicit priority pin
-    if user_boost != 0 {
-        score += user_boost;
-        if user_boost > 0 {
-            reasons.push("首选置顶".into());
-        } else {
-            reasons.push("已降权".into());
-        }
-    }
-
-    // 2. Source health state
-    match health {
-        SourceHealthState::Healthy => {
-            score += 22;
-            reasons.push("状态正常".into());
-        }
-        SourceHealthState::Degraded => {
-            score += 4;
-            reasons.push("轻度波动".into());
-        }
-        SourceHealthState::ChallengeRequired => {
-            score -= 18;
-            reasons.push("需过盾".into());
-        }
-        SourceHealthState::AuthRequired => {
-            score -= 22;
-            reasons.push("需登录".into());
-        }
-        SourceHealthState::Offline | SourceHealthState::Broken => {
-            score -= 38;
-            reasons.push("源异常".into());
-        }
-    }
-
-    // 3. Latency score (weighted heavier in `speed` mode)
-    if let Some(ms) = latency_ms {
-        let speed_bonus = if ms <= 350 {
-            16
-        } else if ms <= 800 {
-            11
-        } else if ms <= 1_800 {
-            5
-        } else if ms <= 3_500 {
-            0
-        } else {
-            -8
-        };
-        let weighted = if strategy == "speed" {
-            (speed_bonus * 3) / 2
-        } else {
-            speed_bonus
-        };
-        score += weighted;
-        if ms <= 800 {
-            reasons.push(format!("{ms}ms"));
-        } else {
-            reasons.push(format!("较慢 {}ms", ms));
-        }
-    }
-
-    // 4. Historical success rate
-    if let Some(t) = telem
-        && let Some(rate) = t.success_rate()
-        && t.total_requests >= 2
-    {
-        let pct = (rate * 100.0).round() as i32;
-        if pct >= 95 {
-            score += 10;
-            reasons.push(format!("稳定 {pct}%"));
-        } else if pct >= 80 {
-            score += 4;
-        } else if pct < 60 {
-            score -= 12;
-            reasons.push(format!("成功率低 {pct}%"));
-        }
-    }
-
-    // 5. Ecosystem & metadata completeness
-    match source_res.ecosystem {
-        SourceEcosystem::OpdsServer => {
-            let bonus = if strategy == "self_hosted" { 24 } else { 10 };
-            score += bonus;
-            reasons.push("自建直连".into());
-        }
-        SourceEcosystem::SuwayomiMihon => {
-            score += if strategy == "self_hosted" { 10 } else { 4 };
-        }
-        SourceEcosystem::AidokuWasm => {
-            score += 3;
-        }
-        SourceEcosystem::JsExtension => {}
-    }
-
-    let meta_bonus = if strategy == "quality" { 2 } else { 1 };
-    if has_cover {
-        score += 6 * meta_bonus;
-        if reasons.len() < 4 {
-            reasons.push("含封面".into());
-        }
-    }
-    if !entry.authors.is_empty() || entry.description.as_deref().is_some_and(|d| !d.trim().is_empty()) {
-        score += 4 * meta_bonus;
-    }
-
-    let raw_score = score;
-    let clamped = score.clamp(0, 100);
-    reasons.truncate(4);
-    (clamped, raw_score, user_boost, reasons, health, latency_ms, route_used)
-}
-
-/// Aggregates and auto-ranks global search results across all 4 ecosystems,
-/// sorting every group's `items` best-first so `items[0]` is always the
-/// recommended optimal source and `items[1..]` are ready for automatic failover.
-pub fn group_and_rank_global_search(
-    results: &[GlobalSearchSourceResult],
-    ctx: &DedupRankContext,
-) -> Vec<DedupMangaGroup> {
-    struct RankedEntry {
-        raw_score: i32,
-        user_boost: i32,
-        item: DedupMangaItem,
-    }
-    struct Accumulator {
-        normalized_title: String,
-        canonical_title: String,
-        canonical_has_brackets: bool,
-        cover_url: Option<String>,
-        source_ids: HashSet<String>,
-        seen_source_keys: HashSet<(String, String)>,
-        items: Vec<RankedEntry>,
-        first_seen_order: usize,
-    }
-
-    let mut groups: HashMap<String, Accumulator> = HashMap::new();
-    let mut order_counter: usize = 0;
-
-    for source_res in results {
-        for entry in &source_res.entries {
-            let normalized = normalize_manga_title(&entry.title);
-            if normalized.is_empty() {
-                continue;
-            }
-
-            let trimmed_title = entry.title.trim().to_string();
-            let title_has_brackets = has_bracket_annotation(&trimmed_title);
-            let clean_cover = entry
-                .cover_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-
-            let acc = groups.entry(normalized.clone()).or_insert_with(|| {
-                let idx = order_counter;
-                order_counter += 1;
-                Accumulator {
-                    normalized_title: normalized,
-                    canonical_title: trimmed_title.clone(),
-                    canonical_has_brackets: title_has_brackets,
-                    cover_url: clean_cover.clone(),
-                    source_ids: HashSet::new(),
-                    seen_source_keys: HashSet::new(),
-                    items: Vec::new(),
-                    first_seen_order: idx,
-                }
-            });
-
-            if acc.canonical_has_brackets && !title_has_brackets && !trimmed_title.is_empty() {
-                acc.canonical_title = trimmed_title.clone();
-                acc.canonical_has_brackets = false;
-            }
-            if acc.cover_url.is_none() && clean_cover.is_some() {
-                acc.cover_url = clean_cover.clone();
-            }
-
-            let dedup_key = (source_res.source_id.clone(), entry.key.clone());
-            if acc.seen_source_keys.insert(dedup_key) {
-                acc.source_ids.insert(source_res.source_id.clone());
-                let (score, raw_score, user_boost, reasons, health, avg_latency_ms, route_used) =
-                    score_source_item(source_res, entry, clean_cover.is_some(), ctx);
-                acc.items.push(RankedEntry {
-                    raw_score,
-                    user_boost,
-                    item: DedupMangaItem {
-                        source_id: source_res.source_id.clone(),
-                        source_name: source_res.source_name.clone(),
-                        ecosystem: source_res.ecosystem,
-                        key: entry.key.clone(),
-                        title: entry.title.clone(),
-                        cover_url: clean_cover,
-                        url: entry.url.clone(),
-                        score,
-                        is_recommended: false,
-                        reasons,
-                        health,
-                        avg_latency_ms,
-                        route_used,
-                    },
-                });
-            }
-        }
-    }
-
-    let mut out: Vec<(usize, DedupMangaGroup)> = groups
-        .into_values()
-        .map(|mut acc| {
-            // Sort items descending by explicit user pin, unclamped raw score,
-            // lower latency, and cover presence (prevents 100-score ceiling tie bugs).
-            acc.items.sort_by(|a, b| {
-                b.user_boost
-                    .cmp(&a.user_boost)
-                    .then_with(|| b.raw_score.cmp(&a.raw_score))
-                    .then_with(|| {
-                        a.item
-                            .avg_latency_ms
-                            .unwrap_or(u64::MAX)
-                            .cmp(&b.item.avg_latency_ms.unwrap_or(u64::MAX))
-                    })
-                    .then_with(|| b.item.cover_url.is_some().cmp(&a.item.cover_url.is_some()))
-            });
-
-            let mut sorted_items: Vec<DedupMangaItem> =
-                acc.items.into_iter().map(|r| r.item).collect();
-
-            let mut best_source_id = String::new();
-            let mut best_source_name = String::new();
-            let mut best_score = 0;
-            let mut best_reasons = Vec::new();
-            if let Some(first) = sorted_items.first_mut() {
-                first.is_recommended = true;
-                best_source_id = first.source_id.clone();
-                best_source_name = first.source_name.clone();
-                best_score = first.score;
-                best_reasons = first.reasons.clone();
-                if first.cover_url.is_some() {
-                    acc.cover_url = first.cover_url.clone();
-                }
-            }
-
-            let source_count = acc.source_ids.len();
-            let group = DedupMangaGroup {
-                normalized_title: acc.normalized_title,
-                canonical_title: acc.canonical_title,
-                cover_url: acc.cover_url,
-                source_count,
-                is_duplicate: source_count >= 2,
-                best_source_id,
-                best_source_name,
-                best_score,
-                best_reasons,
-                items: sorted_items,
-            };
-            (acc.first_seen_order, group)
-        })
-        .collect();
-
-    out.sort_by(|(order_a, a), (order_b, b)| {
-        b.source_count
-            .cmp(&a.source_count)
-            .then_with(|| b.best_score.cmp(&a.best_score))
-            .then_with(|| order_a.cmp(order_b))
-    });
-
-    out.into_iter().map(|(_, g)| g).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::unified::UnifiedManga;
 
-    fn make_manga(source_id: &str, key: &str, title: &str, cover: Option<&str>) -> UnifiedManga {
+    pub(super) fn make_manga(source_id: &str, key: &str, title: &str, cover: Option<&str>) -> UnifiedManga {
         UnifiedManga {
             source_id: source_id.to_string(),
             key: key.to_string(),
@@ -671,7 +399,7 @@ mod tests {
         }
     }
 
-    fn make_source_result(
+    pub(super) fn make_source_result(
         source_id: &str,
         source_name: &str,
         ecosystem: SourceEcosystem,

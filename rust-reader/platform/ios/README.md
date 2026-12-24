@@ -35,18 +35,19 @@ bash tools/build-rust-ios.sh --sim
 
 ## 图标
 
-`Yejian/Assets.xcassets/AppIcon.appiconset` 已随工程提供：18 个 PNG 槽位（iPhone 20/29/40/60pt 的 @2x、@3x，iPad 20/29/40/76pt 的 @1x、@2x 加 83.5pt @2x，以及 App Store 用的 1024pt），全部是不透明 24bpp PNG。App Store 校验不接受带 alpha 通道的图标，圆角也由系统裁切，所以图里不带圆角、不带透明。
+打开「设置 → 外观与护眼主题 → 应用图标」，点选书封预览，再点「使用此图标」提交。直接关闭会放弃预览。「恢复默认」选中小宇宙，还需点「使用此图标」确认。
 
-图案和 Android 图标是同一套矢量：墨色纸面 `#14161C`、米色双页 `#F4EBD8` / `#EADFC5`、书脊 `#C7B998`、40% 墨色文字线 `#668E8474`、金色书签 `#D9A93C`；几何逐点取自 `platform/android/app/src/main/res/mipmap-anydpi/ic_launcher.xml` 的 108×108 视口，只在 iOS 上把整本书居中收到图标宽度约 58%（iOS 的图标没有自适应图标那套 72dp 安全区）。
+- 主图标为 `AppIcon`（小宇宙，`Cosmos`）。`web-ui/icons/catalog.mjs` 中的其余 11 个键与 Xcode Debug 和 Release 的 `ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES` 一致。由 Xcode 合并图标声明，勿手写 `CFBundleAlternateIcons`。
+- 主屏幕以 UIKit 返回的图标名为准，恢复默认时传 `nil`。不支持替代图标的设备仅可预览。浏览器用同源本地存储保存选择，换端口不共享。夜读只切换应用内和浏览器的深色图稿。
+- `Yejian/Assets.xcassets` 每款含 18 个不透明 RGB PNG，覆盖 iPhone、iPad 与 1024 px 营销图。圆角由系统裁切。普通构建直接使用这些资源。
 
-重新生成（Windows PowerShell，或装了 `pwsh` 的 macOS；只用 System.Drawing/GDI+，不需要 ImageMagick）：
+修改 `rust-reader/web-ui/icons/` 的 SVG 后，从工程根目录重新生成 PNG。生成器需要 Node.js 与可解析的 `sharp`，应用运行和 Xcode 构建无需安装它们。
 
 ```powershell
-cd rust-reader/platform/ios
-pwsh -File tools/generate-appicon.ps1 -Preview   # -Preview 另存 .tools/ios-appicon-preview.png
+pwsh -File rust-reader/platform/ios/tools/generate-appicon.ps1 -Preview
 ```
 
-`Info.plist` 里写了 `CFBundleIconName = AppIcon`，两套 target 配置都有 `ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon`，`Assets.xcassets` 已放进 `PBXResourcesBuildPhase`，Xcode 会把它编成 `Assets.car`。改设计只改 `platform/ios/tools/generate-appicon.ps1` 里的几何（和 Android 矢量保持同步）再重跑。
+使用 `-OutDir` 可指定主图标集目录，替代图标集写到同级目录。`-Preview` 另存 `.tools/ios-appicon-preview.png`。发布前需在 iPad 确认切换、系统提示与恢复默认。
 
 ## 链接的系统框架
 

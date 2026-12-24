@@ -67,7 +67,7 @@ export class ApiError extends Error {
   }
 }
 
-async function request(method, path, { body, headers = {}, rawBody = null, silent = false, signal } = {}) {
+async function request(method, path, { body, headers = {}, rawBody = null, silent = false, signal, redirect } = {}) {
   const reqHeaders = { ...headers };
   if (authToken) {
     reqHeaders['X-Yejian-Token'] = authToken;
@@ -87,11 +87,12 @@ async function request(method, path, { body, headers = {}, rawBody = null, silen
       headers: reqHeaders,
       body: fetchBody,
       credentials: 'same-origin',
+      redirect,
       signal,
     });
   } catch (err) {
     if (err.name === 'AbortError') throw err;
-    const msg = '无法连接本地页间服务，请检查服务是否运行';
+    const msg = '无法连接 Sumi 本地服务，请检查服务是否运行';
     if (!silent && errorNotifier) errorNotifier(msg, 'error');
     throw new ApiError(msg, 0, 'network_error');
   }
@@ -162,6 +163,44 @@ export const api = {
       rawBody: file,
       headers: { 'Content-Type': 'application/octet-stream' },
       ...opts,
+    });
+  },
+  previewMigrationFile(file, opts) {
+    return request('POST', '/api/migration/preview', {
+      silent: true, ...opts, rawBody: file, redirect: 'error',
+      headers: { 'Content-Type': 'application/octet-stream' },
+    });
+  },
+  forecastMigration(ids, opts) {
+    return request('POST', '/api/migration/forecast', { silent: true, ...opts, body: { ids }, redirect: 'error' });
+  },
+  commitMigration(ids, opts) {
+    return request('POST', '/api/migration/commit', { silent: true, ...opts, body: { ids }, redirect: 'error' });
+  },
+  migrationCoverUrl(id, sourceId) {
+    // Images use the local WebView's same-origin cookie. Only the source ID is accepted.
+    return `/api/migration/library/${enc(id)}/cover?source_id=${enc(sourceId)}`;
+  },
+  getOriginPreferences(opts) {
+    return request('GET', '/api/migration/source-preferences', { silent: true, ...opts, redirect: 'error' });
+  },
+  setOriginPreference({ format, source_id }, target, opts) {
+    return request('PUT', '/api/migration/source-preferences', {
+      silent: true, ...opts, body: { format, source_id, target }, redirect: 'error',
+    });
+  },
+  getMigrationOverview(opts) {
+    return request('GET', '/api/migration/overview', { silent: true, ...opts, redirect: 'error' });
+  },
+  getMigrationLibrary(opts) {
+    return request('GET', '/api/migration/library', { silent: true, ...opts, redirect: 'error' });
+  },
+  getMigrationWork(id, opts) {
+    return request('GET', `/api/migration/library/${enc(id)}`, { silent: true, ...opts, redirect: 'error' });
+  },
+  saveMigrationProgress(id, { chapter, source_id, manga_key, keep_position }, opts) {
+    return request('POST', `/api/migration/library/${enc(id)}/progress`, {
+      silent: true, ...opts, body: { chapter, source_id, manga_key, keep_position }, redirect: 'error',
     });
   },
   getBookDetail(id, opts) {
@@ -246,6 +285,9 @@ export const api = {
   getSources(opts) {
     return request('GET', '/api/sources', opts);
   },
+  getBatchPreviewSources(opts) {
+    return request('GET', '/api/sources?batch_preview=1', { ...opts, silent: true, redirect: 'error' });
+  },
   toggleSource(id, enabled, opts) {
     return request('PATCH', `/api/sources/${enc(id)}`, { body: { enabled }, ...opts });
   },
@@ -254,6 +296,12 @@ export const api = {
   },
   addAidokuRepo(url, name = '', opts) {
     return request('POST', '/api/sources/aidoku/repos', { body: { url, name: name || undefined }, ...opts });
+  },
+  deleteAidokuRepo(url, opts) {
+    return request('DELETE', `/api/sources/aidoku/repos?url=${enc(url)}`, opts);
+  },
+  fetchAidokuRepoEntries(url, opts) {
+    return request('GET', `/api/sources/aidoku/repos/entries?url=${enc(url)}`, opts);
   },
   installAidokuSource(payloadOrFile, opts) {
     if (typeof Blob !== 'undefined' && payloadOrFile instanceof Blob) {
@@ -286,6 +334,12 @@ export const api = {
   addJsRepo(url, opts) {
     return request('POST', '/api/sources/js/repos', { body: { url }, ...opts });
   },
+  deleteJsRepo(url, opts) {
+    return request('DELETE', `/api/sources/js/repos?url=${enc(url)}`, opts);
+  },
+  fetchJsRepoEntries(url, opts) {
+    return request('GET', `/api/sources/js/repos/entries?url=${enc(url)}`, opts);
+  },
   getSourceListings(id, opts) {
     return request('GET', `/api/sources/${enc(id)}/listings`, { silent: true, ...opts });
   },
@@ -294,6 +348,11 @@ export const api = {
   },
   browseSource(id, payload, opts) {
     return request('POST', `/api/sources/${enc(id)}/browse`, { body: payload, ...opts });
+  },
+  browseBatchPreviewSource(id, query, guard, opts) {
+    return request('POST', `/api/sources/${enc(id)}/batch-preview`, {
+      ...opts, body: { query, guard }, silent: true, redirect: 'error',
+    });
   },
   globalSearch({ generation, query, source_ids = null }, opts) {
     const body = { generation, query };
@@ -502,7 +561,42 @@ export const api = {
   clearNetworkCache(payload = { scope: 'all' }, opts) {
     return request('POST', '/api/sources/network/clear-cache', { body: payload, silent: true, ...opts });
   },
+  setAutoCheck(enabled) {
+    return request('PUT', '/api/sources/network/auto-check', { silent: true, body: { enabled } });
+  },
   benchmarkSources(opts) {
     return request('POST', '/api/sources/network/benchmark', { silent: true, ...opts });
+  },
+
+  // ── 10. Sumi 在线书架、章节进度与在线阅读历史 ──
+  listOnlineWorks({ inLibrary = false, history = false, q = '', category = '' } = {}, opts) {
+    const params = new URLSearchParams();
+    if (inLibrary) params.set('in_library', '1');
+    if (history) params.set('history', '1');
+    if (q) params.set('q', q);
+    if (category) params.set('category', category);
+    const qs = params.toString();
+    return request('GET', `/api/online/works${qs ? `?${qs}` : ''}`, { silent: true, ...opts });
+  },
+  getOnlineWorkState(sourceId, mangaKey, opts) {
+    const params = new URLSearchParams({ source_id: sourceId, manga_key: mangaKey });
+    return request('GET', `/api/online/works/state?${params.toString()}`, { silent: true, ...opts });
+  },
+  upsertOnlineWork(payload, opts) {
+    return request('POST', '/api/online/works', { body: payload, ...opts });
+  },
+  saveOnlineProgress(payload, opts) {
+    return request('PUT', '/api/online/works/progress', { body: payload, silent: true, ...opts });
+  },
+  markOnlineChapters(payload, opts) {
+    return request('PATCH', '/api/online/works/chapters', { body: payload, ...opts });
+  },
+  removeOnlineWork(sourceId, mangaKey, { keepHistory = true } = {}, opts) {
+    const params = new URLSearchParams({
+      source_id: sourceId,
+      manga_key: mangaKey,
+      keep_history: keepHistory ? '1' : '0',
+    });
+    return request('DELETE', `/api/online/works?${params.toString()}`, opts);
   },
 };

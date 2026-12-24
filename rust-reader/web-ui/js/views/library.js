@@ -1,14 +1,9 @@
-/* ==========================================================================
-   页间 v6 · 书库视图（Apple Books 级静谧陈列，彻底零物理书脊）
-   - 继续阅读 Hero 卡（仅存在已读记录时展示）
-   - 网格 / 列表切换、分类胶囊、本地搜索（IME 防护）、排序
-   - 一键导入 / 拖拽导入 CBZ/CBR/CBT/ZIP
-   - 批量选择：移动分类 / 标已读 / 软删
-   - 回收站抽屉：一键恢复 / 彻底删除
-   - 空书库 Apple Books 风格新手引导
-   ========================================================================== */
+// Sumi 书库与首页共用同一份阅读记录、导入流程和私密书房过滤。
 
 import { api } from '../api.js';
+import { sse } from '../sse.js';
+import { openMigrationImport, openMigrationLibrary, openMigrationWork, progressText, resumeMigrationWork } from './migration.js';
+import { loadLibraryShelves, watchLibraryRefresh } from './library-data.js';
 import { bridge } from '../bridge.js';
 import { iconHtml } from '../icons.js';
 import {
@@ -20,8 +15,6 @@ import {
   closeModal,
   showToast,
   esc,
-  bookProgressPercent,
-  formatRelativeTime,
 } from '../state.js';
 import {
   getSeriesGroupingEnabled,
@@ -55,8 +48,22 @@ import {
   staggerIn,
   enhanceSegmented,
 } from '../motion.js';
-import { extractCoverAmbient, applyAmbientGlow } from '../ambient.js';
+import {
+  isBookReading, isBookCompleted, shelfPercent, pickResumeBooks,
+  renderHomeShelf, displayBookTitle,
+} from './library-resume.js?sumi=3';
 import { hydrateCoverFitAdaptive } from '../cover-fit.js';
+import { frogInteractiveArt, bindFrogInteractions, shelfPeekerHtml, bindShelfPeeker } from '../mugi.js';
+import { isMilkFrogSkin } from '../state.js';
+import { libraryHeader, bindLibraryHeader } from './library-controls.js?sumi=3';
+import {
+  isOnlineShelfBook,
+  mergeUnifiedShelfBooks,
+  resumeOnlineWork,
+  openOnlineWorkMenuModal,
+} from './online-shelf.js';
+
+export { refreshLibraryData } from './library-data.js';
 
 /* ── v7.5 · U8 心形迸发：弹簧跳动 + 粒子 + 中触觉（取消收藏仅回落变色 + 轻触觉） ── */
 export function playHeartBurst(btn) {
@@ -66,212 +73,81 @@ export function playHeartBurst(btn) {
     iconWrap.classList.remove('heart-pop');
     void iconWrap.offsetWidth;
     iconWrap.classList.add('heart-pop');
-    burstParticles(btn, { count: 10, shape: 'dot', spread: 34, duration: 560 });
+    const colors = isMilkFrogSkin() ? ['#FFCA41', '#80AF5F', '#F76051', '#FFF0BE'] : undefined;
+    burstParticles(btn, { count: 10, shape: 'dot', spread: 34, duration: 560, ...(colors ? { colors } : {}) });
   }
   // v8.0：收藏爆破是情感高峰节点，medium 级才配得上粒子绽放
   haptic('medium');
 }
 
-/* ── v7.5 · U7 封面主色提取（32×32 canvas 缩小采样 + URL 级缓存 + 失败静默） ── */
-const coverAccentCache = new Map();
-const coverAccentPending = new Set();
-
-function extractCoverAccentRgb(img) {
-  try {
-    const c = document.createElement('canvas');
-    c.width = 32;
-    c.height = 32;
-    const ctx2d = c.getContext('2d', { willReadFrequently: true });
-    if (!ctx2d) return null;
-    ctx2d.drawImage(img, 0, 0, 32, 32);
-    const data = ctx2d.getImageData(0, 0, 32, 32).data;
-    let rSum = 0; let gSum = 0; let bSum = 0; let wSum = 0;
-    for (let i = 0; i < data.length; i += 4) {
-      const r = data[i]; const g = data[i + 1]; const b = data[i + 2];
-      const max = Math.max(r, g, b); const min = Math.min(r, g, b);
-      const sat = max === 0 ? 0 : (max - min) / max;
-      const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-      if (lum < 25 || lum > 235) continue;
-      const weight = 0.25 + sat * 1.4;
-      rSum += r * weight; gSum += g * weight; bSum += b * weight; wSum += weight;
-    }
-    if (wSum <= 0) return null;
-    const mix = (v) => Math.round(v * 0.68 + 128 * 0.32);
-    return `${mix(rSum / wSum)}, ${mix(gSum / wSum)}, ${mix(bSum / wSum)}`;
-  } catch {
-    return null; // 跨域污染等失败静默
+// Use the same book menu for touch, context click and keyboard. Bind to the
+// grid itself so replacing a view also removes its gesture handlers.
+function bindShelfMenus(grid) {
+  let press;
+  let opened;
+  function cancel() {
+    clearTimeout(press?.timer);
+    press = null;
   }
-}
+  function show(card) {
+    const held = Boolean(press);
+    cancel();
+    if (!card.isConnected || opened === card) return;
+    opened = card;
+    card.querySelector('.book-card-inline-menu')?.click();
+    if (!held) return;
 
-function applyCoverAccent(cardEl, rgb) {
-  if (!cardEl || !rgb) return;
-  cardEl.style.setProperty('--cover-accent-rgb', rgb);
-  cardEl.classList.add('has-cover-accent');
-}
-
-/** 扫描容器内书卡封面图，已加载的立即取色，未加载的挂一次性 load 监听 */
-function hydrateCoverAccents(container) {
-  container.querySelectorAll('.book-card .book-cover img').forEach((img) => {
-    const card = img.closest('.book-card');
-    if (!card || card.classList.contains('has-cover-accent')) return;
-    const url = img.currentSrc || img.src;
-    if (!url) return;
-    const apply = () => {
-      const cached = coverAccentCache.get(url);
-      if (cached) {
-        applyCoverAccent(card, cached);
-        return;
-      }
-      if (!img.complete || img.naturalWidth < 8) return;
-      if (coverAccentPending.has(url)) return;
-      coverAccentPending.add(url);
-      const rgb = extractCoverAccentRgb(img);
-      coverAccentPending.delete(url);
-      if (rgb) {
-        coverAccentCache.set(url, rgb);
-        applyCoverAccent(card, rgb);
-      }
-    };
-    const cached = coverAccentCache.get(url);
-    if (cached) {
-      applyCoverAccent(card, cached);
-    } else if (img.complete && img.naturalWidth >= 8) {
-      apply();
-    } else {
-      img.addEventListener('load', apply, { once: true });
+    // On touch release, the browser may retarget a compatibility click to
+    // the newly created sheet or its backdrop, outside the original grid.
+    // Only guard this gesture. A fresh press or keyboard action always wins.
+    const guard = new AbortController();
+    const opts = {capture: true, signal: guard.signal};
+    const release = () => guard.abort();
+    for (const name of ['pointerdown', 'keydown', 'pagehide', 'blur']) {
+      window.addEventListener(name, release, opts);
     }
+    window.addEventListener('click', event => {
+      if (!event.isTrusted || (!event.detail && !event.pointerType)) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      release();
+    }, opts);
+  }
+  grid.addEventListener('pointerdown', e => {
+    cancel();
+    opened = null;
+    if (!e.isPrimary || e.button !== 0 || e.pointerType === 'mouse') return;
+    const card = e.target.closest('.sumi-book');
+    if (!card || e.target.closest('.book-card-inline-menu')) return;
+    press = { x: e.clientX, y: e.clientY, timer: setTimeout(() => show(card), 520) };
   });
+  grid.addEventListener('pointermove', e => {
+    if (press && Math.hypot(e.clientX - press.x, e.clientY - press.y) > 10) cancel();
+  });
+  for (const event of ['pointerup', 'pointercancel', 'pointerleave']) grid.addEventListener(event, cancel);
+  grid.addEventListener('contextmenu', e => {
+    const card = e.target.closest('.sumi-book');
+    if (!card) return;
+    e.preventDefault();
+    show(card);
+  });
+  grid.addEventListener('keydown', e => {
+    opened = null;
+    if (e.key !== 'ContextMenu' && !(e.shiftKey && e.key === 'F10')) return;
+    const card = e.target.closest('.sumi-book');
+    if (!card) return;
+    e.preventDefault();
+    show(card);
+  });
+  grid.addEventListener('click', e => {
+    if (opened?.contains(e.target) && e.detail) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
 }
 
-/* ── v8.0 · P0-3 继续阅读大卡氛围漫射 ─────────────────────────────────────
-   ambient.js 统一取色管线（亮度感知衰减）：替换掉旧的整图 blur 漫射层，
-   当前正在读的书有自己柔和的氛围气质，白封面/黑白封面绝不泛光洗屏。 */
-function hydrateHeroAmbient(container) {
-  const hero = container.querySelector('.hero-resume');
-  if (!hero) return;
-  const img = hero.querySelector('.hero-cover img');
-  if (!img) return;
-  extractCoverAmbient(img).then((palette) => {
-    if (!hero.isConnected) return;
-    applyAmbientGlow(hero, palette);
-  }).catch(() => { /* 静默 */ });
-}
-
-/* ── v8.0 · P1-1 / P1-4 问候头/继续阅读滚动收起 ────────────────────────────
-   滞回防抖：滚动超过 72px 才收起、回到 24px 以内才展开——临界区间绝不反复横跳。
-   零坍塌占位：收起瞬间由紧邻兄弟 .hero-collapse-spacer 同步补齐 ΔH（展开流高 - 收起流高），
-   配合容器 overflow-anchor: none，保证文档总高度纹丝不动，彻底根治 Scroll Anchoring 回弹。 */
-const HERO_COLLAPSE_ENTER = 72;
-const HERO_COLLAPSE_EXIT = 24;
-
-let heroCollapseCleanup = null;
-
-function bindHeroCollapse(container) {
-  // 先清掉上一张 hero 的监听——重渲染/路由往返绝不累积监听器
-  if (typeof heroCollapseCleanup === 'function') {
-    try { heroCollapseCleanup(); } catch { /* ignore */ }
-    heroCollapseCleanup = null;
-  }
-  const hero = container.querySelector('.hero-resume');
-  if (!hero) return;
-  const spacer = container.querySelector('.hero-collapse-spacer');
-  // 主内容区的真实滚动容器是 window（.main-viewport 无 overflow）——
-  // 同时兼容个别内层滚动的未来形态：双通道监听，取两者较大滚动值
-  const viewport = document.getElementById('main-viewport');
-
-  const measureFlowHeight = (el) => {
-    const cs = window.getComputedStyle(el);
-    const mb = parseFloat(cs.marginBottom) || 0;
-    return Math.max(0, el.offsetHeight + mb);
-  };
-
-  let expandedFlowH = hero.classList.contains('is-collapsed') ? 0 : measureFlowHeight(hero);
-  let ticking = false;
-  const readScrollY = () => Math.max(window.scrollY || 0, viewport?.scrollTop || 0);
-
-  const setCollapsed = (next) => {
-    const currently = hero.classList.contains('is-collapsed');
-    if (next === currently) return;
-    if (next) {
-      expandedFlowH = measureFlowHeight(hero) || expandedFlowH;
-      hero.classList.add('is-collapsed');
-      const collapsedFlowH = measureFlowHeight(hero);
-      const deltaH = Math.max(0, Math.round(expandedFlowH - collapsedFlowH));
-      if (spacer) spacer.style.height = `${deltaH}px`;
-    } else {
-      hero.classList.remove('is-collapsed');
-      if (spacer) spacer.style.height = '0px';
-      expandedFlowH = measureFlowHeight(hero);
-    }
-  };
-
-  const update = () => {
-    ticking = false;
-    if (!hero.isConnected) return;
-    const y = readScrollY();
-    if (!hero.classList.contains('is-collapsed') && y > HERO_COLLAPSE_ENTER) {
-      setCollapsed(true);
-    } else if (hero.classList.contains('is-collapsed') && y < HERO_COLLAPSE_EXIT) {
-      setCollapsed(false);
-    }
-  };
-  const onScroll = () => {
-    if (!ticking) {
-      ticking = true;
-      requestAnimationFrame(update);
-    }
-  };
-  const onResize = () => {
-    if (!hero.isConnected) return;
-    if (!hero.classList.contains('is-collapsed')) {
-      expandedFlowH = measureFlowHeight(hero);
-    }
-  };
-  window.addEventListener('scroll', onScroll, { passive: true });
-  viewport?.addEventListener('scroll', onScroll, { passive: true });
-  window.addEventListener('resize', onResize, { passive: true });
-  heroCollapseCleanup = () => {
-    window.removeEventListener('scroll', onScroll);
-    viewport?.removeEventListener('scroll', onScroll);
-    window.removeEventListener('resize', onResize);
-  };
-  update();
-}
-
-/* ── v7.5 · U6 时间感知问候（纯前端本地时段） ── */
-function greetingByLocalTime(date = new Date()) {
-  const h = date.getHours();
-  if (h < 6) return '夜深了';
-  if (h < 12) return '早安';
-  if (h < 18) return '午后正好';
-  return '晚上好';
-}
-
-/** 有温度的情境副标题：在读进度优先，退化为藏书本数与诗意通用句 */
-function buildLibrarySubtitle(books, trashCount) {
-  const total = books.length;
-  let text;
-  const reading = books
-    .filter((b) => (Number(b.current_page) > 0 || Boolean(b.last_read_at)) && !b.completed && bookProgressPercent(b) < 99)
-    .sort((a, b) => (Number(b.last_read_at) || 0) - (Number(a.last_read_at) || 0))[0];
-  if (reading) {
-    const pageCount = Number(reading.page_count) || 0;
-    if (pageCount > 0) {
-      const left = Math.max(0, pageCount - (Number(reading.current_page) || 0) - 1);
-      text = left > 0
-        ? `《${reading.title}》还差 ${left} 页读完 · 共 ${total} 本`
-        : `《${reading.title}》马上就读完了 · 共 ${total} 本`;
-    } else {
-      text = `《${reading.title}》读到一半了 · 共 ${total} 本`;
-    }
-  } else if (total > 0) {
-    text = `书架上有 ${total} 本藏书，挑一本翻开吧`;
-  } else {
-    text = '今天想读点什么？';
-  }
-  return { text, trashCount: Number(trashCount) || 0 };
-}
-
+let drawTicket = 0;
 let searchDebounce = null;
 let isComposing = false;
 let currentSeriesMap = new Map();
@@ -280,10 +156,12 @@ let currentDuplicateGroups = [];
 const SMART_COLLECTION_STORAGE_KEY = 'yejian_v6_smart_collection';
 const SMART_COLLECTIONS = [
   { id: 'all', label: '全部' },
-  { id: 'reading', label: '在读中' },
+  { id: 'reading', label: '在读' },
+  { id: 'online', label: '在线追更' },
   { id: 'unread', label: '未开始' },
-  { id: 'completed', label: '已完结' },
-  { id: 'local', label: '本地归档' },
+  { id: 'completed', label: '已读完' },
+  { id: 'local', label: '本地' },
+  { id: 'favorites', label: '收藏' },
 ];
 const VALID_SMART_COLLECTION_IDS = new Set(SMART_COLLECTIONS.map((c) => c.id));
 
@@ -309,20 +187,12 @@ function setActiveSmartCollection(id) {
   }
 }
 
-function isBookCompleted(book) {
-  return Boolean(book?.completed) || bookProgressPercent(book) >= 99;
-}
-
-function isBookReading(book) {
-  if (isBookCompleted(book)) return false;
-  return bookProgressPercent(book) > 0 || Number(book?.current_page) > 0 || Boolean(book?.last_read_at);
-}
-
 function isBookUnread(book) {
   return !isBookCompleted(book) && !isBookReading(book);
 }
 
 function isBookLocal(book) {
+  if (isOnlineShelfBook(book)) return false;
   const src = String(book?.source_id || book?.source || '').trim().toLowerCase();
   const eco = String(book?.ecosystem || '').trim().toLowerCase();
   if (src && src !== 'local' && src !== 'archive' && src !== 'file') return false;
@@ -333,179 +203,142 @@ function isBookLocal(book) {
 function matchSmartCollection(book, collectionId) {
   switch (collectionId) {
     case 'reading': return isBookReading(book);
+    case 'online': return isOnlineShelfBook(book);
     case 'unread': return isBookUnread(book);
     case 'completed': return isBookCompleted(book);
     case 'local': return isBookLocal(book);
+    case 'favorites': return Boolean(book.favorite);
     default: return true;
   }
 }
 
 function computeSmartCollectionCounts(books) {
-  const counts = { all: books.length, reading: 0, unread: 0, completed: 0, local: 0 };
+  const counts = { all: books.length, reading: 0, online: 0, unread: 0, completed: 0, local: 0, favorites: 0 };
   for (const book of books) {
     if (isBookCompleted(book)) counts.completed += 1;
     else if (isBookReading(book)) counts.reading += 1;
     else counts.unread += 1;
+    if (isOnlineShelfBook(book)) counts.online += 1;
     if (isBookLocal(book)) counts.local += 1;
+    if (book.favorite) counts.favorites += 1;
   }
   return counts;
 }
 
-function renderSmartCollectionsBar(counts, activeId) {
-  return `
-    <div class="smart-collections-bar" role="tablist" aria-label="智能动态书单">
-      ${SMART_COLLECTIONS.map((item) => {
-        const isActive = item.id === activeId;
-        const count = counts[item.id] ?? 0;
-        return `
-          <button type="button"
-                  class="smart-collection-pill ${isActive ? 'is-active' : ''}"
-                  role="tab"
-                  aria-selected="${isActive}"
-                  aria-pressed="${isActive}"
-                  data-smart-collection="${esc(item.id)}">
-            <span class="smart-collection-label">${esc(item.label)}</span>
-            <span class="smart-collection-count">${count}</span>
-          </button>
-        `;
-      }).join('')}
-    </div>
-  `;
-}
-
-export async function refreshLibraryData() {
-  const data = await api.getLibrary({
-    q: store.libraryQuery,
-    category: store.libraryCategory,
-    sort: store.librarySort,
-    includeTrash: false,
+// Only a failed draw needs to listen. The local service can also reconnect
+// without a browser offline/online transition.
+let stopRecovery;
+function watchRecovery(retry) {
+  window.addEventListener('online', retry);
+  const disconnect = sse.on('connected', retry);
+  const unsubscribe = store.subscribe(topic => {
+    if (topic === 'route') stopRecovery?.();
   });
-  store.books = Array.isArray(data?.books) ? data.books : [];
-  store.categories = Array.isArray(data?.categories) ? data.categories : [];
-  store.trashCount = Number(data?.trash_count) || 0;
-  return data;
+  stopRecovery = () => {
+    window.removeEventListener('online', retry);
+    disconnect();
+    unsubscribe();
+    stopRecovery = null;
+  };
 }
 
-function pickHeroBook(books) {
-  const readBooks = books.filter((b) => Boolean(b.last_read_at) || Number(b.current_page) > 0);
-  if (!readBooks.length) return null;
-  return [...readBooks].sort((a, b) => (Number(b.last_read_at) || 0) - (Number(a.last_read_at) || 0))[0];
+function renderLibraryFailure(localFailed, migrationFailed, cached) {
+  const name = localFailed ? migrationFailed ? '书库' : '本地书库' : '迁入书架';
+  return `<div class="diag-card" style="margin-bottom:var(--sp-4)">
+    <div class="diag-copy" role="status">
+      <div class="diag-title">暂时无法读取${name}</div>
+      <p class="diag-msg">${cached ? `${name}显示的是上次读取的内容。` : '请检查 Sumi 本地服务后重试。'}</p>
+    </div>
+    <button type="button" class="btn btn-secondary" data-action="retry-library">重试</button>
+  </div>`;
 }
 
 function renderCover(book, extraInner = '') {
-  const url = api.coverUrl(book.id, book.cover_url);
+  const url = isOnlineShelfBook(book)
+    ? (book.cover_url || '')
+    : api.coverUrl(book.id, book.cover_url);
   return `
     <div class="book-cover">
-      <img src="${esc(url)}" alt="${esc(book.title)}" loading="lazy"
-           onerror="this.style.display='none';this.nextElementSibling.hidden=false;" />
-      <div class="book-cover-fallback" hidden>${esc(book.title)}</div>
+      ${url ? `<img src="${esc(url)}" alt="${esc(book.title)}" loading="lazy"
+           onerror="this.style.display='none';this.nextElementSibling.hidden=false;" />` : ''}
+      <div class="book-cover-fallback" ${url ? 'hidden' : ''}>${esc(book.title)}</div>
       ${extraInner}
     </div>
   `;
 }
 
-function renderHeroCard(book) {
-  if (!book) return '';
-  const pct = bookProgressPercent(book);
-  const pageText = book.page_count
-    ? `第 ${(Number(book.current_page) || 0) + 1} / ${book.page_count} 页 · ${pct}%`
-    : `${pct}%`;
-  const lastRead = book.last_read_at ? `上次阅读 ${formatRelativeTime(book.last_read_at)}` : '正在阅读';
-
-  return `
-    <article class="hero-resume" data-hero-open="${esc(book.id)}" tabindex="0" role="button" aria-label="继续阅读 ${esc(book.title)}">
-      <div class="hero-cover">${renderCover(book)}</div>
-      <div class="hero-meta">
-        <div class="hero-kicker">继续阅读</div>
-        <h2 class="hero-title">${esc(book.title)}</h2>
-        <div class="hero-sub">${esc(book.author || '本地藏书')} · ${esc(lastRead)}</div>
-        <div class="hero-progress-wrap">
-          <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
-          <span class="hero-progress-text">${esc(pageText)}</span>
-        </div>
-      </div>
-      <div class="hero-actions">
-        <button type="button" class="btn btn-primary" data-action="hero-read" data-book-id="${esc(book.id)}">
-          ${iconHtml('book-open', 'icon-sm')}<span>继续阅读</span>
-        </button>
-        <button type="button" class="btn btn-secondary btn-sm" data-action="hero-detail" data-book-id="${esc(book.id)}">
-          <span>作品详情</span>
-        </button>
-      </div>
-    </article>
-  `;
-}
-
-/* ── v7.5 · U13c 编辑感手绘 SVG 插画（inline 零外部资源，线条+淡彩） ── */
 function renderEmptyArt(kind) {
-  if (kind === 'vault') {
-    // 一本系缎带的闭合的书
-    return `
-      <div class="library-empty-art" aria-hidden="true">
-        <svg viewBox="0 0 212 150">
-          <path class="art-line art-tint-paper" d="M52 34 Q50 28 58 27 L152 22 Q162 21 162 31 L160 108 Q160 116 151 117 L58 122 Q50 122 50 114 Z" stroke-width="1.6"/>
-          <path class="art-line" d="M58 27 L152 22 Q162 21 162 31 L160 108 Q160 116 151 117 L58 122 Q50 122 50 114 L52 34 Q52 28 58 27 Z"/>
-          <path class="art-line art-tint-soft" d="M58 33 L150 28 Q156 28 156 34 L154 104 Q154 110 148 110 L60 115 Q56 115 56 110 L57 38 Q57 34 58 33 Z" stroke="none"/>
-          <path class="art-line" d="M62 30 L60 118" opacity="0.5"/>
-          <path class="art-line art-tint-accent" d="M104 25 L106 113 L112 104 L117 112 L115 24 Z" stroke="none"/>
-          <path class="art-line" d="M104 25 L106 113 L112 104 L117 112 L115 24" opacity="0.65"/>
-          <path class="art-line" d="M88 60 q12 8 30 -2" opacity="0.55"/>
-          <path class="art-line" d="M90 76 q10 6 26 -2" opacity="0.4"/>
-          <path class="art-line" d="M40 128 q34 -6 66 -3" opacity="0.3"/>
-          <path class="art-line" d="M120 127 q26 -4 50 -1" opacity="0.3"/>
-        </svg>
-      </div>
-    `;
-  }
-  if (kind === 'search') {
-    // 放大镜 + 飘散的省略号
-    return `
-      <div class="library-empty-art" aria-hidden="true">
-        <svg viewBox="0 0 212 150">
-          <circle class="art-line art-tint-soft" cx="98" cy="66" r="38" stroke-width="1.6"/>
-          <circle class="art-line" cx="98" cy="66" r="38"/>
-          <path class="art-line" d="M125 93 L152 120" stroke-width="3.2"/>
-          <circle cx="82" cy="60" r="3.2" fill="currentColor" opacity="0.5"/>
-          <circle cx="98" cy="62" r="3.2" fill="currentColor" opacity="0.35"/>
-          <circle cx="114" cy="60" r="3.2" fill="currentColor" opacity="0.22"/>
-          <circle class="art-line" cx="48" cy="34" r="2" opacity="0.35"/>
-          <circle class="art-line" cx="36" cy="52" r="1.6" opacity="0.25"/>
-          <circle class="art-line" cx="164" cy="40" r="2" opacity="0.3"/>
-          <circle class="art-line" cx="176" cy="58" r="1.5" opacity="0.2"/>
-          <path class="art-line" d="M60 128 q40 -7 92 -4" opacity="0.3"/>
-        </svg>
-      </div>
-    `;
-  }
-  // 一本摊开的书 + 飘落的书签/叶子
-  return `
-    <div class="library-empty-art" aria-hidden="true">
-      <svg viewBox="0 0 212 150">
-        <path class="art-line art-tint-paper" d="M106 118 Q80 104 48 108 L46 60 Q78 56 106 70 Q134 56 166 60 L164 108 Q132 104 106 118 Z" stroke-width="1.6"/>
-        <path class="art-line" d="M106 118 Q80 104 48 108 L46 60 Q78 56 106 70 Q134 56 166 60 L164 108 Q132 104 106 118 Z"/>
-        <path class="art-line" d="M106 70 L106 118" opacity="0.6"/>
-        <path class="art-line" d="M58 72 q20 -5 38 2" opacity="0.4"/>
-        <path class="art-line" d="M58 84 q20 -5 38 2" opacity="0.32"/>
-        <path class="art-line" d="M58 96 q20 -5 38 2" opacity="0.25"/>
-        <path class="art-line" d="M116 72 q20 -5 38 2" opacity="0.4"/>
-        <path class="art-line" d="M116 84 q20 -5 38 2" opacity="0.32"/>
-        <path class="art-line art-tint-warm" d="M136 24 q10 6 5 18 q-12 -4 -5 -18 Z" stroke="none"/>
-        <path class="art-line" d="M136 24 q10 6 5 18 q-12 -4 -5 -18 Z" opacity="0.7"/>
-        <path class="art-line art-tint-warm" d="M72 18 q9 5 4 15 q-10 -3 -4 -15 Z" stroke="none" opacity="0.8"/>
-        <path class="art-line" d="M72 18 q9 5 4 15 q-10 -3 -4 -15 Z" opacity="0.45"/>
-        <path class="art-line" d="M52 132 q50 -8 108 -2" opacity="0.3"/>
-      </svg>
-    </div>
-  `;
+  const pose = kind === 'search' ? 'searching' : kind === 'vault' ? 'peeking' : 'sleeping';
+  return '<div class="sumi-empty-art">' + frogInteractiveArt(pose, { size: 'quiet' }) + '</div>';
 }
 
-function renderEmptyState(hasFilter, vaultMode = false) {
+function renderMigratedShelf({ total, recent }, standalone, stale, home) {
+  const summary = recent && `<strong>${esc(recent.title)}</strong><span class="sumi-caption">${esc(progressText(recent.progress))}</span>`;
+  return `<section class="sumi-migrated${standalone ? ' is-standalone' : ''}" aria-label="迁入书架">
+    <div class="sumi-section-heading">
+      <h2 class="sumi-heading">迁入书架${stale ? '' : ` · ${total} 部`}</h2>
+      ${home && recent ? '<button type="button" class="sumi-browse" data-cancel-resume hidden>取消打开</button>' : ''}
+      <button type="button" class="sumi-browse" data-action="migration-library">查看全部 ${iconHtml('chevron-right', 'icon-sm')}</button>
+    </div>
+    ${!recent ? '' : home ? `<div class="sumi-migrated-recent">
+      <button type="button" class="sumi-migrated-title" data-action="migration-recent-detail" title="作品与历史">${summary}</button>
+      <button type="button" class="sumi-continue" data-action="migration-recent" aria-label="续读 ${esc(recent.title)}">续读</button>
+    </div>` : `<button type="button" class="sumi-migrated-recent" data-action="migration-recent">
+      <span>${summary}</span><span class="sumi-continue">续读</span>
+    </button>`}
+    ${standalone ? `<div class="empty-actions">
+      <button type="button" class="btn btn-secondary" data-action="migration-import">导入备份</button>
+      <button type="button" class="btn btn-secondary" data-action="import-local">导入本地漫画</button>
+    </div>` : ''}
+  </section>`;
+}
+
+let pendingResume;
+
+async function continueFromHome(container, trigger, actions, id) {
+  if (pendingResume) return;
+  const controller = pendingResume = new AbortController();
+  const { signal } = controller;
+  const cancel = container.querySelector('[data-cancel-resume]');
+  const browse = container.querySelector('[data-action="migration-library"]');
+  trigger.disabled = true;
+  trigger.textContent = '打开中…';
+  trigger.setAttribute('aria-busy', 'true');
+  // Android's system Back clicks the current view's [data-action="back"].
+  cancel.dataset.action = 'back';
+  cancel.hidden = false;
+  browse.hidden = true;
+  const stop = () => controller.abort();
+  const timeout = setTimeout(() => {
+    stop();
+    showToast('读取超时，请再次点续读或点书名查看历史。', 'error');
+  }, 20000);
+  const unsubscribe = store.subscribe(topic => { if (topic === 'route') stop(); });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') stop(); }, { signal });
+  document.addEventListener('click', e => { if (!trigger.contains(e.target)) stop(); }, { capture: true, signal });
+  window.addEventListener('pagehide', stop, { signal });
+  signal.addEventListener('abort', () => {
+    clearTimeout(timeout);
+    unsubscribe();
+    pendingResume = null;
+    cancel.hidden = true;
+    browse.hidden = false;
+    delete cancel.dataset.action;
+    trigger.disabled = false;
+    trigger.removeAttribute('aria-busy');
+    trigger.textContent = '续读';
+  });
+  try { await resumeMigrationWork(actions, id, signal); }
+  finally { stop(); }
+}
+
+function renderEmptyState(hasFilter, vaultMode, canMigrate) {
   if (vaultMode) {
     return `
       <div class="empty-state">
         ${renderEmptyArt('vault')}
         <h2 class="empty-title">书房里还静悄悄的</h2>
-        <p class="empty-desc">在主书库点开作品封面的「···」，或用「多选」批量移入，它们就会安心住进来，未解锁时彻底隐身。</p>
+        <p class="empty-desc">在主书库点开书名旁的「···」，或用「多选」批量移入，它们就会安心住进来，未解锁时彻底隐身。</p>
         <div class="empty-actions">
           <button type="button" class="btn btn-primary" data-action="vault-exit-view">返回主书库</button>
           <button type="button" class="btn btn-secondary" data-action="vault-lock">立即上锁</button>
@@ -517,7 +350,7 @@ function renderEmptyState(hasFilter, vaultMode = false) {
     return `
       <div class="empty-state">
         ${renderEmptyArt('search')}
-        <h2 class="empty-title">这本书好像不在架上</h2>
+        <h2 class="empty-title">没有找到漫画</h2>
         <p class="empty-desc">换个关键词试试，或者回到「全部」，看看书架上的所有藏书。</p>
         <div class="empty-actions">
           <button type="button" class="btn btn-primary" data-action="reset-filter">显示全部藏书</button>
@@ -525,17 +358,24 @@ function renderEmptyState(hasFilter, vaultMode = false) {
       </div>
     `;
   }
+  // Multi-select queries only the local shelf, even if migrated works exist.
+  if (!canMigrate) {
+    return '<div class="empty-state"><h2 class="empty-title">没有可多选的本地漫画</h2></div>';
+  }
   return `
     <div class="empty-state">
       ${renderEmptyArt('library')}
-      <h2 class="empty-title">书架还空着，等第一本住进来</h2>
-      <p class="empty-desc">导入电脑里的漫画文件，或去探索页搜搜看，把喜欢的漫画带回家。</p>
+      <h2 class="empty-title">书库里还没有漫画</h2>
+      <p class="empty-desc">从 Komikku 或 VeneraNext 迁入书架，也可以导入本地漫画。</p>
       <div class="empty-actions">
         <button type="button" class="btn btn-primary" data-action="import-local">
           ${iconHtml('upload', 'icon-sm')}<span>导入本地漫画</span>
         </button>
         <button type="button" class="btn btn-secondary" data-action="goto-discover">
-          ${iconHtml('compass', 'icon-sm')}<span>去探索页逛逛</span>
+          ${iconHtml('compass', 'icon-sm')}<span>去探索</span>
+        </button>
+        <button type="button" class="btn btn-secondary" data-action="migration-import">
+          ${iconHtml('book-open', 'icon-sm')}<span>导入备份</span>
         </button>
       </div>
     </div>
@@ -559,42 +399,49 @@ function renderBookGrid(items) {
           return `
             <article class="book-card is-series" role="listitem"
                      data-series-card="${esc(item.id)}" tabindex="0" aria-label="${esc(item.title)}，共 ${item.volumeCount} 卷">
-              <div class="series-cover-stack">
+              <div class="sumi-art-slot">
                 ${renderCover(item.coverBook, `${badgeHtml}${progressBar}`)}
               </div>
               <div class="book-card-title">${esc(item.title)}</div>
-              <div class="book-card-meta">
-                <span class="book-card-author">${esc(item.author || item.category || '系列合集')}</span>
-                <span class="book-card-pages">${esc(metaRight)}</span>
+              <div class="sumi-book-meta">
+                <span>${esc(item.author || item.category || '系列合集')}</span>
+                <span>${esc(metaRight)}</span>
               </div>
             </article>
           `;
         }
 
         const book = item.book;
-        const selected = store.selectedBookIds.has(book.id);
-        const pct = bookProgressPercent(book);
-        const badgeHtml = book.completed
-          ? `<span class="book-cover-badge is-done">已读完</span>`
-          : (pct > 0 ? `<span class="book-cover-badge">${pct}%</span>` : '');
-        const selectDot = selecting
+        const online = isOnlineShelfBook(book);
+        const selected = !online && store.selectedBookIds.has(book.id);
+        const pct = shelfPercent(book);
+        const selectDot = selecting && !online
           ? `<span class="book-select-dot" aria-hidden="true">${selected ? iconHtml('check', 'icon-sm') : ''}</span>`
           : '';
-        const progressBar = pct > 0 && !book.completed
+        const onlineBadge = !selecting && online
+          ? `<span class="book-cover-badge is-online-badge">${book.unread_count > 0 ? `${book.unread_count} 话未读` : '在线'}</span>`
+          : '';
+        const progressBar = !selecting && pct > 0 && pct < 100
           ? `<div class="book-cover-progress"><div class="book-cover-progress-fill ${pct >= 90 ? 'is-near-done' : ''}" style="width:${pct}%"></div></div>`
           : '';
-        const pageMeta = book.page_count ? `${book.page_count} 页` : '';
+        const pageMeta = online
+          ? (book.last_chapter_title || (book.unread_count > 0 ? `${book.unread_count} 话未读` : (book.latest_chapter || '在线追更')))
+          : (isBookCompleted(book) ? '已读完' : pct ? pct + '%' : '未读');
+        const title = esc(book.title || '未命名漫画');
+        const id = esc(book.id);
         return `
-          <article class="book-card ${selected ? 'is-selected' : ''}" role="listitem"
-                   data-book-card="${esc(book.id)}" tabindex="0" aria-label="${esc(book.title)}">
-            ${renderCover(book, `${selectDot}${badgeHtml}${progressBar}`)}
+          <article class="book-card sumi-book ${online ? 'is-online-work' : ''} ${selected ? 'is-selected' : ''}" role="listitem"
+                   data-book-card="${id}" aria-label="${title}">
+            <button class="sumi-art-slot" type="button" ${selecting ? 'aria-pressed="' + selected + '"' : 'data-action="quick-read"'} data-book-id="${id}"
+                    aria-label="${selecting ? '选择' : pct && pct < 100 ? '继续阅读' : '阅读'} ${title}">
+              ${renderCover(book, `${selectDot}${onlineBadge}${progressBar}`)}
+            </button>
             <div class="book-card-head">
-              <div class="book-card-title" title="${esc(book.title)}">${esc(book.title)}</div>
-              ${!selecting ? `<button type="button" class="book-card-inline-menu" data-action="book-menu" data-book-id="${esc(book.id)}" aria-label="更多操作 ${esc(book.title)}" title="更多操作">${iconHtml('more', 'icon-sm')}</button>` : ''}
-            </div>
-            <div class="book-card-meta">
-              <span class="book-card-author">${esc(book.author || book.category || '默认分类')}</span>
-              <span class="book-card-pages">${esc(pageMeta)}</span>
+              <button type="button" title="${title}" class="sumi-book-info" aria-label="${selecting ? '选择' : '作品详情'} ${title}，${esc(book.author || '')} ${esc(pageMeta)}">
+                <span class="book-card-title">${displayBookTitle(book.title)}</span>
+                <span class="sumi-book-meta">${book.author ? '<span>' + esc(book.author) + '</span>' : ''}<span>${esc(pageMeta)}</span></span>
+              </button>
+              ${!selecting ? `<button type="button" class="book-card-inline-menu" data-action="book-menu" data-book-id="${id}" aria-label="更多操作 ${title}" title="更多操作">${iconHtml('more')}</button>` : ''}
             </div>
           </article>
         `;
@@ -628,22 +475,25 @@ function renderBookList(items) {
         }
 
         const book = item.book;
-        const selected = store.selectedBookIds.has(book.id);
-        const pct = bookProgressPercent(book);
-        const statusText = book.completed
-          ? '已读完'
-          : (pct > 0 ? `读至第 ${(Number(book.current_page) || 0) + 1}/${book.page_count} 页 (${pct}%)` : '未开始');
+        const online = isOnlineShelfBook(book);
+        const selected = !online && store.selectedBookIds.has(book.id);
+        const pct = shelfPercent(book);
+        const statusText = online
+          ? [book.last_chapter_title, book.unread_count > 0 ? `${book.unread_count} 话未读` : (book.latest_chapter || '在线追更')].filter(Boolean).join(' · ')
+          : (isBookCompleted(book)
+            ? '已读完'
+            : (pct > 0 ? `读至第 ${(Number(book.current_page) || 0) + 1}/${book.page_count} 页 (${pct}%)` : '未开始'));
         return `
-          <div class="book-list-row ${selected ? 'is-selected' : ''}" role="listitem" data-book-card="${esc(book.id)}">
-            ${selecting ? `<span class="badge ${selected ? 'badge-accent' : 'badge-neutral'}">${selected ? '已选' : '选择'}</span>` : ''}
+          <div class="book-list-row ${online ? 'is-online-work' : ''} ${selected ? 'is-selected' : ''}" role="listitem" data-book-card="${esc(book.id)}">
+            ${selecting && !online ? `<span class="badge ${selected ? 'badge-accent' : 'badge-neutral'}">${selected ? '已选' : '选择'}</span>` : ''}
             <div class="book-list-thumb">${renderCover(book)}</div>
             <div class="book-list-info">
               <div class="book-list-title">${esc(book.title)}</div>
-              <div class="book-list-sub">${esc(book.author || '未知作者')} · ${esc(book.category || '默认')} · ${esc(statusText)}</div>
+              <div class="book-list-sub">${esc(book.author || '未知作者')} · ${esc(online ? (book.source_name || '在线追更') : (book.category || '默认'))} · ${esc(statusText)}</div>
             </div>
             <div class="book-list-right">
-              ${book.favorite ? `<span class="badge badge-amber">收藏</span>` : ''}
-              <button type="button" class="btn btn-secondary btn-sm" data-action="quick-read" data-book-id="${esc(book.id)}">阅读</button>
+              ${online && book.unread_count > 0 ? `<span class="badge badge-accent">${book.unread_count} 未读</span>` : (book.favorite ? `<span class="badge badge-amber">${online ? '追更' : '收藏'}</span>` : '')}
+              <button type="button" class="btn btn-secondary btn-sm" data-action="quick-read" data-book-id="${esc(book.id)}">${online && book.last_chapter_key ? '续读' : '阅读'}</button>
               <button type="button" class="icon-btn book-list-menu-btn" data-action="book-menu" data-book-id="${esc(book.id)}" aria-label="更多操作 ${esc(book.title)}" title="更多操作">${iconHtml('more', 'icon-sm')}</button>
             </div>
           </div>
@@ -911,7 +761,7 @@ function detectDuplicateBookGroups(books) {
   for (const [key, list] of map.entries()) {
     if (list.length < 2) continue;
     const sorted = [...list].sort((a, b) => {
-      const pctDiff = bookProgressPercent(b) - bookProgressPercent(a);
+      const pctDiff = shelfPercent(b) - shelfPercent(a);
       if (pctDiff !== 0) return pctDiff;
       const pageDiff = (Number(b.page_count) || 0) - (Number(a.page_count) || 0);
       if (pageDiff !== 0) return pageDiff;
@@ -934,9 +784,9 @@ function formatBookSourceLabel(book) {
 }
 
 function formatBookProgressLabel(book) {
-  const pct = bookProgressPercent(book);
-  if (book?.completed || pct >= 99) return '已读完';
-  if (pct > 0 || Number(book?.current_page) > 0) {
+  const pct = shelfPercent(book);
+  if (isBookCompleted(book)) return '已读完';
+  if (isBookReading(book)) {
     const cur = (Number(book?.current_page) || 0) + 1;
     const total = Number(book?.page_count) || 0;
     return total ? `读至第 ${cur}/${total} 页 (${pct}%)` : `进度 ${pct}%`;
@@ -1038,93 +888,107 @@ function openLibraryDedupModal(initialGroups, actions, onChanged) {
 }
 
 export async function renderLibraryView(container, actions, { skipFetch = false } = {}) {
-  if (!skipFetch) {
-    try {
-      await refreshLibraryData();
-    } catch {
-      // 错误已 Toast 提示
+  pendingResume?.abort();
+  const home = store.route === 'home';
+  const route = store.route;
+  const draw = ++drawTicket;
+  const isCurrent = () => draw === drawTicket && store.route === route;
+  clearTimeout(searchDebounce);
+  stopRecovery?.();
+  const vaultMode = !home && isVaultViewActive();
+  const selecting = !home && store.librarySelectionMode;
+  const canMigrate = !vaultMode && !selecting;
+  const hasFilter = !home && Boolean(store.libraryQuery || store.libraryCategory || activeSmartCollection !== 'all');
+  const includeMigration = canMigrate && !hasFilter;
+  watchLibraryRefresh(includeMigration, options => {
+    if (!isCurrent()) return;
+    const empty = container.querySelector('.library-view .empty-state');
+    if (empty) {
+      empty.setAttribute('role', 'status');
+      empty.textContent = '正在更新书库…';
     }
-  }
+    return renderLibraryView(container, actions, options);
+  });
+  const shelves = await loadLibraryShelves({ skipFetch, includeMigration, isCurrent });
+  if (!isCurrent()) return;
+  const { localBooks, onlineWorks = [], localFailed, migrated, migrationFailed } = shelves;
+  const failed = localFailed || migrationFailed;
 
   const vaultIds = getVaultBookIds();
   const vaultUnlocked = isVaultUnlocked();
-  const vaultMode = isVaultViewActive();
-  const baseBooks = vaultMode
-    ? store.books.filter((b) => vaultIds.has(String(b.id)))
-    : store.books.filter((b) => !vaultIds.has(String(b.id)));
+  const filteredLocal = vaultMode
+    ? localBooks.filter((b) => vaultIds.has(String(b.id)))
+    : localBooks.filter((b) => !vaultIds.has(String(b.id)));
+  const baseBooks = (!vaultMode && !selecting)
+    ? mergeUnifiedShelfBooks(filteredLocal, onlineWorks, {
+        sort: home ? 'recent' : store.librarySort,
+        query: home ? '' : store.libraryQuery,
+        category: home ? '' : store.libraryCategory,
+        apiClient: api,
+      })
+    : filteredLocal;
+  const shelfBookById = new Map(baseBooks.map((b) => [String(b.id), b]));
   const smartCounts = computeSmartCollectionCounts(baseBooks);
-  const books = activeSmartCollection === 'all'
+  const books = home || activeSmartCollection === 'all'
     ? baseBooks
     : baseBooks.filter((b) => matchSmartCollection(b, activeSmartCollection));
-  const hero = !vaultMode && !store.libraryQuery && !store.libraryCategory && activeSmartCollection === 'all'
-    ? pickHeroBook(baseBooks)
-    : null;
-  const hasFilter = Boolean(store.libraryQuery || store.libraryCategory || activeSmartCollection !== 'all');
-  // v7.6 · 纯空书库首屏（非私密书房、无搜索/分类/智能书单筛选、一本藏书都没有）：
-  // 全零的筛选胶囊行与搜索框只是噪音，通统隐藏，让空态插画像 Apple Books 一样干净呼吸
+  const recent = home ? pickResumeBooks(baseBooks) : [];
+  const others = home ? baseBooks.filter(book => !recent.includes(book) && !book.removed) : [];
   const pureEmptyLibrary = !vaultMode && !hasFilter && baseBooks.length === 0;
-  const activeBookCats = new Set(baseBooks.map((b) => String(b.category || '').trim()).filter(Boolean));
-  const usedCategories = store.categories.filter((c) => c && c !== '全部' && (activeBookCats.has(c) || store.libraryCategory === c));
-  const categories = usedCategories.length >= 2 || store.libraryCategory ? ['', ...usedCategories] : [];
-  const selecting = store.librarySelectionMode;
+  const activeBookCats = new Set(baseBooks.map(b => String(b.category || '').trim()).filter(Boolean));
+  const categories = store.categories.filter(c => c && c !== '全部' && (activeBookCats.has(c) || store.libraryCategory === c));
+  const cached = (localFailed && books.length > 0) || (migrationFailed && migrated?.total > 0);
   const selectedCount = store.selectedBookIds.size;
   const seriesMode = getSeriesGroupingEnabled();
-  const displayItems = (!selecting && seriesMode)
-    ? groupBooksIntoSeries(books)
+  const displayItems = home ? [] : (!selecting && seriesMode)
+    ? [
+        ...books.filter((b) => isOnlineShelfBook(b)).map((book) => ({ kind: 'book', book })),
+        ...groupBooksIntoSeries(books.filter((b) => !isOnlineShelfBook(b))),
+      ]
     : books.map((book) => ({ kind: 'book', book }));
   currentSeriesMap = new Map(
     displayItems.filter((item) => item.kind === 'series').map((item) => [item.id, item]),
   );
-  currentDuplicateGroups = !vaultMode ? detectDuplicateBookGroups(baseBooks) : [];
+  currentDuplicateGroups = !home && !vaultMode && !localFailed ? detectDuplicateBookGroups(filteredLocal) : [];
 
-  // v7.5 · U6：时间感知问候 + 有温度的情境副标题 + 头部降噪（主视觉仅 导入 + ···）
-  const subtitleInfo = buildLibrarySubtitle(baseBooks, store.trashCount);
-  const pageTitleText = vaultMode ? '私密书房' : greetingByLocalTime();
-  const subtitleHtml = vaultMode
-    ? `${books.length} 本私密藏书 · 刷新后自动上锁`
-    : `${esc(subtitleInfo.text)}${subtitleInfo.trashCount > 0
-      ? ` <span class="subtitle-trash-note">· 回收站 ${subtitleInfo.trashCount} 本</span>`
-      : ''}`;
+  const title = home ? '首页' : vaultMode ? '私密书房' : selecting ? '选择漫画' : '书库';
+  const subtitle = vaultMode && !localFailed ? books.length + ' 本私密藏书 · 刷新后自动上锁' : '';
+  // A picker action replaces its own trigger. Restore focus only if the user
+  // is still there when a sort/category request finishes.
+  const refocusPicker = container.querySelector('.sumi-picker')?.contains(document.activeElement);
+  const activeFilterLabel = !home && !vaultMode && !selecting && !pureEmptyLibrary
+    ? [
+        activeSmartCollection !== 'all' ? SMART_COLLECTIONS.find((c) => c.id === activeSmartCollection)?.label : '',
+        store.libraryCategory,
+      ].filter(Boolean)
+    : [];
+  const quickFiltersHtml = !home && !vaultMode && !selecting && !pureEmptyLibrary && baseBooks.length > 0 ? `
+    <div class="sumi-shelf-chips" role="tablist" aria-label="快捷筛选">
+      ${SMART_COLLECTIONS.filter((c) => c.id === 'all' || smartCounts[c.id] > 0).map((c) => `
+        <button type="button"
+                class="sumi-shelf-chip ${activeSmartCollection === c.id ? 'is-active' : ''}"
+                data-smart-collection="${esc(c.id)}"
+                aria-pressed="${activeSmartCollection === c.id}">
+          <span>${esc(c.label)}</span>
+          ${failed ? '' : `<span class="sumi-shelf-chip-count">${smartCounts[c.id]}</span>`}
+        </button>
+      `).join('')}
+      ${categories.map((cat) => `
+        <button type="button"
+                class="sumi-shelf-chip ${store.libraryCategory === cat ? 'is-active' : ''}"
+                data-category="${esc(cat)}"
+                aria-pressed="${store.libraryCategory === cat}">
+          <span>${esc(cat)}</span>
+        </button>
+      `).join('')}
+    </div>
+  ` : '';
 
   container.innerHTML = `
-    <section class="library-view ${vaultMode ? 'is-vault-mode' : ''}">
-      <header class="page-header">
-        <div class="page-title-group">
-          <h1 class="page-title">${esc(pageTitleText)}</h1>
-          <p class="page-subtitle">${subtitleHtml}</p>
-        </div>
-        <div class="page-actions">
-          ${selecting ? `
-            <button type="button" class="btn btn-primary" data-action="toggle-select" aria-pressed="true">
-              <span>完成</span>
-            </button>
-          ` : ''}
-          ${!vaultMode && !selecting ? `
-            <button type="button" class="btn btn-primary" data-action="import-local">
-              ${iconHtml('upload', 'icon-sm')}<span>导入</span>
-            </button>
-          ` : ''}
-          ${!selecting ? `
-            <button type="button"
-                    class="icon-btn filled library-overflow-btn"
-                    data-action="open-library-overflow"
-                    aria-label="更多书库操作"
-                    title="更多书库操作">
-              ${iconHtml('more')}
-            </button>
-          ` : ''}
-          ${vaultMode && !selecting ? `
-            <button type="button"
-                    class="icon-btn filled vault-entry-btn is-active"
-                    data-action="vault-entry"
-                    aria-label="锁定私密书房"
-                    title="锁定私密书房">
-              ${iconHtml('lock')}
-            </button>
-          ` : ''}
-        </div>
-      </header>
-
+    <section class="library-view ${home ? 'sumi-home' : 'sumi-library'} ${vaultMode ? 'is-vault-mode' : ''}">
+      ${libraryHeader({ title, home, vault: vaultMode, selecting, empty: pureEmptyLibrary,
+        filters: SMART_COLLECTIONS, categories, counts: failed ? {} : smartCounts, active: activeSmartCollection, subtitle })}
+      ${quickFiltersHtml}
       ${vaultMode ? `
         <div class="vault-status-bar" role="region" aria-label="私密书房状态">
           <div class="vault-status-pill">
@@ -1138,76 +1002,6 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
               ${iconHtml('lock', 'icon-sm')}<span>立即上锁</span>
             </button>
           </div>
-        </div>
-      ` : ''}
-
-      ${renderHeroCard(hero)}
-      ${hero ? '<div class="hero-collapse-spacer" aria-hidden="true"></div>' : ''}
-
-      ${!pureEmptyLibrary ? `
-      <div class="library-unified-strip">
-        ${renderSmartCollectionsBar(smartCounts, activeSmartCollection)}
-        ${!vaultMode ? `
-          <div class="library-flow-bar is-compact">
-            <button type="button"
-                    class="series-toggle-pill ${seriesMode ? 'is-active' : ''}"
-                    data-action="toggle-series-mode"
-                    aria-pressed="${seriesMode}"
-                    title="自动将同系列多卷漫画合集展示">
-              ${iconHtml('folder', 'icon-sm')}
-              <span>合集</span>
-            </button>
-            ${renderMomentsEntryPillHtml()}
-            ${currentDuplicateGroups.length > 0 ? `
-              <button type="button"
-                      class="series-toggle-pill"
-                      data-action="open-library-dedup"
-                      style="color:var(--amber);border-color:var(--amber);"
-                      title="查看书库中标题重复的作品">
-                ${iconHtml('alert', 'icon-sm')}
-                <span>${currentDuplicateGroups.length} 组重复</span>
-              </button>
-            ` : ''}
-            ${renderFlowBadgeHtml()}
-          </div>
-        ` : ''}
-      </div>
-      ` : ''}
-
-      ${!pureEmptyLibrary ? `
-      <div class="library-toolbar">
-        <label class="search-field" aria-label="检索本地书库">
-          ${iconHtml('search', 'icon-sm')}
-          <input id="lib-search-input" type="search" value="${esc(store.libraryQuery)}"
-                 placeholder="检索书名、作者或分类…" autocomplete="off" />
-          ${store.libraryQuery ? `<button type="button" class="search-clear" data-action="clear-search" aria-label="清空">${iconHtml('close', 'icon-sm')}</button>` : ''}
-        </label>
-        <div class="library-toolbar-right">
-          <select id="lib-sort-select" class="sort-select" aria-label="排序方式">
-            <option value="recent" ${store.librarySort === 'recent' ? 'selected' : ''}>最近阅读</option>
-            <option value="updated" ${store.librarySort === 'updated' ? 'selected' : ''}>最近添加</option>
-            <option value="title" ${store.librarySort === 'title' ? 'selected' : ''}>按书名</option>
-          </select>
-          <div class="segmented" role="group" aria-label="书库显示模式">
-            <button type="button" class="segmented-item ${store.libraryViewMode === 'grid' ? 'active' : ''}" data-view-mode="grid" aria-pressed="${store.libraryViewMode === 'grid'}" title="网格视图">
-              ${iconHtml('grid', 'icon-sm')}
-            </button>
-            <button type="button" class="segmented-item ${store.libraryViewMode === 'list' ? 'active' : ''}" data-view-mode="list" aria-pressed="${store.libraryViewMode === 'list'}" title="列表视图">
-              ${iconHtml('list', 'icon-sm')}
-            </button>
-          </div>
-        </div>
-      </div>
-      ` : ''}
-
-      ${categories.length > 1 && !pureEmptyLibrary ? `
-        <div class="chip-row library-categories" role="tablist" aria-label="分类筛选">
-          ${categories.map((cat) => `
-            <button type="button" class="chip ${store.libraryCategory === cat ? 'active' : ''}"
-                    aria-pressed="${store.libraryCategory === cat}" data-category="${esc(cat)}">
-              ${esc(cat || '全部')}
-            </button>
-          `).join('')}
         </div>
       ` : ''}
 
@@ -1226,14 +1020,30 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
         </div>
       ` : ''}
 
+      ${failed ? renderLibraryFailure(localFailed, migrationFailed, cached) : ''}
+      ${migrated?.total ? renderMigratedShelf(migrated, pureEmptyLibrary, migrationFailed, home) : ''}
       ${books.length === 0
-        ? renderEmptyState(hasFilter, vaultMode)
+        ? failed || migrated?.total ? '' : renderEmptyState(hasFilter, vaultMode, canMigrate)
+        : home ? renderHomeShelf(recent, others, renderCover)
         : (store.libraryViewMode === 'list' ? renderBookList(displayItems) : renderBookGrid(displayItems))}
+      ${books.length > 0 ? shelfPeekerHtml() : ''}
     </section>
   `;
 
-  // ── 绑定搜索（带中文 IME 防护 E18） ──
-  const searchInput = container.querySelector('#lib-search-input');
+  const retry = () => {
+    if (!isCurrent()) return;
+    const button = container.querySelector('[data-action="retry-library"]');
+    if (button) {
+      button.disabled = true;
+      button.textContent = '重试中…';
+    }
+    return renderLibraryView(container, actions);
+  };
+  if (failed) watchRecovery(retry);
+
+  const searchInput = bindLibraryHeader(container);
+  if (refocusPicker) container.querySelector('.sumi-picker summary')?.focus({ preventScroll: true });
+  isComposing = false;
   if (searchInput) {
     searchInput.addEventListener('compositionstart', () => { isComposing = true; });
     searchInput.addEventListener('compositionend', () => {
@@ -1249,10 +1059,21 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
   function scheduleSearch(val) {
     clearTimeout(searchDebounce);
     searchDebounce = setTimeout(async () => {
+      if (!searchInput?.isConnected || store.route !== route || isComposing) return;
       store.libraryQuery = val.trim();
+      if (home) {
+        store.libraryCategory = '';
+        setActiveSmartCollection('all');
+        store.librarySelectionMode = false;
+        store.selectedBookIds.clear();
+        navigate('library', { focusQuery: true });
+        return;
+      }
       await renderLibraryView(container, actions);
       const nextInput = container.querySelector('#lib-search-input');
       if (nextInput) {
+        nextInput.closest('#sumi-lookup').hidden = false;
+        container.querySelector('.sumi-find')?.setAttribute('aria-expanded', 'true');
         nextInput.focus();
         nextInput.setSelectionRange(nextInput.value.length, nextInput.value.length);
       }
@@ -1264,17 +1085,20 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
     renderLibraryView(container, actions);
   });
 
-  // v7.5 · U7：封面主色提取 → 卡片环境光晕
-  hydrateCoverAccents(container);
-
-  // v8.0 · P0-4 异形封面双层适配（网格/列表/hero 全部走一遍，幂等）
+  if (!home && store.routeParams?.focusQuery && searchInput) {
+    delete store.routeParams.focusQuery;
+    searchInput.focus();
+  }
+  const grid = container.querySelector('.sumi-library .book-grid');
+  if (grid && !selecting) bindShelfMenus(grid);
+  // Only outlier covers need a full-image layer. The shelf owns the frame size.
   hydrateCoverFitAdaptive(container);
-
-  // v8.0 · P0-3 继续阅读大卡接入氛围漫射取色（亮度感知衰减，白封面绝不泛光）
-  hydrateHeroAmbient(container);
-
-  // v8.0 · P1-1 问候头/继续阅读滚动收起（72px 收起 / 24px 展开，滞回防抖）
-  bindHeroCollapse(container);
+  container.onkeydown = e => {
+    if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('[data-series-card], .book-list-row[tabindex]')) {
+      e.preventDefault();
+      e.target.click();
+    }
+  };
 
   // ── 可复用动作（头部按钮与 ··· 溢出菜单共用同一代码路径） ──
   const doToggleSelect = () => {
@@ -1312,7 +1136,36 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
     });
   };
 
-  // v7.5 · U6 头部降噪：Wi-Fi 传书 / 多选 / 私密书房 / 回收站 收进 action-sheet 溢出菜单
+  const runLibraryShortcut = (act) => {
+    if (act === 'toggle-series-mode') {
+      setSeriesGroupingEnabled(!getSeriesGroupingEnabled());
+      haptic('light');
+      renderLibraryView(container, actions, { skipFetch: true });
+      return;
+    }
+    if (act === 'open-reading-flow') {
+      openReadingFlowModal({
+        onGoalChanged: () => renderLibraryView(container, actions, { skipFetch: true }),
+      });
+      return;
+    }
+    if (act === 'open-moments-gallery') {
+      haptic('light');
+      openMomentsGalleryModal({
+        onOpenMoment: ({ bookId: targetBookId, title, startPage }) => {
+          actions.openReader({ bookId: targetBookId, title, startPage });
+        },
+      });
+      return;
+    }
+    if (act === 'open-library-dedup') {
+      haptic('light');
+      openLibraryDedupModal(currentDuplicateGroups, actions, () => renderLibraryView(container, actions));
+      return;
+    }
+  };
+
+  // 低频整理操作统一放入更多菜单，保留筛选、搜索、导入的直接入口。
   const openLibraryOverflowMenu = () => {
     const vaultLabel = vaultMode ? '锁定私密书房' : '私密书房';
     const vaultDesc = vaultMode
@@ -1323,12 +1176,44 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
       sheet: true,
       bodyHtml: `
         <div class="vault-book-menu library-overflow-menu" id="library-overflow-menu">
+          ${!vaultMode && !pureEmptyLibrary ? `
+          <div class="library-flow-bar library-menu-shortcuts">
+            <button type="button"
+                    class="series-toggle-pill ${seriesMode ? 'is-active' : ''}"
+                    data-action="toggle-series-mode"
+                    aria-pressed="${seriesMode}"
+                    title="自动将同系列多卷漫画合集展示">
+              ${iconHtml('folder', 'icon-sm')}
+              <span>系列合集</span>
+            </button>
+            ${renderMomentsEntryPillHtml()}
+            ${currentDuplicateGroups.length > 0 ? `
+              <button type="button"
+                      class="series-toggle-pill"
+                      data-action="open-library-dedup"
+                      title="查看书库中标题重复的作品">
+                ${iconHtml('alert', 'icon-sm')}
+                <span>${currentDuplicateGroups.length} 组重复</span>
+              </button>
+            ` : ''}
+            ${renderFlowBadgeHtml()}
+          </div>
+          ` : ''}
           ${!vaultMode ? `
             <button type="button" class="vault-menu-item" data-overflow-act="wifi-transfer">
               <span class="vault-menu-icon">${iconHtml('share', 'icon-sm')}</span>
               <span class="vault-menu-copy">
                 <span class="vault-menu-title">Wi-Fi 传书</span>
                 <span class="vault-menu-desc">同一局域网下从电脑或手机无线导入</span>
+              </span>
+            </button>
+          ` : ''}
+          ${canMigrate ? `
+            <button type="button" class="vault-menu-item" data-overflow-act="migration-library">
+              <span class="vault-menu-icon">${iconHtml('book-open', 'icon-sm')}</span>
+              <span class="vault-menu-copy">
+                <span class="vault-menu-title">迁入书架</span>
+                <span class="vault-menu-desc">Komikku / VeneraNext · 收藏与续读</span>
               </span>
             </button>
           ` : ''}
@@ -1353,7 +1238,7 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
                 <span class="vault-menu-title">回收站</span>
                 <span class="vault-menu-desc">软删除的漫画在这里安全暂存，可无损恢复</span>
               </span>
-              ${store.trashCount > 0 ? `<span class="library-overflow-count">${store.trashCount}</span>` : ''}
+              ${!localFailed && store.trashCount > 0 ? `<span class="library-overflow-count">${store.trashCount}</span>` : ''}
             </button>
           ` : ''}
         </div>
@@ -1363,11 +1248,18 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
       `,
       onMount: (panel, close) => {
         panel.querySelector('#library-overflow-menu')?.addEventListener('click', (e) => {
+          const shortcut = e.target.closest('.library-menu-shortcuts [data-action]');
+          if (shortcut) {
+            close();
+            runLibraryShortcut(shortcut.dataset.action);
+            return;
+          }
           const item = e.target.closest('[data-overflow-act]');
           if (!item) return;
           const act = item.getAttribute('data-overflow-act');
           close();
           if (act === 'wifi-transfer') openWifiTransferModal();
+          else if (act === 'migration-library' && canMigrate) openMigrationLibrary(actions);
           else if (act === 'toggle-select') doToggleSelect();
           else if (act === 'vault-entry') doVaultEntry();
           else if (act === 'open-trash') doOpenTrash();
@@ -1378,6 +1270,16 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
 
   // ── 事件委托 ──
   container.onclick = async (e) => {
+    if (home && e.target.closest('[data-sumi-library]')) {
+      if (isVaultViewActive()) lockVault();
+      store.libraryQuery = '';
+      store.libraryCategory = '';
+      store.librarySelectionMode = false;
+      store.selectedBookIds.clear();
+      setActiveSmartCollection('all');
+      navigate('library');
+      return;
+    }
     const viewBtn = e.target.closest('[data-view-mode]');
     if (viewBtn) {
       setLibraryViewMode(viewBtn.getAttribute('data-view-mode'));
@@ -1398,7 +1300,9 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
 
     const catBtn = e.target.closest('[data-category]');
     if (catBtn) {
-      store.libraryCategory = catBtn.getAttribute('data-category') || '';
+      const nextCat = catBtn.getAttribute('data-category') || '';
+      store.libraryCategory = (catBtn.classList.contains('sumi-shelf-chip') && store.libraryCategory === nextCat) ? '' : nextCat;
+      haptic('light');
       renderLibraryView(container, actions);
       return;
     }
@@ -1408,6 +1312,21 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
       e.stopPropagation();
       const act = actionEl.getAttribute('data-action');
       const bookId = actionEl.getAttribute('data-book-id');
+      if (act === 'retry-library') return retry();
+      if (act === 'migration-import' && canMigrate) {
+        openMigrationImport(actions);
+        return;
+      }
+      if ((act === 'migration-recent' || act === 'migration-recent-detail') && canMigrate && migrated?.recent?.id) {
+        if (!isCurrent()) return;
+        if (home && act === 'migration-recent') return continueFromHome(container, actionEl, actions, migrated.recent.id);
+        openMigrationWork(actions, migrated.recent.id);
+        return;
+      }
+      if (act === 'migration-library' && canMigrate) {
+        openMigrationLibrary(actions);
+        return;
+      }
       if (act === 'import-local') {
         const picked = await bridge.pickFiles('archives', { multiple: true });
         if (picked?.kind === 'paths' && picked.paths.length) {
@@ -1419,32 +1338,6 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
       }
       if (act === 'wifi-transfer') {
         openWifiTransferModal();
-        return;
-      }
-      if (act === 'toggle-series-mode') {
-        setSeriesGroupingEnabled(!getSeriesGroupingEnabled());
-        haptic('light');
-        renderLibraryView(container, actions, { skipFetch: true });
-        return;
-      }
-      if (act === 'open-reading-flow') {
-        openReadingFlowModal({
-          onGoalChanged: () => renderLibraryView(container, actions, { skipFetch: true }),
-        });
-        return;
-      }
-      if (act === 'open-moments-gallery') {
-        haptic('light');
-        openMomentsGalleryModal({
-          onOpenMoment: ({ bookId: targetBookId, title, startPage }) => {
-            actions.openReader({ bookId: targetBookId, title, startPage });
-          },
-        });
-        return;
-      }
-      if (act === 'open-library-dedup') {
-        haptic('light');
-        openLibraryDedupModal(currentDuplicateGroups, actions, () => renderLibraryView(container, actions));
         return;
       }
       if (act === 'goto-discover') {
@@ -1501,9 +1394,27 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
         });
         return;
       }
+      const openShelfOnlineDetail = (b) => {
+        if (actions.openOnlineMangaModal) {
+          actions.openOnlineMangaModal(b.source_id, {
+            key: b.manga_key,
+            title: b.title,
+            author: b.author,
+            cover_url: b.raw_cover_url || b.cover_url || '',
+            source_name: b.source_name || b.source_id,
+          });
+        } else {
+          navigate('discover');
+        }
+      };
+
       if (act === 'book-menu') {
-        const b = store.books.find((x) => x.id === bookId);
+        const b = shelfBookById.get(String(bookId)) || store.books.find((x) => x.id === bookId);
         if (!b) return;
+        if (isOnlineShelfBook(b)) {
+          openOnlineWorkMenuModal(b, actions, () => renderLibraryView(container, actions, { skipFetch: true }));
+          return;
+        }
         const inVault = isBookInVault(b.id);
         openBookQuickMenuModal(b, {
           inVault,
@@ -1582,11 +1493,20 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
         return;
       }
       if (act === 'hero-read' || act === 'quick-read') {
-        const b = store.books.find((x) => x.id === bookId);
+        const b = shelfBookById.get(String(bookId)) || store.books.find((x) => x.id === bookId);
+        if (isOnlineShelfBook(b)) {
+          resumeOnlineWork(b, actions);
+          return;
+        }
         actions.openReader({ bookId, title: b?.title || '' });
         return;
       }
       if (act === 'hero-detail') {
+        const b = shelfBookById.get(String(bookId));
+        if (isOnlineShelfBook(b)) {
+          openShelfOnlineDetail(b);
+          return;
+        }
         navigate('detail', { bookId });
         return;
       }
@@ -1659,7 +1579,11 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
     const heroEl = e.target.closest('[data-hero-open]');
     if (heroEl) {
       const bookId = heroEl.getAttribute('data-hero-open');
-      const b = store.books.find((x) => x.id === bookId);
+      const b = shelfBookById.get(String(bookId)) || store.books.find((x) => x.id === bookId);
+      if (isOnlineShelfBook(b)) {
+        resumeOnlineWork(b, actions);
+        return;
+      }
       actions.openReader({ bookId, title: b?.title || '' });
       return;
     }
@@ -1685,6 +1609,19 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
     const card = e.target.closest('[data-book-card]');
     if (card) {
       const bookId = card.getAttribute('data-book-card');
+      const b = shelfBookById.get(String(bookId));
+      if (isOnlineShelfBook(b)) {
+        if (!store.librarySelectionMode) {
+          actions.openOnlineMangaModal?.(b.source_id, {
+            key: b.manga_key,
+            title: b.title,
+            author: b.author,
+            cover_url: b.raw_cover_url || b.cover_url || '',
+            source_name: b.source_name || b.source_id,
+          });
+        }
+        return;
+      }
       if (store.librarySelectionMode) {
         if (store.selectedBookIds.has(bookId)) store.selectedBookIds.delete(bookId);
         else store.selectedBookIds.add(bookId);
@@ -1700,6 +1637,8 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
   // 立即为新生的 .segmented 补回液态 pill 与激活项定位，绝不裸奔（与 #view-root 哨兵双保险）
   try {
     enhanceSegmented(container);
+    bindFrogInteractions(container, { onHaptic: (style) => haptic(style) });
+    bindShelfPeeker(container);
   } catch {
     // 增强失败绝不拖垮书库渲染
   }

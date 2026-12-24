@@ -13,6 +13,60 @@
    保持自然高度，绝不被硬拉成 55vh 空盒子。
    ========================================================================== */
 
+/* Scrolling sheets have an explicit close button and never hide items below the fold. */
+.modal-backdrop.is-scroll-sheet .modal-grabber { display: none; }
+.modal-backdrop.is-scroll-sheet .modal-header {
+  padding-top: 18px;
+}
+.modal-backdrop.is-scroll-sheet .modal-body {
+  min-height: 0;
+  overscroll-behavior-y: contain;
+  scroll-padding-block: 14px;
+}
+@media (max-width: 600px) {
+  .modal-backdrop.is-scroll-sheet .modal-panel {
+    height: auto;
+    max-height: 90vh;
+    max-height: 90dvh;
+    border-radius: 24px 24px 0 0;
+  }
+}
+
+/* The sheet already reserves --safe-bottom. Keep actions in its own flex row,
+   not on top of the scrollable forecast or the last selected file. */
+.modal-backdrop.is-scroll-sheet .migration-import-panel {
+  padding-inline: var(--safe-left) var(--safe-right);
+  padding-top: var(--safe-top);
+}
+@media (max-width: 600px) {
+  .modal-backdrop.is-scroll-sheet .migration-import-panel {
+    padding-top: 0;
+    max-height: min(90vh, calc(100vh - var(--safe-top)));
+    max-height: min(90dvh, calc(100dvh - var(--safe-top)));
+  }
+}
+.migration-import-panel .modal-footer { padding-bottom: 16px; }
+.migration-import-actions {
+  width: 100%;
+  grid-template-columns: none;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+}
+.migration-import-actions .btn {
+  padding: 8px;
+  line-height: 1.3;
+}
+
+/* Import scroll sheets skip snap handling. Resizing must not replay their
+   slide from either edge when reduced motion is requested. */
+@media (prefers-reduced-motion: reduce) {
+  .modal-backdrop.is-sheet.is-scroll-sheet .migration-import-panel {
+    animation: none;
+    transition: none;
+    will-change: auto;
+  }
+}
+
 /* 仅窄屏纵向底部抽屉参与两档吸附（宽屏右侧抽屉维持原有横向拖出语义） */
 @media (max-width: 600px) {
   /* 短小自然高度 Sheet：严格贴合内容高度，绝不被硬拉成巨型空盒子 */
@@ -32,26 +86,31 @@
   /* 进入两档吸附模式（peek / full）的 Sheet：抓取条加大有效触面 + 明确切档暗示 */
   .modal-backdrop.is-sheet .modal-panel[data-sheet-snap="peek"] .modal-grabber,
   .modal-backdrop.is-sheet .modal-panel[data-sheet-snap="full"] .modal-grabber {
-    height: 26px;
+    height: 28px;
     cursor: grab;
   }
 
   .modal-backdrop.is-sheet .modal-panel[data-sheet-snap="peek"] .modal-grabber::before,
   .modal-backdrop.is-sheet .modal-panel[data-sheet-snap="full"] .modal-grabber::before {
-    top: 9px;
+    top: 10px;
     width: 40px;
-    height: 5px;
-    opacity: 0.9;
-    transition: opacity var(--t-base, 200ms) ease;
+    height: 4.5px;
+    background: color-mix(in srgb, var(--ink) 24%, transparent);
+    transition: width var(--t-fast, 140ms) var(--ease-apple, ease),
+                background-color var(--t-base, 200ms) ease;
   }
 
   .modal-backdrop.is-sheet .modal-panel[data-sheet-snap="peek"] .modal-grabber:hover::before,
-  .modal-backdrop.is-sheet .modal-panel[data-sheet-snap="full"] .modal-grabber:hover::before {
-    opacity: 1;
+  .modal-backdrop.is-sheet .modal-panel[data-sheet-snap="full"] .modal-grabber:hover::before,
+  .modal-backdrop.is-sheet .modal-panel[data-sheet-snap="peek"] .modal-grabber:active::before,
+  .modal-backdrop.is-sheet .modal-panel[data-sheet-snap="full"] .modal-grabber:active::before {
+    width: 46px;
+    background: color-mix(in srgb, var(--ink) 38%, transparent);
   }
 
-  /* peek 档半开：面板顶缘露出一条暖纸色的「上方还有内容」呼吸暗示 */
-  .modal-backdrop.is-sheet .modal-panel[data-sheet-snap="peek"]::after {
+  /* 顶缘镜面微高光（peek 档轻提示上方可上拉，full 档保持温润边线） */
+  .modal-backdrop.is-sheet .modal-panel[data-sheet-snap="peek"]::after,
+  .modal-backdrop.is-sheet .modal-panel[data-sheet-snap="full"]::after {
     content: "";
     position: absolute;
     top: 0;
@@ -60,11 +119,12 @@
     height: 1px;
     background: linear-gradient(
       90deg,
-      transparent 8%,
-      var(--border-hairline, rgba(120, 100, 70, 0.25)) 50%,
-      transparent 92%
+      transparent 10%,
+      var(--glass-highlight, rgba(255, 255, 255, 0.55)) 50%,
+      transparent 90%
     );
     pointer-events: none;
+    z-index: 6;
   }
 
   /* 退场动画与吸附静止档位无缝衔接：

@@ -174,6 +174,14 @@ impl SourceCatalog {
     /// after every required file has been validated, so a failed update leaves
     /// the previous installation intact.
     pub fn install_aix_bytes(&self, bytes: &[u8]) -> Result<InstalledSource, CatalogError> {
+        self.install_aix_bytes_checked(bytes, None)
+    }
+
+    pub(crate) fn install_aix_bytes_checked(
+        &self,
+        bytes: &[u8],
+        create_only: Option<&str>,
+    ) -> Result<InstalledSource, CatalogError> {
         if bytes.len() > MAX_AIX_BYTES {
             return Err(CatalogError::TooLarge(format!(
                 ".aix is {} bytes (limit {})",
@@ -200,31 +208,59 @@ impl SourceCatalog {
         let manifest = SourceManifest::from_json_bytes(&source_json)?;
         validate_id(&manifest.id)?;
 
+        if let Some(expected) = create_only {
+            let id = &manifest.id;
+            if expected.strip_prefix("aidoku:") != Some(id.as_str()) {
+                return Err(CatalogError::InvalidMetadata("Aidoku 来源 ID 与清单不符".into()));
+            }
+            if id.starts_with('.')
+                || id.ends_with('.')
+                || id.contains(".old-")
+                || id.contains(".install-")
+            {
+                return Err(CatalogError::InvalidId(id.clone()));
+            }
+        }
         fs::create_dir_all(&self.root).map_err(|e| {
             CatalogError::Io(format!("creating catalogue {}: {e}", self.root.display()))
         })?;
         let target = self.root.join(&manifest.id);
         let stamp = unique_stamp();
-        let temp = self.root.join(format!(".install-{}-{stamp}", manifest.id));
-        let backup = self.root.join(format!(".old-{}-{stamp}", manifest.id));
-
+        let temp = if create_only.is_some() {
+            // Include broken, disabled and case-variant installations, not just list().
+            let io = |e: std::io::Error| CatalogError::Io(e.to_string());
+            for entry in fs::read_dir(&self.root).map_err(io)? {
+                let name = entry.map_err(io)?.file_name();
+                if name.to_string_lossy().eq_ignore_ascii_case(&manifest.id) {
+                    return Err(CatalogError::Io("Aidoku 来源已存在，已跳过以免覆盖".into()));
+                }
+            }
+            target.clone()
+        } else {
+            self.root.join(format!(".install-{}-{stamp}", manifest.id))
+        };
+        // Claim the directory exclusively. Never clean up a directory we didn't create.
+        fs::create_dir(&temp)
+            .map_err(|e| CatalogError::Io(format!("creating {}: {e}", temp.display())))?;
         let write_result = (|| -> Result<(), CatalogError> {
-            fs::create_dir_all(&temp)
-                .map_err(|e| CatalogError::Io(format!("creating {}: {e}", temp.display())))?;
-            write_file(&temp.join("source.json"), &source_json)?;
             write_file(&temp.join("main.wasm"), &wasm)?;
             for name in ["settings.json", "filters.json", "icon.png"] {
                 if let Some(data) = wanted.get(name) {
                     write_file(&temp.join(name), data)?;
                 }
             }
-            Ok(())
+            // Publish metadata last so list() skips an incomplete new installation.
+            write_file(&temp.join("source.json"), &source_json)
         })();
         if let Err(error) = write_result {
             let _ = fs::remove_dir_all(&temp);
             return Err(error);
         }
+        if create_only.is_some() {
+            return read_installed(&target, &manifest.id);
+        }
 
+        let backup = self.root.join(format!(".old-{}-{stamp}", manifest.id));
         let had_previous = target.exists();
         if had_previous {
             fs::rename(&target, &backup).map_err(|e| {
@@ -522,7 +558,10 @@ fn read_aix_entries(
 }
 
 fn write_file(path: &Path, data: &[u8]) -> Result<(), CatalogError> {
-    fs::write(path, data).map_err(|e| CatalogError::Io(format!("writing {}: {e}", path.display())))
+    use std::io::Write;
+    fs::File::create_new(path)
+        .and_then(|mut file| file.write_all(data))
+        .map_err(|e| CatalogError::Io(format!("writing {}: {e}", path.display())))
 }
 
 fn validate_id(id: &str) -> Result<(), CatalogError> {
@@ -607,6 +646,33 @@ mod tests {
             catalog.get("test.source"),
             Err(CatalogError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn create_only_aidoku_checks_package_before_writes_and_preserves_upgrades() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = SourceCatalog::new(dir.path());
+        let original = aix(MANIFEST, b"\0asm\x01\0\0\0");
+        let changed = aix(&MANIFEST.replace("Test Source", "Updated"), b"\0asmnew");
+        let expected = Some("aidoku:test.source");
+        let wrong = Some("aidoku:other");
+        assert!(catalog.install_aix_bytes_checked(&original, wrong).is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let occupied = dir.path().join("TEST.SOURCE");
+        fs::create_dir(&occupied).unwrap();
+        assert!(catalog.install_aix_bytes_checked(&original, expected).is_err());
+        fs::remove_dir(occupied).unwrap();
+        let installed = catalog.install_aix_bytes_checked(&original, expected).unwrap();
+        for target in [wrong, expected, Some("aidoku:TEST.SOURCE")] {
+            assert!(catalog.install_aix_bytes_checked(&changed, target).is_err());
+            assert_eq!(installed.wasm_bytes().unwrap(), b"\0asm\x01\0\0\0");
+            let path = installed.directory.join("source.json");
+            assert_eq!(fs::read_to_string(path).unwrap(), MANIFEST);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+        let upgraded = catalog.install_aix_bytes(&changed).unwrap();
+        assert_eq!(upgraded.manifest.name, "Updated");
     }
 
     #[test]

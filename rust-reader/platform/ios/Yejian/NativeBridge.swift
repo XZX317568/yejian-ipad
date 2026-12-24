@@ -5,7 +5,8 @@ import WebKit
 
 /// JS <-> Swift bridge registered as `window.webkit.messageHandlers.yejianNative`.
 ///
-/// Supports all 6 native capabilities declared in `rust-reader/web-ui/js/bridge.js`:
+/// Native capabilities declared in `rust-reader/web-ui/js/bridge.js`:
+/// - `getAppIcon` / `setAppIcon`
 /// - `pickFiles`
 /// - `shareFile`
 /// - `openWebVerify`
@@ -25,6 +26,7 @@ final class NativeBridge: NSObject, WKScriptMessageHandler, UIDocumentPickerDele
     )
     private var pendingPickerCallbackId: String?
     private weak var activePicker: UIDocumentPickerViewController?
+    private var changingIcon = false
 
     init(
         presenterProvider: @escaping () -> UIViewController?,
@@ -57,6 +59,20 @@ final class NativeBridge: NSObject, WKScriptMessageHandler, UIDocumentPickerDele
         let callbackId = body["callbackId"] as? String
 
         switch action {
+        case "getAppIcon", "setAppIcon":
+            guard let callbackId else { return }
+            let origin = message.frameInfo.securityOrigin
+            guard message.frameInfo.isMainFrame, let server = serverInfoProvider(),
+                  origin.protocol == server.entryURL.scheme, origin.host == server.entryURL.host,
+                  origin.port == Int(server.port) else {
+                sendCallback(callId: callbackId, ok: false, payload: ["error": "请在页间中更换图标"])
+                return
+            }
+            if action == "getAppIcon" {
+                sendIconState(callbackId)
+            } else {
+                changeIcon(params["id"] as? String, callbackId: callbackId)
+            }
         case "pickFiles":
             handlePickFiles(params: params, callbackId: callbackId)
         case "shareFile":
@@ -88,6 +104,49 @@ final class NativeBridge: NSObject, WKScriptMessageHandler, UIDocumentPickerDele
                     ok: false,
                     payload: ["error": "不支持的原生操作：\(action)"]
                 )
+            }
+        }
+    }
+
+    // MARK: - App icon (UIKit owns the per-install choice, including across server restarts)
+
+    private func sendIconState(_ callbackId: String) {
+        let app = UIApplication.shared
+        sendCallback(callId: callbackId, ok: true, payload: [
+            "id": app.alternateIconName ?? "Cosmos",
+            "supported": app.supportsAlternateIcons,
+        ] as [String: Any])
+    }
+
+    private func changeIcon(_ id: String?, callbackId: String) {
+        let app = UIApplication.shared
+        guard let id, !id.isEmpty, app.supportsAlternateIcons, !changingIcon else {
+            sendCallback(callId: callbackId, ok: false, payload: ["error": "暂时无法更换主屏幕图标"])
+            return
+        }
+        let requested: String? = id == "Cosmos" ? nil : id
+        if let requested {
+            // actool writes these dictionaries from the target's alternate icon sets.
+            let info = Bundle.main.infoDictionary
+            let ipad = UIDevice.current.userInterfaceIdiom == .pad
+            let icons = (ipad ? info?["CFBundleIcons~ipad"] : nil) ?? info?["CFBundleIcons"]
+            let names = (icons as? [String: Any])?["CFBundleAlternateIcons"] as? [String: Any]
+            guard names?[requested] != nil else {
+                sendCallback(callId: callbackId, ok: false, payload: ["error": "当前安装包没有这款图标"])
+                return
+            }
+        }
+        guard requested != app.alternateIconName else { sendIconState(callbackId); return }
+        changingIcon = true
+        app.setAlternateIconName(requested) { [weak self] error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.changingIcon = false
+                if let error {
+                    self.sendCallback(callId: callbackId, ok: false, payload: ["error": error.localizedDescription])
+                } else {
+                    self.sendIconState(callbackId)
+                }
             }
         }
     }

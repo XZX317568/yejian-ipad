@@ -268,9 +268,9 @@ body,
   text-shadow: 0 1px 8px rgba(0, 0, 0, 0.55), 0 0 2px rgba(0, 0, 0, 0.45);
 }
 
-/* ── P2-3 · 网格标题两行占位对齐（单行/双行节奏一致，行底 meta 对齐） ── */
+/* 单行标题不预留第二行，长标题仍允许换行。 */
 .book-card-title {
-  min-height: calc(var(--text-subhead) * 1.32 * 2);
+  min-height: 1.32em;
 }
 
 /* ── P2-1 · 页头副标题截断保护（窄屏一行、宽屏两行） ── */

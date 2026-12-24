@@ -27,8 +27,8 @@
   /* ── 文字层级（严格满足 WCAG AA ≥ 4.5:1） ── */
   --ink: #1C1C1E;
   --ink-1: var(--ink); /* 兼容历史引用 */
-  --ink-2: #5C5C62;
-  --ink-3: #86868B;
+  --ink-2: #525258;
+  --ink-3: #6B6B70;
   --ink-inverted: #FFFFFF;
 
   /* ── 线条与柔和填充 ── */
@@ -40,22 +40,22 @@
   --fill-2: rgba(120, 120, 128, 0.15);
   --fill-3: rgba(120, 120, 128, 0.22);
 
-  /* ── 克制强调色（iOS System Blue + Apple Books 墨黑主按钮） ── */
-  --accent: #007AFF;
-  --accent-text: #0066CC;
-  --accent-hover: #0062CC;
-  --accent-soft: rgba(0, 122, 255, 0.11);
+  /* ── 克制强调色（松绿 + 墨黑主按钮） ── */
+  --accent: #146F5D;
+  --accent-text: #0F5B4B;
+  --accent-hover: #0A5748;
+  --accent-soft: rgba(20, 111, 93, 0.11);
   --accent-ink: #FFFFFF;
 
   --cta-bg: #1C1C1E;
   --cta-hover: #323236;
   --cta-ink: #FFFFFF;
 
-  --green: #1E8738;
+  --green: #167630;
   --green-soft: rgba(52, 199, 89, 0.14);
-  --amber: #B25000;
+  --amber: #A14600;
   --amber-soft: rgba(255, 149, 0, 0.14);
-  --red: #D70015;
+  --red: #C40014;
   --red-soft: rgba(255, 59, 48, 0.12);
   --purple: #6E42C1;
   --purple-soft: rgba(110, 66, 193, 0.12);
@@ -137,8 +137,8 @@
   --t-hero: 520ms;    /* 罕见编排时刻（低频才配使用） */
 
   /* ── 布局与安全区参数 ── */
-  --sidebar-w: 220px;
-  --content-max: 1120px;
+  --sidebar-w: clamp(86px, 7.6vw, 108px);
+  --content-max: 1280px;
   --page-pad-x: 28px;
   --touch-min: 44px;
   --safe-top: env(safe-area-inset-top, 0px);
@@ -177,8 +177,8 @@
 
   --ink: #231E1A;
   --ink-1: var(--ink);
-  --ink-2: #5E544A;
-  --ink-3: #8B7F71;
+  --ink-2: #544B41;
+  --ink-3: #6B6053;
 
   --sep: rgba(72, 54, 32, 0.10);
   --sep-strong: rgba(72, 54, 32, 0.17);
@@ -198,10 +198,10 @@
   --shadow-nav-pill: 0 4px 16px rgba(35, 30, 26, 0.08), 0 14px 36px rgba(35, 30, 26, 0.11);
   --shadow-sheet: 0 10px 32px rgba(35, 30, 26, 0.16), 0 24px 64px rgba(35, 30, 26, 0.18);
 
-  --accent: #A65B17;
-  --accent-text: #8F4D10;
-  --accent-hover: #8C470E;
-  --accent-soft: rgba(166, 91, 23, 0.12);
+  --accent: #AE402B;
+  --accent-text: #943220;
+  --accent-hover: #8E311F;
+  --accent-soft: rgba(174, 64, 43, 0.12);
 
   --cta-bg: #231E1A;
   --cta-hover: #3C332C;
@@ -228,8 +228,8 @@
 
   --ink: #1F1F24;
   --ink-1: var(--ink);
-  --ink-2: #585860;
-  --ink-3: #82828B;
+  --ink-2: #4E4E56;
+  --ink-3: #64646E;
 
   --border-hairline: rgba(0, 0, 0, 0.065);
   --border-subtle: rgba(0, 0, 0, 0.045);
@@ -263,8 +263,8 @@
 
   --ink: #F2F2F7;
   --ink-1: var(--ink);
-  --ink-2: #B4B4BA;
-  --ink-3: #8A8A91;
+  --ink-2: #B8B8C0;
+  --ink-3: #92929A;
   --ink-inverted: #131316;
 
   --sep: rgba(255, 255, 255, 0.10);
@@ -275,11 +275,11 @@
   --fill-2: rgba(140, 140, 152, 0.30);
   --fill-3: rgba(140, 140, 152, 0.40);
 
-  --accent: #0A84FF;
-  --accent-text: #5EACFF;
-  --accent-hover: #3399FF;
-  --accent-soft: rgba(10, 132, 255, 0.22);
-  --accent-ink: #FFFFFF;
+  --accent: #51BB9D;
+  --accent-text: #70D9B9;
+  --accent-hover: #86DDC1;
+  --accent-soft: rgba(62, 182, 146, 0.18);
+  --accent-ink: #091C17;
 
   --cta-bg: #F2F2F7;
   --cta-hover: #DCDCE2;

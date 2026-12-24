@@ -103,17 +103,16 @@ pub fn list_grouped_updates(state: &AppState) -> Result<Vec<serde_json::Value>> 
         }
     }
 
-    let source_urls: HashMap<String, String> = state
-        .sources
-        .list_sources()
-        .into_iter()
-        .filter_map(|s| {
-            s.base_url
-                .map(|u| u.trim().to_string())
-                .filter(|u| !u.is_empty())
-                .map(|u| (s.id, u))
-        })
-        .collect();
+    let mut source_urls: HashMap<String, String> = HashMap::new();
+    let mut source_names: HashMap<String, String> = HashMap::new();
+    for s in state.sources.list_sources() {
+        if !s.name.trim().is_empty() {
+            source_names.insert(s.id.clone(), s.name);
+        }
+        if let Some(u) = s.base_url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) {
+            source_urls.insert(s.id, u);
+        }
+    }
 
     let mut groups: Vec<FollowedWorkRecord> = by_key.into_values().collect();
     for g in &mut groups {
@@ -136,10 +135,12 @@ pub fn list_grouped_updates(state: &AppState) -> Result<Vec<serde_json::Value>> 
         .map(|g| {
             let book_id = book_id_per_work.get(&g.work_key);
             let action_url = source_urls.get(&g.source_id);
+            let source_name = source_names.get(&g.source_id);
             serde_json::json!({
                 "work_key": g.work_key,
                 "title": g.title,
                 "source_id": g.source_id,
+                "source_name": source_name,
                 "manga_key": g.manga_key,
                 "book_id": book_id,
                 "action_url": action_url,
@@ -340,6 +341,7 @@ pub async fn check_all_updates(state: Arc<AppState>) -> Result<Vec<serde_json::V
             };
 
             let _ = state_ref.extra_db.upsert_followed_work(&work);
+            let _ = state_ref.extra_db.sync_online_work_from_followed(&work);
             (new_chapters, failed)
         }));
     }

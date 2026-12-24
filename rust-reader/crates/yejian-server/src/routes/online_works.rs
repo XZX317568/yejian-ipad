@@ -1,0 +1,365 @@
+//! Online manga shelf, chapter progress, and reading history HTTP routes:
+//! - `GET /api/online/works?in_library=1&history=1&q=&category=`
+//! - `GET /api/online/works/state?source_id=...&manga_key=...`
+//! - `POST /api/online/works`
+//! - `PUT /api/online/works/progress`
+//! - `PATCH /api/online/works/chapters`
+//! - `DELETE /api/online/works?source_id=...&manga_key=...&keep_history=1`
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use http::{Request, Response, StatusCode};
+use hyper::body::Incoming;
+use serde::Deserialize;
+
+use crate::http_util::{ServerBody, error_response, ok_json, parse_query, read_json_body};
+use crate::online_shelf::{
+    ChapterMarkItem, OnlineProgressInput, OnlineWorkRecord, OnlineWorkUpsert, make_work_key,
+};
+use crate::state::AppState;
+
+fn online_work_to_json(
+    w: &OnlineWorkRecord,
+    source_names: &HashMap<String, (String, String)>,
+    health_map: &HashMap<String, (String, Option<String>)>,
+) -> serde_json::Value {
+    let (source_name, ecosystem) = source_names
+        .get(&w.source_id)
+        .cloned()
+        .unwrap_or_else(|| (w.source_id.clone(), String::new()));
+    let (health, last_error) = health_map
+        .get(&w.work_key)
+        .cloned()
+        .unwrap_or_else(|| ("healthy".to_string(), None));
+
+    serde_json::json!({
+        "work_key": w.work_key,
+        "source_id": w.source_id,
+        "source_name": source_name,
+        "ecosystem": ecosystem,
+        "manga_key": w.manga_key,
+        "title": w.title,
+        "author": w.author,
+        "cover_url": w.cover_url,
+        "description": w.description,
+        "tags": w.tags,
+        "viewer": w.viewer,
+        "category": w.category,
+        "in_library": w.in_library,
+        "total_chapters": w.total_chapters,
+        "unread_count": w.unread_count,
+        "latest_chapter": w.latest_chapter,
+        "latest_chapter_key": w.latest_chapter_key,
+        "last_chapter_key": w.last_chapter_key,
+        "last_chapter_title": w.last_chapter_title,
+        "last_chapter_number": w.last_chapter_number,
+        "last_page": w.last_page,
+        "last_page_count": w.last_page_count,
+        "last_page_fraction": w.last_page_fraction,
+        "last_read_at": w.last_read_at,
+        "added_at": w.added_at,
+        "updated_at": w.updated_at,
+        "health": health,
+        "last_error": last_error,
+    })
+}
+
+/// `GET /api/online/works?in_library=1&history=1&q=&category=`
+pub async fn handle_list_online_works(
+    state: Arc<AppState>,
+    query: Option<&str>,
+) -> Response<ServerBody> {
+    let qmap = parse_query(query);
+    let only_in_library = matches!(
+        qmap.get("in_library").map(String::as_str),
+        Some("1" | "true" | "yes")
+    );
+    let only_with_history = matches!(
+        qmap.get("history").map(String::as_str),
+        Some("1" | "true" | "yes")
+    );
+    let q = qmap.get("q").map(String::as_str).unwrap_or("");
+    let category = qmap.get("category").map(String::as_str).unwrap_or("");
+
+    let works = match state
+        .extra_db
+        .list_online_works(only_in_library, only_with_history, q, category)
+    {
+        Ok(list) => list,
+        Err(err) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "online_works_list_error",
+                format!("{err}"),
+            );
+        }
+    };
+
+    let source_names: HashMap<String, (String, String)> = state
+        .sources
+        .list_sources()
+        .into_iter()
+        .map(|s| (s.id, (s.name, format!("{:?}", s.ecosystem).to_lowercase())))
+        .collect();
+    let health_map: HashMap<String, (String, Option<String>)> = state
+        .extra_db
+        .list_followed_works()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|f| (f.work_key, (f.health, f.last_error)))
+        .collect();
+
+    let items: Vec<serde_json::Value> = works
+        .iter()
+        .map(|w| online_work_to_json(w, &source_names, &health_map))
+        .collect();
+
+    ok_json(&serde_json::json!({
+        "works": items,
+        "total": items.len(),
+    }))
+}
+
+/// `GET /api/online/works/state?source_id=...&manga_key=...` (or `?work_key=...`)
+pub async fn handle_get_online_work_state(
+    state: Arc<AppState>,
+    query: Option<&str>,
+) -> Response<ServerBody> {
+    let qmap = parse_query(query);
+    let work_key = if let Some(wk) = qmap.get("work_key").map(String::as_str).filter(|s| !s.trim().is_empty()) {
+        wk.trim().to_string()
+    } else {
+        let sid = qmap.get("source_id").map(String::as_str).unwrap_or("").trim();
+        let mkey = qmap.get("manga_key").map(String::as_str).unwrap_or("").trim();
+        if sid.is_empty() || mkey.is_empty() {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "missing_work_identity",
+                "source_id and manga_key (or work_key) are required",
+            );
+        }
+        make_work_key(sid, mkey)
+    };
+
+    let work = match state.extra_db.get_online_work(&work_key) {
+        Ok(w) => w,
+        Err(err) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "online_work_state_error",
+                format!("{err}"),
+            );
+        }
+    };
+    let chapters = state
+        .extra_db
+        .map_chapter_read_states(&work_key)
+        .unwrap_or_default();
+
+    ok_json(&serde_json::json!({
+        "work_key": work_key,
+        "in_library": work.as_ref().is_some_and(|w| w.in_library),
+        "work": work,
+        "chapters": chapters,
+    }))
+}
+
+/// `POST /api/online/works`
+pub async fn handle_upsert_online_work(
+    state: Arc<AppState>,
+    req: Request<Incoming>,
+) -> Response<ServerBody> {
+    let payload: OnlineWorkUpsert = match read_json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    match state.extra_db.upsert_online_work(payload) {
+        Ok(work) => {
+            state.sse.emit(
+                "library_changed",
+                serde_json::json!({
+                    "action": if work.in_library { "online_added" } else { "online_removed" },
+                    "work_key": work.work_key,
+                }),
+            );
+            state.sse.emit(
+                "updates_changed",
+                serde_json::json!({ "work_key": work.work_key }),
+            );
+            ok_json(&serde_json::json!({
+                "ok": true,
+                "work": work,
+            }))
+        }
+        Err(err) => error_response(
+            StatusCode::BAD_REQUEST,
+            "online_work_upsert_error",
+            format!("{err}"),
+        ),
+    }
+}
+
+/// `PUT /api/online/works/progress`
+pub async fn handle_save_online_progress(
+    state: Arc<AppState>,
+    req: Request<Incoming>,
+) -> Response<ServerBody> {
+    let payload: OnlineProgressInput = match read_json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    if state.incognito.load(Ordering::Relaxed) {
+        return ok_json(&serde_json::json!({
+            "ok": true,
+            "incognito": true,
+            "persisted": false,
+        }));
+    }
+
+    match state.extra_db.record_online_progress(payload) {
+        Ok((work, chapter)) => {
+            state.sse.emit(
+                "library_changed",
+                serde_json::json!({
+                    "action": "online_progress",
+                    "work_key": work.work_key,
+                }),
+            );
+            ok_json(&serde_json::json!({
+                "ok": true,
+                "incognito": false,
+                "persisted": true,
+                "work": work,
+                "chapter": chapter,
+            }))
+        }
+        Err(err) => error_response(
+            StatusCode::BAD_REQUEST,
+            "online_progress_error",
+            format!("{err}"),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchMarkChaptersRequest {
+    source_id: String,
+    manga_key: String,
+    chapters: Vec<ChapterMarkItem>,
+    #[serde(default)]
+    completed: bool,
+    #[serde(default)]
+    explicitly_unread: bool,
+    #[serde(default)]
+    known_chapter_keys: Option<Vec<String>>,
+}
+
+/// `PATCH /api/online/works/chapters`
+pub async fn handle_batch_mark_online_chapters(
+    state: Arc<AppState>,
+    req: Request<Incoming>,
+) -> Response<ServerBody> {
+    let payload: BatchMarkChaptersRequest = match read_json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    if payload.source_id.trim().is_empty() || payload.manga_key.trim().is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "missing_work_identity",
+            "source_id and manga_key are required",
+        );
+    }
+
+    match state.extra_db.batch_mark_online_chapters(
+        &payload.source_id,
+        &payload.manga_key,
+        &payload.chapters,
+        payload.completed,
+        payload.explicitly_unread,
+        payload.known_chapter_keys.as_deref(),
+    ) {
+        Ok(unread_count) => {
+            let work_key = make_work_key(&payload.source_id, &payload.manga_key);
+            let chapters = state
+                .extra_db
+                .map_chapter_read_states(&work_key)
+                .unwrap_or_default();
+            state.sse.emit(
+                "library_changed",
+                serde_json::json!({ "action": "online_chapters_marked", "work_key": work_key }),
+            );
+            state.sse.emit(
+                "updates_changed",
+                serde_json::json!({ "work_key": work_key }),
+            );
+            ok_json(&serde_json::json!({
+                "ok": true,
+                "work_key": work_key,
+                "unread_count": unread_count,
+                "chapters": chapters,
+            }))
+        }
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "online_chapters_mark_error",
+            format!("{err}"),
+        ),
+    }
+}
+
+/// `DELETE /api/online/works?source_id=...&manga_key=...&keep_history=1`
+pub async fn handle_delete_online_work(
+    state: Arc<AppState>,
+    query: Option<&str>,
+) -> Response<ServerBody> {
+    let qmap = parse_query(query);
+    let work_key = if let Some(wk) = qmap.get("work_key").map(String::as_str).filter(|s| !s.trim().is_empty()) {
+        wk.trim().to_string()
+    } else {
+        let sid = qmap.get("source_id").map(String::as_str).unwrap_or("").trim();
+        let mkey = qmap.get("manga_key").map(String::as_str).unwrap_or("").trim();
+        if sid.is_empty() || mkey.is_empty() {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "missing_work_identity",
+                "source_id and manga_key (or work_key) are required",
+            );
+        }
+        make_work_key(sid, mkey)
+    };
+
+    let keep_history = !matches!(
+        qmap.get("keep_history").map(String::as_str),
+        Some("0" | "false" | "no")
+    );
+
+    match state.extra_db.remove_online_work(&work_key, keep_history) {
+        Ok(changed) => {
+            state.sse.emit(
+                "library_changed",
+                serde_json::json!({ "action": "online_removed", "work_key": work_key }),
+            );
+            state.sse.emit(
+                "updates_changed",
+                serde_json::json!({ "work_key": work_key }),
+            );
+            ok_json(&serde_json::json!({
+                "ok": true,
+                "removed": changed,
+                "keep_history": keep_history,
+                "work_key": work_key,
+            }))
+        }
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "online_work_delete_error",
+            format!("{err}"),
+        ),
+    }
+}

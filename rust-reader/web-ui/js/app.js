@@ -1,6 +1,6 @@
 /* ==========================================================================
    页间 v6 · 主应用路由、自适应导航壳层、SSE 实时联动与拖拽导入编排
-   - 竖屏/分屏底部 Apple Books 悬浮毛玻璃胶囊导航 + 横屏极简左侧栏
+   - 平板顶部导航，窄屏底部五项导航
    - 独立临时夜读快捷按钮（绝不覆盖日间主题，根治 E22）
    - 全局多文件拖拽导入（单文件损坏绝不中断其余导入，根治 E02）
    ========================================================================== */
@@ -9,6 +9,11 @@ import { api, initAuthToken, setApiErrorNotifier } from './api.js';
 import { sse } from './sse.js';
 import { bridge } from './bridge.js';
 import { iconHtml } from './icons.js';
+import { playMugiIntro, signalIntroReady, milkFrogMark, pulseHeaderFrog } from './mugi.js';
+import { initAppIcon } from './app-icons.js';
+import { watchMigrationProgress } from './views/migration-progress.js';
+import { prepareHomeShelf } from './views/library-resume.js?sumi=3';
+import { detachLibraryHeader } from './views/library-controls.js?sumi=3';
 import {
   morphPill,
   staggerIn,
@@ -49,7 +54,7 @@ import {
   showToast,
   esc,
 } from './state.js';
-import { renderLibraryView, refreshLibraryData } from './views/library.js';
+import { renderLibraryView, refreshLibraryData } from './views/library.js?sumi=7';
 import { renderDetailView } from './views/detail.js';
 import { renderUpdatesView, refreshUpdatesData } from './views/updates.js';
 import {
@@ -58,7 +63,7 @@ import {
   openOnlineMangaModal,
   openMigrationModal,
 } from './views/discover.js';
-import { openReader, isReaderOpen } from './views/reader.js';
+import { openReader, isReaderOpen } from './views/reader.js?sumi=7';
 import { openGlossaryDrawer, openCharactersDrawer } from './views/translate-overlay.js';
 import { renderSettingsView, updateDownloadsInSettings } from './views/settings.js';
 import {
@@ -68,6 +73,7 @@ import {
 } from './views/command-palette.js';
 
 const NAV_ITEMS = [
+  { id: 'home', label: '首页', icon: 'book-open', activeIcon: 'book-open' },
   { id: 'library', label: '书库', icon: 'library', activeIcon: 'library-fill' },
   { id: 'updates', label: '追更', icon: 'updates', activeIcon: 'updates-fill' },
   { id: 'discover', label: '探索', icon: 'compass', activeIcon: 'compass-fill' },
@@ -79,7 +85,7 @@ let renderSeq = 0;
 /* ── v7.5 U2 · 液态导航指示器状态 ── */
 let lastNavTab = null;
 let lastUnreadBadgeText = '';
-let sidebarResizeObserved = false;
+
 
 /* ── v7.6 · 分段液态 pill 自愈哨兵 ──
    书库/追更/设置等视图存在大量「内层重渲染」（container.innerHTML 整体重建），
@@ -149,29 +155,36 @@ function bounceBadge(el) {
  * 渲染后驱动共享液态胶囊/指示条滑向激活项。
  * 状态存于容器 WeakMap——HTML 重建后仍能衔接上次位置，形成连贯滑行。
  */
+let indicatorFrame = 0;
 function syncLiquidNavIndicators() {
-  requestAnimationFrame(() => {
-    const activeTab = store.route === 'detail' ? (store.previousRoute || 'library') : store.route;
-
-    const bottomNav = document.getElementById('bottom-nav');
-    if (bottomNav) {
-      const active = bottomNav.querySelector(`.bottom-nav-item[data-nav="${activeTab}"]`);
-      if (active) morphPill(bottomNav, '.nav-liquid-pill', active, { orientation: 'horizontal', stretch: 1.12 });
-    }
-
-    const sidebarLinks = document.getElementById('sidebar-links');
-    if (sidebarLinks) {
-      const active = sidebarLinks.querySelector(`.sidebar-item[data-nav="${activeTab}"]`);
-      if (active) morphPill(sidebarLinks, '.sidebar-liquid-bar', active, { orientation: 'vertical', stretch: 1.1, fixedCross: true });
-      if (!sidebarResizeObserved && typeof ResizeObserver === 'function') {
-        sidebarResizeObserved = true;
-        new ResizeObserver(() => {
-          const act = sidebarLinks.querySelector('.sidebar-item.active');
-          if (act) morphPill(sidebarLinks, '.sidebar-liquid-bar', act, { orientation: 'vertical', stretch: 1.1, fixedCross: true });
-        }).observe(sidebarLinks);
-      }
+  if (indicatorFrame) return;
+  indicatorFrame = requestAnimationFrame(() => {
+    indicatorFrame = 0;
+    for (const id of ['sidebar-links', 'bottom-nav']) {
+      const bar = document.getElementById(id);
+      if (!bar || !bar.offsetWidth) continue;
+      const active = bar.querySelector('[data-nav].active');
+      if (active) morphPill(bar, '.nav-liquid-pill', active, {stretch: 1.035});
     }
   });
+}
+
+// Store positions only while navigating into a book. A fresh tab visit
+// should show its top, whereas Back should land on the same cover.
+let shelfPosition;
+function rememberShelf(container, from, to) {
+  if (to === 'detail' && (from === 'home' || from === 'library')) {
+    shelfPosition = { from, y: window.scrollY, x: container.querySelector('.sumi-arrivals')?.scrollLeft || 0 };
+  } else if (from !== 'detail') shelfPosition = null;
+}
+function restoreShelf(container, from, to) {
+  if (from !== 'detail' || to === 'detail') return;
+  const match = shelfPosition;
+  shelfPosition = null;
+  if (match?.from !== to) return;
+  const rail = container.querySelector('.sumi-arrivals');
+  if (rail) rail.scrollLeft = match.x;
+  window.scrollTo({top: match.y, behavior: 'instant'});
 }
 
 function getUnreadUpdatesTotal() {
@@ -185,7 +198,7 @@ function renderNavigation() {
 
   const sidebarLinks = document.getElementById('sidebar-links');
   if (sidebarLinks) {
-    sidebarLinks.innerHTML = NAV_ITEMS.map((item) => {
+    sidebarLinks.innerHTML = NAV_ITEMS.filter(item => item.id !== 'settings').map((item) => {
       const isActive = activeTab === item.id;
       return `
         <button type="button"
@@ -201,6 +214,10 @@ function renderNavigation() {
     }).join('');
   }
 
+  if (sidebarLinks) {
+    sidebarLinks.insertAdjacentHTML('beforeend',
+      `<button type="button" class="sumi-command" data-cmd-open aria-label="搜索" title="搜索（${esc(getShortcutLabel())}）">${iconHtml('search')}</button>`);
+  }
   const bottomNav = document.getElementById('bottom-nav');
   if (bottomNav) {
     const navHtml = NAV_ITEMS.map((item) => {
@@ -217,56 +234,24 @@ function renderNavigation() {
         </button>
       `;
     }).join('');
-    const cmdBtnHtml = `
-      <button type="button"
-              class="bottom-nav-item bottom-nav-cmd"
-              data-cmd-open
-              aria-label="全局命令与极速检索"
-              title="快速检索 (${esc(getShortcutLabel())})">
-        ${iconHtml('search')}
-        <span>搜索</span>
-      </button>
-    `;
-    bottomNav.innerHTML = navHtml + cmdBtnHtml;
+    bottomNav.innerHTML = navHtml;
   }
 
-  // 横屏侧栏底部极克制命令面板入口（仅首次注入）
-  const sidebarFooter = document.querySelector('.sidebar-footer');
-  if (sidebarFooter && !document.getElementById('sidebar-cmd-trigger')) {
-    const cmdBtn = document.createElement('button');
-    cmdBtn.type = 'button';
-    cmdBtn.id = 'sidebar-cmd-trigger';
-    cmdBtn.className = 'sidebar-cmd-btn';
-    cmdBtn.setAttribute('aria-label', '打开全局命令与极速检索');
-    cmdBtn.title = `快速检索 (${getShortcutLabel()})`;
-
-    const iconWrap = document.createElement('span');
-    iconWrap.className = 'cmd-icon';
-    iconWrap.innerHTML = iconHtml('search', 'icon-sm');
-
-    const labelSpan = document.createElement('span');
-    labelSpan.className = 'cmd-label';
-    labelSpan.textContent = '快速检索';
-
-    const kbdSpan = document.createElement('kbd');
-    kbdSpan.className = 'cmd-kbd';
-    kbdSpan.textContent = getShortcutLabel();
-
-    cmdBtn.appendChild(iconWrap);
-    cmdBtn.appendChild(labelSpan);
-    cmdBtn.appendChild(kbdSpan);
-    cmdBtn.addEventListener('click', () => openCommandPalette());
-    sidebarFooter.insertBefore(cmdBtn, sidebarFooter.firstChild);
+  const settings = document.querySelector('.sumi-settings');
+  if (settings) {
+    settings.innerHTML = iconHtml(activeTab === 'settings' ? 'settings-fill' : 'settings');
+    settings.setAttribute('aria-pressed', String(activeTab === 'settings'));
   }
 
-  // 同步侧栏独立临时夜读开关外观
+  // 夜间阅读只临时切换显示，不覆盖已选主题。
   const nightBtn = document.getElementById('sidebar-night-toggle');
   const nightIcon = document.getElementById('sidebar-night-icon');
   if (nightBtn) {
     const on = Boolean(store.appSettings.night_override);
     nightBtn.setAttribute('aria-pressed', String(on));
     const labelEl = nightBtn.querySelector('.night-label');
-    if (labelEl) labelEl.textContent = on ? '退出临时夜读' : '临时夜读';
+    if (labelEl) labelEl.textContent = on ? '日间' : '夜读';
+    nightBtn.title = on ? '恢复日间主题' : '临时夜读（不覆盖日间主题）';
   }
   if (nightIcon) {
     nightIcon.innerHTML = iconHtml(store.appSettings.night_override ? 'sun' : 'moon', 'icon-sm');
@@ -308,8 +293,15 @@ async function renderActiveView({ skipFetch = false } = {}) {
   const targetRoute = store.route;
   const routeChanged = prevRoute && prevRoute !== targetRoute;
   const canChoreograph = Boolean(routeChanged && container.firstElementChild && !prefersReducedMotion());
+  const peer = targetRoute !== 'detail' && prevRoute !== 'detail';
+  if (routeChanged) {
+    rememberShelf(container, prevRoute, targetRoute);
+    detachLibraryHeader();
+    container.onclick = null;
+    container.onkeydown = null;
+  }
 
-  if (canChoreograph) {
+  if (canChoreograph && !peer) {
     // 旧内容更快离场（140ms, 4px），随后新内容进入——绝不两方向共用同一动画
     clearViewTransitionClasses(container);
     container.classList.add('is-view-exiting');
@@ -331,6 +323,7 @@ async function renderActiveView({ skipFetch = false } = {}) {
 
   try {
     switch (store.route) {
+      case 'home':
       case 'library':
         await renderLibraryView(container, actions, { skipFetch });
         break;
@@ -369,7 +362,9 @@ async function renderActiveView({ skipFetch = false } = {}) {
 
   // ── v7.5 U3 · 新视图主卡片错峰入场 + 分段控件自动液态指示 ──
   if (seq !== renderSeq) return;
-  if (canChoreograph) {
+  if (targetRoute === 'home') prepareHomeShelf(container);
+  if (routeChanged) restoreShelf(container, prevRoute, targetRoute);
+  if (canChoreograph && targetRoute === 'detail') {
     staggerIn(container, STAGGER_SELECTOR, { dy: 12, step: 28, maxItems: 12, duration: 260 });
   }
   try {
@@ -469,7 +464,7 @@ function tryPlayHeroFlight(container) {
     }
     // 反向：回到书架（或其他列表视图）→ 用最后查看的 bookId 定位卡片
     if (lastDetailBookId && String(lastDetailBookId) === String(key)) {
-      const targetCard = container.querySelector(`[data-book-card="${cssEscapeSafe(key)}"]`);
+      const targetCard = container.querySelector(`[data-book-card="${cssEscapeSafe(key)}"], [data-hero-open="${cssEscapeSafe(key)}"]`);
       const cover = targetCard?.querySelector('.book-cover');
       if (!cover) {
         clearHeroCover();
@@ -498,7 +493,7 @@ function bindHeroCapture() {
       const card = target.closest('[data-book-card]');
       const heroOpen = target.closest('[data-hero-open]');
       const host = card || heroOpen;
-      if (!host) return;
+      if (!host || target.closest('[data-action="hero-read"], [data-action="quick-read"]')) return;
       // 按钮/菜单操作不视为「打开详情」的封面飞跃起点
       if (target.closest('button') && !target.closest('[data-hero-open]')) {
         if (!card || target.closest('.book-card-inline-menu')) return;
@@ -546,7 +541,7 @@ async function importFiles(files) {
   try {
     await refreshLibraryData();
   } catch { /* ignore */ }
-  if (store.route === 'library') {
+  if (store.route === 'library' || store.route === 'home') {
     await renderActiveView({ skipFetch: true });
   }
 }
@@ -566,7 +561,7 @@ async function importPaths(paths) {
   try {
     await refreshLibraryData();
   } catch { /* ignore */ }
-  if (store.route === 'library') {
+  if (store.route === 'library' || store.route === 'home') {
     await renderActiveView({ skipFetch: true });
   }
 }
@@ -603,6 +598,13 @@ const actions = {
 
 function bindShellEvents() {
   initCommandPalette();
+  // 只在真正从阅读器返回列表时刷新进度，保持当前滚动位置。
+  const reader = document.getElementById('reader-root');
+  if (reader) new MutationObserver(() => {
+    if (reader.hidden && ['library', 'home'].includes(store.route)) {
+      renderActiveView({ skipFetch: true });
+    }
+  }).observe(reader, { attributes: true, attributeFilter: ['hidden'] });
 
   // v8.0 · 前向 Hero 封面捕获（点击书架/继续阅读封面的瞬间记录飞跃源）
   bindHeroCapture();
@@ -619,7 +621,9 @@ function bindShellEvents() {
   const onNavClick = (e) => {
     const cmdBtn = e.target.closest('[data-cmd-open]');
     if (cmdBtn) {
-      openCommandPalette();
+      const shelfSearch = document.querySelector('#view-root .sumi-find');
+      if (shelfSearch && ['library', 'home'].includes(store.route)) shelfSearch.click();
+      else openCommandPalette();
       return;
     }
     const btn = e.target.closest('[data-nav]');
@@ -627,13 +631,24 @@ function bindShellEvents() {
     const target = btn.dataset.nav;
     haptic('light');
     if (target === store.route) {
+      if (target === 'home' || target === 'library') {
+        window.scrollTo({ top: 0, behavior: prefersReducedMotion() ? 'instant' : 'smooth' });
+        return;
+      }
       renderActiveView();
     } else {
       navigate(target);
     }
   };
 
+  document.querySelector('.sidebar-brand')?.addEventListener('click', onNavClick);
   document.getElementById('sidebar-links')?.addEventListener('click', onNavClick);
+  window.addEventListener('resize', syncLiquidNavIndicators, { passive: true });
+  const updateEdge = () => document.documentElement.classList.toggle('sumi-scrolled', window.scrollY > 8);
+  updateEdge();
+  window.addEventListener('scroll', updateEdge, { passive: true });
+
+  document.querySelector('.sumi-settings')?.addEventListener('click', onNavClick);
   document.getElementById('bottom-nav')?.addEventListener('click', onNavClick);
 
   document.getElementById('sidebar-night-toggle')?.addEventListener('click', async () => {
@@ -649,13 +664,14 @@ function bindShellEvents() {
       renderActiveView();
     } else if (topic === 'theme') {
       renderNavigation();
+      pulseHeaderFrog('wink');
     }
   });
 
   // 全局拖拽导入 CBZ / CBR / CBT / ZIP
   const dropOverlay = document.getElementById('dropzone-overlay');
   const dropIcon = document.getElementById('dropzone-icon');
-  if (dropIcon) dropIcon.innerHTML = iconHtml('upload', 'icon-lg');
+  if (dropIcon) dropIcon.innerHTML = milkFrogMark('welcoming');
 
   let dragDepth = 0;
   const hasFiles = (e) => Array.from(e.dataTransfer?.types || []).includes('Files');
@@ -696,19 +712,20 @@ function bindSseEvents() {
     if (!statusEl) return;
     statusEl.classList.toggle('is-offline', !connected);
     const txt = statusEl.querySelector('.status-text');
-    if (txt) txt.textContent = connected ? '实时同步已连接' : '离线重连中…';
+    if (txt) txt.textContent = connected ? '已连接' : '重连中…';
+    statusEl.title = connected ? '书库实时同步已连接' : '正在重新连接书库';
   });
 
   sse.on('library_changed', async () => {
     try {
       await refreshLibraryData();
-      if (store.route === 'library' && !isReaderOpen()) {
+      if (['library', 'home'].includes(store.route) && !isReaderOpen()) {
         await renderActiveView({ skipFetch: true });
       }
     } catch { /* ignore */ }
   });
 
-  sse.on('updates_checked', async () => {
+  const syncUpdatesFromSse = async () => {
     try {
       await refreshUpdatesData();
       renderNavigation();
@@ -716,7 +733,9 @@ function bindSseEvents() {
         await renderActiveView({ skipFetch: true });
       }
     } catch { /* ignore */ }
-  });
+  };
+  sse.on('updates_checked', syncUpdatesFromSse);
+  sse.on('updates_changed', syncUpdatesFromSse);
 
   sse.on('download_updated', async (payload) => {
     if (Array.isArray(payload?.tasks)) {
@@ -762,8 +781,8 @@ async function hydrateAppSettings() {
         store.incognito = health.incognito;
         syncIncognitoBanner();
       }
-      const sub = document.getElementById('sidebar-sub');
-      if (sub && health.version) sub.textContent = `极简静读 · ${health.version}`;
+      const brand = document.querySelector('.sidebar-brand');
+      if (brand) brand.title = 'Sumi';
     }
     if (appCfg && typeof appCfg === 'object') {
       const patch = {};
@@ -799,15 +818,18 @@ async function bootstrap() {
   initAuthToken();
   setApiErrorNotifier(showToast);
   applyThemeDom();
+  initAppIcon();
+  playMugiIntro();
   bindShellEvents();
   installSegmentedViewWatcher();
   renderNavigation();
   bindSseEvents();
+  watchMigrationProgress();
 
   // 先并行拉取应用设置与首屏书库，做到毫秒级呈现
   await Promise.all([
     hydrateAppSettings(),
-    renderActiveView(),
+    renderActiveView().finally(() => signalIntroReady()),
   ]);
 }
 

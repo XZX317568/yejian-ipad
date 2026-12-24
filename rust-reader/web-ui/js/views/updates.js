@@ -17,12 +17,16 @@ import {
   ensureHistoryBooksLoaded,
   renderReadingHistoryHtml,
 } from './library-history.js';
-import { enhanceSegmented, haptic } from '../motion.js';
+import { resumeOnlineWork } from './online-shelf.js';
+import { enhanceSegmented, haptic, burstParticles, prefersReducedMotion } from '../motion.js';
+import { frogInteractiveArt, bindFrogInteractions } from '../mugi.js';
+import { mountWatches, unmountWatches } from './watch-updates.js';
 
 let isChecking = false;
 let isAuditingHealth = false;
 let healthAuditReport = null;
 let activeSubTab = 'updates'; // 'updates' | 'history'
+let viewGeneration = 0;
 
 export async function refreshUpdatesData() {
   const res = await api.getUpdates({ silent: true });
@@ -289,13 +293,13 @@ function renderDiagnosisBanner(group) {
   const isError = group.health === 'offline' || group.health === 'broken';
 
   return `
-    <div class="diag-card ${isError ? 'is-error' : ''}" style="margin-top:10px;width:100%;">
+    <div class="diag-card update-diag-card ${isError ? 'is-error' : ''}">
       <div class="diag-copy">
         <div class="diag-title">${esc(group.source_name || group.source_id || '这个来源')}${isChallenge ? '需要验证一下' : '暂时连不上，已自动重试'}</div>
         <p class="diag-msg">${isChallenge ? '它想确认一下你是真人读者，去完成一次验证就能继续追更。' : '不影响其他追更和已下载的章节，稍后再来看看就好。'}</p>
         ${group.last_error ? `<details class="tech-details"><summary>查看技术详情</summary><code class="tech-details-body">${esc(group.last_error)}</code></details>` : ''}
       </div>
-      <div class="page-actions">
+      <div class="page-actions update-diag-actions">
         ${isChallenge ? `
           <button type="button" class="btn btn-primary btn-sm"
                   data-action="verify-source"
@@ -318,6 +322,7 @@ function renderDiagnosisBanner(group) {
 }
 
 export async function renderUpdatesView(container, actions, { skipFetch = false } = {}) {
+  const generation = ++viewGeneration;
   if (!skipFetch) {
     try {
       await refreshUpdatesData();
@@ -328,6 +333,8 @@ export async function renderUpdatesView(container, actions, { skipFetch = false 
   if (activeSubTab === 'history') {
     await ensureHistoryBooksLoaded();
   }
+  if (generation !== viewGeneration || store.route !== 'updates') return;
+  unmountWatches();
 
   const groups = store.updates;
   const totalUnread = groups.reduce((acc, g) => acc + (Number(g.unread_count) || 0), 0);
@@ -335,25 +342,26 @@ export async function renderUpdatesView(container, actions, { skipFetch = false 
   const isHistoryTab = activeSubTab === 'history';
 
   container.innerHTML = `
-    <section class="updates-view">
-      <header class="page-header">
+    <section class="updates-view sumi-updates">
+      <header class="sumi-heading-row page-header updates-header">
         <div class="page-title-group">
           <h1 class="page-title">追更</h1>
-          <p class="page-subtitle">
-            ${isHistoryTab
-              ? '按时间段回顾最近读过的作品，一键接续上次页码'
-              : `按作品分组展示未读更新${totalUnread > 0 ? ` · 共 ${totalUnread} 话未读` : ''}${problemGroups.length ? ` · ${problemGroups.length} 项源待处理` : ''}`
-            }
-          </p>
+          ${(!isHistoryTab && (totalUnread > 0 || problemGroups.length > 0)) ? `
+            <p class="updates-status-line">
+              ${totalUnread > 0 ? `<span class="is-unread">${totalUnread} 话未读</span>` : ''}
+              ${problemGroups.length ? `<span class="is-warn">${problemGroups.length} 项来源待处理</span>` : ''}
+            </p>
+          ` : ''}
         </div>
-        <div class="page-actions">
-          <button type="button" class="btn btn-secondary updates-health-btn" data-action="run-health-audit" ${isAuditingHealth ? 'disabled' : ''}>
+        <div class="sumi-actions updates-header-actions">
+          <button type="button" class="updates-icon-btn updates-health-btn ${problemGroups.length ? 'has-issue' : ''}"
+                  data-action="run-health-audit" ${isAuditingHealth ? 'disabled' : ''}
+                  title="检查来源状态" aria-label="检查来源状态">
             ${isAuditingHealth ? '<span class="spinner"></span>' : iconHtml('shield-alert', 'icon-sm')}
-            <span>${isAuditingHealth ? '正在检查…' : '检查来源状态'}</span>
           </button>
-          <button type="button" class="btn btn-primary" data-action="check-updates" ${isChecking ? 'disabled' : ''}>
+          <button type="button" class="updates-check-btn sumi-done" data-action="check-updates" ${isChecking ? 'disabled' : ''}>
             ${isChecking ? '<span class="spinner"></span>' : iconHtml('refresh', 'icon-sm')}
-            <span>${isChecking ? '正在检查…' : '检查更新'}</span>
+            <span>${isChecking ? '检查中…' : '检查更新'}</span>
           </button>
         </div>
       </header>
@@ -368,6 +376,7 @@ export async function renderUpdatesView(container, actions, { skipFetch = false 
                   data-action="switch-updates-tab"
                   data-tab="updates">
             <span>追更动态</span>
+            ${totalUnread > 0 ? `<span class="updates-tab-badge">${totalUnread}</span>` : ''}
           </button>
           <button type="button"
                   class="segmented-item updates-tab-item ${isHistoryTab ? 'active' : ''}"
@@ -382,99 +391,75 @@ export async function renderUpdatesView(container, actions, { skipFetch = false 
       </div>
 
       ${isHistoryTab ? renderReadingHistoryHtml(store.books) : `
+      <section class="migration" data-watch-feed aria-label="迁入追更"><small>正在读取迁入追更…</small></section>
       ${renderHealthAuditCard()}
 
       ${groups.length === 0 ? `
-        <div class="empty-state">
-          <div class="updates-empty-art" role="img" aria-label="桂冠花环环绕着一本摊开的书">
-            <svg viewBox="0 0 200 160" width="200" height="160" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-              <!-- v8.0 · 追更专属手绘感阅读花环：桂冠枝叶环抱摊开的书，
-                   语义=「追更全读完的完成与荣誉」；线条用主题 ink 色，淡彩用 accent 柔色 -->
-              <!-- 左枝桂冠（主茎 + 五片叶，手绘微抖曲线） -->
-              <path d="M52 118 q-14 -18 -8 -42 q4 -16 16 -26"
-                    stroke="var(--ink-2, #7a7264)" stroke-width="2" stroke-linecap="round" fill="none"/>
-              <path d="M47 100 q-12 -4 -16 -14 q12 -2 18 8 z" fill="var(--accent-soft, rgba(0,122,255,0.11))" stroke="var(--ink-2, #7a7264)" stroke-width="1.5" stroke-linejoin="round"/>
-              <path d="M43 82 q-12 -6 -14 -17 q12 0 17 11 z" fill="var(--accent-soft, rgba(0,122,255,0.11))" stroke="var(--ink-2, #7a7264)" stroke-width="1.5" stroke-linejoin="round"/>
-              <path d="M47 63 q-10 -9 -10 -20 q11 2 15 13 z" fill="var(--accent-soft, rgba(0,122,255,0.11))" stroke="var(--ink-2, #7a7264)" stroke-width="1.5" stroke-linejoin="round"/>
-              <path d="M57 49 q-7 -11 -4 -22 q9 5 11 16 z" fill="var(--accent-soft, rgba(0,122,255,0.11))" stroke="var(--ink-2, #7a7264)" stroke-width="1.5" stroke-linejoin="round"/>
-              <!-- 右枝桂冠（镜像手绘） -->
-              <path d="M148 118 q14 -18 8 -42 q-4 -16 -16 -26"
-                    stroke="var(--ink-2, #7a7264)" stroke-width="2" stroke-linecap="round" fill="none"/>
-              <path d="M153 100 q12 -4 16 -14 q-12 -2 -18 8 z" fill="var(--accent-soft, rgba(0,122,255,0.11))" stroke="var(--ink-2, #7a7264)" stroke-width="1.5" stroke-linejoin="round"/>
-              <path d="M157 82 q12 -6 14 -17 q-12 0 -17 11 z" fill="var(--accent-soft, rgba(0,122,255,0.11))" stroke="var(--ink-2, #7a7264)" stroke-width="1.5" stroke-linejoin="round"/>
-              <path d="M153 63 q10 -9 10 -20 q-11 2 -15 13 z" fill="var(--accent-soft, rgba(0,122,255,0.11))" stroke="var(--ink-2, #7a7264)" stroke-width="1.5" stroke-linejoin="round"/>
-              <path d="M143 49 q7 -11 4 -22 q-9 5 -11 16 z" fill="var(--accent-soft, rgba(0,122,255,0.11))" stroke="var(--ink-2, #7a7264)" stroke-width="1.5" stroke-linejoin="round"/>
-              <!-- 底部缎带结（两枝收束处） -->
-              <path d="M94 126 q6 -4 12 0 q-6 5 -12 0 z" fill="var(--accent, #b98a4a)" opacity="0.8"/>
-              <path d="M100 127 l-4 10 l5 -3 l5 3 l-4 -10 z" fill="var(--accent, #b98a4a)" opacity="0.55"/>
-              <!-- 中央摊开的书 -->
-              <path d="M100 108 q-16 -10 -34 -6 l-1 -32 q18 -4 35 6 q17 -10 35 -6 l-1 32 q-18 -4 -34 6 z"
-                    fill="var(--bg-elevated, #fffdf8)" stroke="var(--ink-2, #7a7264)" stroke-width="2.2" stroke-linejoin="round"/>
-              <path d="M100 78 l0 30" stroke="var(--ink-2, #7a7264)" stroke-width="1.6" opacity="0.55"/>
-              <path d="M72 82 q11 -3 20 2 M72 91 q11 -3 20 2 M108 82 q11 -3 20 2 M108 91 q11 -3 20 2"
-                    stroke="var(--ink-3, #a89f8d)" stroke-width="1.4" stroke-linecap="round" fill="none" opacity="0.55"/>
-              <!-- 书签缎带从书页间垂落 -->
-              <path d="M114 76 l0 22 l3.5 -3.5 l3.5 4 l0 -22 z" fill="var(--accent, #b98a4a)" opacity="0.7"
-                    stroke="var(--ink-2, #7a7264)" stroke-width="0.8" stroke-linejoin="round"/>
-              <!-- 顶部三颗完成星点（追更清零的闪烁时刻） -->
-              <circle cx="100" cy="30" r="2.4" fill="var(--accent, #b98a4a)" opacity="0.7"/>
-              <circle cx="82" cy="38" r="1.6" fill="var(--ink-3, #a89f8d)" opacity="0.5"/>
-              <circle cx="118" cy="38" r="1.6" fill="var(--ink-3, #a89f8d)" opacity="0.5"/>
-              <!-- 桌面线 -->
-              <path d="M40 148 q60 8 120 0" stroke="var(--ink-3, #a89f8d)" stroke-width="2" stroke-linecap="round" fill="none" opacity="0.45"/>
-            </svg>
-          </div>
+        <div class="empty-state updates-empty" hidden>
+          <div class="sumi-empty-art">${frogInteractiveArt('sipping', { size: 'quiet' })}</div>
           <h2 class="empty-title">追的漫画都看完啦</h2>
           <p class="empty-desc">泡杯茶歇一歇，养肥了再来——去逛逛探索，或在书库里添几部想追的连载。</p>
           <div class="empty-actions">
             <button type="button" class="btn btn-primary" data-action="goto-discover">
-              ${iconHtml('compass', 'icon-sm')}<span>前往探索中心</span>
+              ${iconHtml('compass', 'icon-sm')}<span>前往探索</span>
             </button>
             <button type="button" class="btn btn-secondary" data-action="check-updates">立即检查</button>
           </div>
         </div>
       ` : `
-        <div class="update-groups">
+        <div class="update-groups" role="list">
           ${groups.map((g) => {
             const hb = healthBadge(g.health);
+            const hasIssue = (g.health && g.health !== 'healthy') || Boolean(g.last_error);
             const cover = g.cover_url
               ? (g.source_id ? api.proxyImageUrl(g.source_id, g.cover_url) : api.coverUrl(g.book_id, g.cover_url))
               : (g.book_id ? api.coverUrl(g.book_id) : '');
             const unread = Number(g.unread_count) || 0;
+            const latestLabel = g.latest_chapter || '已同步最新状态';
+            const subParts = [
+              g.updated_at ? formatRelativeTime(g.updated_at) : '',
+              g.source_name || g.source_id || '',
+            ].filter(Boolean);
+            const openTargetAttrs = g.book_id
+              ? `data-open-book="${esc(g.book_id)}"`
+              : `data-open-remote-source="${esc(g.source_id || '')}" data-open-remote-key="${esc(g.manga_key || g.work_key || '')}" data-open-remote-title="${esc(g.title || '')}"`;
             return `
-              <article class="update-group-card">
-                <div class="update-cover">
-                  <div class="book-cover">
-                    ${cover ? `<img src="${esc(cover)}" alt="${esc(g.title)}" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.hidden=false;" />` : ''}
-                    <div class="book-cover-fallback" ${cover ? 'hidden' : ''}>${esc(g.title)}</div>
+              <article class="update-group-card ${unread > 0 ? 'has-unread' : ''} ${hasIssue ? 'has-issue' : ''}" role="listitem">
+                <div class="update-row-top">
+                  <div class="update-cover" role="button" tabindex="0" aria-label="查看 ${esc(g.title || g.work_key || '作品')}" ${openTargetAttrs}>
+                    <div class="book-cover">
+                      ${cover ? `<img src="${esc(cover)}" alt="${esc(g.title)}" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.hidden=false;" />` : ''}
+                      <div class="book-cover-fallback" ${cover ? 'hidden' : ''}>${esc(g.title)}</div>
+                    </div>
                   </div>
-                </div>
-                <div class="update-body">
-                  <div class="update-title">
-                    ${unread > 0 ? '<span class="update-status-dot is-unread" aria-hidden="true"></span>' : ''}
-                    ${esc(g.title || g.work_key)}
+                  <div class="update-body" role="button" tabindex="0" ${openTargetAttrs}>
+                    <div class="update-title-line">
+                      ${unread > 0 ? '<span class="update-status-dot is-unread" aria-hidden="true"></span>' : ''}
+                      <span class="update-title">${esc(g.title || g.work_key)}</span>
+                    </div>
+                    <div class="update-meta">
+                      <span class="update-meta-chapter">${esc(latestLabel)}</span>
+                      ${subParts.length ? `<span class="update-meta-sub">${esc(subParts.join(' · '))}</span>` : ''}
+                    </div>
+                    ${(unread > 0 || hasIssue) ? `
+                      <div class="update-pills">
+                        ${unread > 0 ? `<span class="update-pill is-unread">${unread} 话未读</span>` : ''}
+                        ${hasIssue ? `<span class="update-pill is-warn">${esc(hb.text)}</span>` : ''}
+                      </div>
+                    ` : ''}
                   </div>
-                  <div class="update-meta">
-                    ${g.latest_chapter ? `最新：${esc(g.latest_chapter)}` : '已同步最新状态'}
-                    ${g.updated_at ? ` · ${esc(formatRelativeTime(g.updated_at))}` : ''}
+                  <div class="update-actions">
+                    ${g.book_id ? `
+                      <button type="button" class="update-open-btn" data-open-book="${esc(g.book_id)}">查看</button>
+                    ` : `
+                      <button type="button" class="update-open-btn is-secondary"
+                              data-open-remote-source="${esc(g.source_id || '')}"
+                              data-open-remote-key="${esc(g.manga_key || g.work_key || '')}"
+                              data-open-remote-title="${esc(g.title || '')}">
+                        章节
+                      </button>
+                    `}
                   </div>
-                  <div class="detail-tags" style="margin:8px 0 0;">
-                    ${unread > 0 ? `<span class="badge badge-accent">${unread} 话未读</span>` : '<span class="badge badge-neutral">已追平</span>'}
-                    <span class="badge ${hb.cls}">${esc(hb.text)}</span>
-                    ${g.source_id ? `<span class="badge badge-neutral">${esc(g.source_id)}</span>` : ''}
-                  </div>
-                </div>
-                <div class="update-actions">
-                  ${g.book_id ? `
-                    <button type="button" class="btn btn-primary btn-sm" data-open-book="${esc(g.book_id)}">查看详情</button>
-                  ` : `
-                    <button type="button" class="btn btn-secondary btn-sm"
-                            data-open-remote-source="${esc(g.source_id || '')}"
-                            data-open-remote-key="${esc(g.manga_key || g.work_key || '')}"
-                            data-open-remote-title="${esc(g.title || '')}">
-                      浏览章节
-                    </button>
-                  `}
                 </div>
                 ${renderDiagnosisBanner(g)}
               </article>
@@ -485,6 +470,9 @@ export async function renderUpdatesView(container, actions, { skipFetch = false 
       `}
     </section>
   `;
+
+  const feed = container.querySelector('[data-watch-feed]');
+  if (feed) mountWatches(feed, actions, container.querySelector('.updates-empty'), container.querySelector('.updates-check-btn'));
 
   container.onclick = async (e) => {
     const openBook = e.target.closest('[data-open-book]');
@@ -515,6 +503,15 @@ export async function renderUpdatesView(container, actions, { skipFetch = false 
         activeSubTab = nextTab;
         haptic('light');
         await renderUpdatesView(container, actions, { skipFetch: true });
+      }
+      return;
+    } else if (act === 'history-resume-online') {
+      const workKey = actBtn.getAttribute('data-work-key');
+      const work = (store.onlineHistory || []).find((w) => w.work_key === workKey)
+        || (store.onlineWorks || []).find((w) => w.work_key === workKey);
+      if (work) {
+        haptic('light');
+        resumeOnlineWork(work, actions);
       }
       return;
     } else if (act === 'history-resume') {
@@ -584,10 +581,19 @@ export async function renderUpdatesView(container, actions, { skipFetch = false 
     }
   };
 
+  container.onkeydown = (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const interactive = e.target.closest('[role="button"][data-open-book], [role="button"][data-open-remote-source]');
+    if (!interactive) return;
+    e.preventDefault();
+    interactive.click();
+  };
+
   // v7.6 · 内层重渲染自愈（幂等）：追更/历史切换等交互整体重建后，
   // 立即为新生的 .segmented 补回液态 pill 与激活项定位（与 #view-root 哨兵双保险）
   try {
     enhanceSegmented(container);
+    bindFrogInteractions(container, { onHaptic: (style) => haptic(style) });
   } catch {
     // 增强失败绝不拖垮追更渲染
   }

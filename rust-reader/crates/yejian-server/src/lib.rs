@@ -6,6 +6,8 @@ pub mod demo;
 pub mod downloads;
 pub mod extra_db;
 pub mod http_util;
+mod migration;
+pub mod online_shelf;
 pub mod prefs;
 pub mod routes;
 pub mod sse;
@@ -125,10 +127,25 @@ pub async fn start_server(cfg: ServerConfig) -> Result<RunningServer> {
     let accept_state = Arc::clone(&state);
 
     let server_handle = tokio::spawn(async move {
+        // No wake lock or separate daemon. This timer stops with the embedded server.
+        let mut probe_timer = tokio::time::interval_at(
+            tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(5 * 60),
+        );
+        probe_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = &mut shutdown_rx => {
                     break;
+                }
+                _ = probe_timer.tick() => {
+                    accept_state.migrations.expire();
+                    if accept_state.sources.auto_check_sources() {
+                        let hub = accept_state.sources.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let _ = hub.check_sources(None, None, true);
+                        });
+                    }
                 }
                 accepted = listener.accept() => {
                     let (stream, _peer) = match accepted {

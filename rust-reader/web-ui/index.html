@@ -6,13 +6,13 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="format-detection" content="telephone=no" />
-  <title>页间 · 漫画阅读器</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%231D1D1F'/%3E%3Ctext x='32' y='44' text-anchor='middle' fill='%23FAF7F2' font-family='-apple-system,BlinkMacSystemFont,PingFang SC,sans-serif' font-size='34' font-weight='700'%3E%E9%A1%B5%3C/text%3E%3C/svg%3E" />
+  <title>Sumi · 漫画阅读器</title>
+  <link rel="icon" type="image/svg+xml" href="/icons/Cosmos.svg" />
   <link rel="stylesheet" href="/css/tokens.css" />
   <link rel="stylesheet" href="/css/base.css" />
   <link rel="stylesheet" href="/css/shell.css" />
-  <link rel="stylesheet" href="/css/library.css" />
-  <link rel="stylesheet" href="/css/discover.css" />
+  <link rel="stylesheet" href="/css/library.css?sumi=8" />
+  <link rel="stylesheet" href="/css/discover.css?sumi=8" />
   <link rel="stylesheet" href="/css/reader.css" />
   <link rel="stylesheet" href="/css/translate.css" />
   <link rel="stylesheet" href="/css/settings.css" />
@@ -22,25 +22,29 @@
        避免首屏 FOUC；app.js 的 ensureEngineStylesheet 幂等判断保留，绝不重复注入 -->
   <link rel="stylesheet" href="/css/motion.css" id="yejian-motion-css" />
   <link rel="stylesheet" href="/css/modals.css" id="yejian-modals-css" />
+  <link rel="stylesheet" href="/css/sumi-library.css?sumi=6" />
+  <link rel="stylesheet" href="/css/sumi-shelf.css?sumi=7" />
+  <link rel="stylesheet" href="/css/sumi-home.css?sumi=8" />
+  <link rel="stylesheet" href="/css/sumi-navigation.css?sumi=5" />
+  <link rel="stylesheet" href="/css/app-icons.css?sumi=1" />
+  <link rel="stylesheet" href="/css/sumi-milkfrog-skin.css?sumi=1" />
 </head>
 <body>
   <div id="app" class="app-shell">
-    <!-- 横屏侧栏导航（iPad 横屏 ≥900px 且宽大于高自动展现） -->
+    <!-- 平板顶部导航与手机底部导航共用一套路由。 -->
     <aside id="sidebar-nav" class="sidebar-nav" aria-label="主导航">
-      <div class="sidebar-brand">
-        <div class="brand-mark" aria-hidden="true">页</div>
-        <div class="brand-copy">
-          <div class="brand-name">页间</div>
-          <div class="brand-sub" id="sidebar-sub">极简静读</div>
-        </div>
-      </div>
+      <button type="button" class="sidebar-brand" data-nav="home" aria-label="Sumi 首页">
+        <span class="brand-mark" aria-hidden="true"><img class="cover-icon" src="/icons/Cosmos.svg" alt="" width="36" height="36"></span>
+        <span class="brand-copy"><span class="brand-name">Sumi</span></span>
+      </button>
       <nav class="sidebar-links" id="sidebar-links" role="tablist" aria-label="视图切换"></nav>
       <div class="sidebar-footer">
+        <button type="button" class="sumi-settings" data-nav="settings" title="设置" aria-label="设置"></button>
         <button type="button" class="sidebar-night-btn" id="sidebar-night-toggle" aria-pressed="false" title="临时夜读（不覆盖日间主题）">
           <span class="night-icon" id="sidebar-night-icon"></span>
           <span class="night-label">临时夜读</span>
         </button>
-        <div class="sidebar-status" id="sidebar-sse-status">
+        <div class="sidebar-status" id="sidebar-sse-status" role="status">
           <span class="status-dot"></span>
           <span class="status-text">已就绪</span>
         </div>
@@ -52,9 +56,10 @@
       <div id="view-root" class="view-root"></div>
     </main>
 
-    <!-- 竖屏/分屏底部 Apple Books 悬浮毛玻璃胶囊导航 -->
-    <nav id="bottom-nav" class="bottom-nav" role="tablist" aria-label="主导航"></nav>
   </div>
+
+  <!-- Keep fixed navigation outside the transformed sheet host, even mid-transition. -->
+  <nav id="bottom-nav" class="bottom-nav" role="tablist" aria-label="主导航"></nav>
 
   <!-- 全屏沉浸阅读器宿主 -->
   <section id="reader-root" class="reader-root" hidden aria-label="阅读器"></section>
@@ -74,6 +79,6 @@
   <!-- 全局轻提示 Toast 栈 -->
   <div id="toast-root" class="toast-root" role="status" aria-live="polite"></div>
 
-  <script type="module" src="/js/app.js"></script>
+  <script type="module" src="/js/app.js?sumi=7"></script>
 </body>
 </html>

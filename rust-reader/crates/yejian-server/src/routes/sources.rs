@@ -11,7 +11,7 @@
 //! `reqwest::blocking`. Every network/script call MUST run inside `tokio::task::spawn_blocking`.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::sync::atomic::Ordering;
 
 use http::{HeaderMap, HeaderValue, Request, Response, StatusCode, header};
@@ -30,28 +30,60 @@ use crate::http_util::{
 };
 use crate::state::AppState;
 
+// A WebView may outlive a local service restart. Do not reuse the previous
+// process's JS installation numbers when its in-flight requests finish.
+pub(crate) fn js_instance_tag(instance: u64) -> String {
+    static PROCESS: LazyLock<u64> = LazyLock::new(rand::random);
+    format!("{:016x}-{instance:x}", *PROCESS)
+}
+
 /// `GET /api/sources`
 pub async fn handle_list_sources(state: Arc<AppState>) -> Response<ServerBody> {
+    handle_list_sources_with_batch(state, false).await
+}
+
+pub(super) async fn handle_list_sources_with_batch(
+    state: Arc<AppState>,
+    batch: bool,
+) -> Response<ServerBody> {
     let hub = state.sources.clone();
     let res = tokio::task::spawn_blocking(move || {
-        let sources = hub.list_sources();
-        let servers = hub.list_suwayomi_servers();
+        let (sources, servers, guards, instances) = if batch {
+            let (sources, servers, guards) =
+                hub.list_sources_with_batch_guards(super::batch_preview::GUARD_KEY.as_bytes());
+            (sources, servers, Some(guards), None)
+        } else {
+            let (sources, instances) = hub.list_sources_with_js_instances();
+            let instances = instances
+                .into_iter()
+                .map(|(id, n)| (id, js_instance_tag(n)))
+                .collect::<BTreeMap<_, _>>();
+            (sources, hub.list_suwayomi_servers(), None, Some(instances))
+        };
         let aidoku_repos = hub.list_aidoku_repos();
         let js_repos = hub.list_js_repos();
-        (sources, servers, aidoku_repos, js_repos)
+        (sources, servers, aidoku_repos, js_repos, guards, instances)
     })
     .await;
 
     match res {
-        Ok((sources, servers, aidoku_repos, js_repos)) => {
+        Ok((sources, servers, aidoku_repos, js_repos, guards, instances)) => {
             let safe_servers: Vec<serde_json::Value> =
                 servers.iter().map(sanitize_suwayomi_server).collect();
-            ok_json(&serde_json::json!({
+            let mut body = serde_json::json!({
                 "sources": sources,
+                "supports_create_only": true,
                 "suwayomi_servers": safe_servers,
                 "aidoku_repos": aidoku_repos,
                 "js_repos": js_repos,
-            }))
+            });
+            if let Some(guards) = guards {
+                body["batch_preview_guards"] = serde_json::json!(guards);
+            }
+            if let Some(instances) = instances {
+                body["js_instances"] = serde_json::json!(instances);
+            }
+            ok_json(&body)
         }
         Err(err) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -137,6 +169,40 @@ struct UrlRequest {
     url: String,
 }
 
+fn validate_http_repo_url(raw: &str) -> Result<String, Response<ServerBody>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "repository url is required",
+        ));
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|err| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            format!("invalid repository url: {err}"),
+        )
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            format!(
+                "repository url must use http or https scheme with a valid host: {trimmed}"
+            ),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_repo_url_query(query: Option<&str>) -> Result<String, Response<ServerBody>> {
+    let qmap = parse_query(query);
+    let raw = qmap.get("url").map(String::as_str).unwrap_or("");
+    validate_http_repo_url(raw)
+}
+
 /// `POST /api/sources/aidoku/repos`
 pub async fn handle_add_aidoku_repo(
     state: Arc<AppState>,
@@ -150,6 +216,10 @@ pub async fn handle_add_aidoku_repo(
     if url.is_empty() {
         return error_response(StatusCode::BAD_REQUEST, "missing_url", "repo url is required");
     }
+    let url = match validate_http_repo_url(&url) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let hub = state.sources.clone();
     let url_for_call = url.clone();
     let res = tokio::task::spawn_blocking(move || hub.add_aidoku_repo(&url_for_call)).await;
@@ -172,12 +242,130 @@ pub async fn handle_add_aidoku_repo(
     }
 }
 
+/// `DELETE /api/sources/aidoku/repos?url=...` (alias `DELETE /api/sources/repos?url=...`)
+pub async fn handle_delete_aidoku_repo(
+    state: Arc<AppState>,
+    query: Option<&str>,
+) -> Response<ServerBody> {
+    let url = match parse_repo_url_query(query) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let hub = state.sources.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let removed = hub.remove_aidoku_repo(&url)?;
+        let repos = hub.list_aidoku_repos();
+        Ok::<_, anyhow::Error>((removed, repos))
+    })
+    .await;
+    match res {
+        Ok(Ok((removed, repos))) => ok_json(&serde_json::json!({
+            "ok": true,
+            "removed": removed,
+            "repos": repos,
+        })),
+        Ok(Err(err)) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "aidoku_repo_delete_failed",
+            format!("{err:#}"),
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "aidoku_repo_delete_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
+/// `GET /api/sources/aidoku/repos/entries?url=...`
+pub async fn handle_get_aidoku_repo_entries(
+    state: Arc<AppState>,
+    query: Option<&str>,
+) -> Response<ServerBody> {
+    let url = match parse_repo_url_query(query) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let hub = state.sources.clone();
+    let url_for_call = url.clone();
+    let res = tokio::task::spawn_blocking(move || hub.fetch_aidoku_repo_index(&url_for_call)).await;
+    match res {
+        Ok(Ok(index)) => {
+            let sources = index
+                .get("sources")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            ok_json(&serde_json::json!({
+                "url": url,
+                "index": index,
+                "sources": sources,
+            }))
+        }
+        Ok(Err(err)) => error_response(
+            StatusCode::BAD_GATEWAY,
+            "aidoku_repo_entries_failed",
+            format!("{err:#}"),
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "aidoku_repo_entries_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
+// Migration sends both fields. Reject incomplete guards instead of silently
+// treating such a request as a manual upgrade.
+fn create_only_target(
+    expected_source_id: Option<String>,
+    create_only: bool,
+    prefix: &str,
+) -> Result<Option<String>, Response<ServerBody>> {
+    match (expected_source_id, create_only) {
+        (None, false) => Ok(None),
+        (Some(id), true) if id.strip_prefix(prefix).is_some_and(|s| !s.trim().is_empty()) => {
+            Ok(Some(id))
+        }
+        _ => Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_install_guard",
+            "create_only requires a matching full expected_source_id and vice versa",
+        )),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct InstallAidokuRequest {
+    #[serde(default)]
+    expected_source_id: Option<String>,
+    #[serde(default)]
+    create_only: bool,
     #[serde(default)]
     url: Option<String>,
     #[serde(default)]
     path: Option<String>,
+}
+
+#[cfg(test)]
+#[test]
+fn create_only_json_requires_both_fields_and_preserves_manual_requests() {
+    let manual: ImportJsRequest = serde_json::from_str(r#"{"script":"source"}"#).unwrap();
+    assert!(matches!(
+        create_only_target(manual.expected_source_id, manual.create_only, "js:"),
+        Ok(None)
+    ));
+    let guarded: InstallAidokuRequest = serde_json::from_str(
+        r#"{"url":"https://example.test/a.aix","create_only":true,"expected_source_id":"aidoku:a"}"#,
+    ).unwrap();
+    assert!(matches!(
+        create_only_target(guarded.expected_source_id, guarded.create_only, "aidoku:"),
+        Ok(Some(id)) if id == "aidoku:a"
+    ));
+    assert!(create_only_target(None, true, "js:").is_err());
+    assert!(create_only_target(Some("js:a".into()), false, "js:").is_err());
+    assert!(create_only_target(Some("js: ".into()), true, "js:").is_err());
+    assert!(create_only_target(Some("aidoku:a".into()), true, "js:").is_err());
 }
 
 /// `POST /api/sources/aidoku/install`
@@ -198,6 +386,10 @@ pub async fn handle_install_aidoku(
     let hub = state.sources.clone();
     if ct.starts_with("application/json") {
         let body: InstallAidokuRequest = match read_json_body(req).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        let target = match create_only_target(body.expected_source_id, body.create_only, "aidoku:") {
             Ok(v) => v,
             Err(resp) => return resp,
         };
@@ -241,7 +433,7 @@ pub async fn handle_install_aidoku(
             }
             let res = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                 let bytes = std::fs::read(&local_path)?;
-                hub.install_aidoku_bytes(&bytes)
+                hub.install_aidoku_bytes_checked(&bytes, target.as_deref())
             })
             .await;
             return match res {
@@ -266,8 +458,10 @@ pub async fn handle_install_aidoku(
             .filter(|s| !s.is_empty())
             .map(str::to_string)
         {
-            let res =
-                tokio::task::spawn_blocking(move || hub.install_aidoku_from_url(&url)).await;
+            let res = tokio::task::spawn_blocking(move || {
+                hub.install_aidoku_from_url_checked(&url, target.as_deref())
+            })
+            .await;
             return match res {
                 Ok(Ok(info)) => ok_json(&serde_json::json!({ "ok": true, "source": info })),
                 Ok(Err(err)) => error_response(
@@ -799,6 +993,10 @@ pub async fn handle_add_js_repo(
     if url.is_empty() {
         return error_response(StatusCode::BAD_REQUEST, "missing_url", "js repo url is required");
     }
+    let url = match validate_http_repo_url(&url) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let hub = state.sources.clone();
     let u = url.clone();
     let res = tokio::task::spawn_blocking(move || hub.install_js_repo(&u)).await;
@@ -821,8 +1019,86 @@ pub async fn handle_add_js_repo(
     }
 }
 
+/// `DELETE /api/sources/js/repos?url=...`
+pub async fn handle_delete_js_repo(
+    state: Arc<AppState>,
+    query: Option<&str>,
+) -> Response<ServerBody> {
+    let url = match parse_repo_url_query(query) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let hub = state.sources.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let removed = hub.remove_js_repo(&url)?;
+        let repos = hub.list_js_repos();
+        Ok::<_, anyhow::Error>((removed, repos))
+    })
+    .await;
+    match res {
+        Ok(Ok((removed, repos))) => ok_json(&serde_json::json!({
+            "ok": true,
+            "removed": removed,
+            "repos": repos,
+        })),
+        Ok(Err(err)) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "js_repo_delete_failed",
+            format!("{err:#}"),
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "js_repo_delete_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
+/// `GET /api/sources/js/repos/entries?url=...`
+pub async fn handle_get_js_repo_entries(
+    state: Arc<AppState>,
+    query: Option<&str>,
+) -> Response<ServerBody> {
+    let url = match parse_repo_url_query(query) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let hub = state.sources.clone();
+    let url_for_call = url.clone();
+    let res = tokio::task::spawn_blocking(move || hub.fetch_js_repo_index(&url_for_call)).await;
+    match res {
+        Ok(Ok(index)) => {
+            let entries = index
+                .get("entries")
+                .or_else(|| index.get("sources"))
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            ok_json(&serde_json::json!({
+                "url": url,
+                "entries": entries,
+                "sources": entries,
+            }))
+        }
+        Ok(Err(err)) => error_response(
+            StatusCode::BAD_GATEWAY,
+            "js_repo_entries_failed",
+            format!("{err:#}"),
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "js_repo_entries_failed",
+            format!("{err}"),
+        ),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct ImportJsRequest {
+    #[serde(default)]
+    expected_source_id: Option<String>,
+    #[serde(default)]
+    create_only: bool,
     #[serde(default)]
     script: Option<String>,
     #[serde(default)]
@@ -857,10 +1133,14 @@ pub async fn handle_import_js(
             Ok(v) => v,
             Err(resp) => return resp,
         };
+        let target = match create_only_target(body.expected_source_id, body.create_only, "js:") {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
         if let Some(script) = body.script.filter(|s| !s.trim().is_empty()) {
             let hint = body.filename.or(body.filename_hint);
             let res = tokio::task::spawn_blocking(move || {
-                hub.import_js_source(&script, hint.as_deref())
+                hub.import_js_source_checked(&script, hint.as_deref(), target.as_deref())
             })
             .await;
             return match res {
@@ -927,7 +1207,7 @@ pub async fn handle_import_js(
                 if script.trim().is_empty() {
                     anyhow::bail!("JS script is empty");
                 }
-                hub.import_js_source(&script, hint.as_deref())
+                hub.import_js_source_checked(&script, hint.as_deref(), target.as_deref())
             })
             .await;
             return match res {
@@ -945,7 +1225,10 @@ pub async fn handle_import_js(
             };
         }
         if let Some(url) = body.url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) {
-            let res = tokio::task::spawn_blocking(move || hub.install_js_from_url(&url)).await;
+            let res = tokio::task::spawn_blocking(move || {
+                hub.install_js_from_url_checked(&url, target.as_deref())
+            })
+            .await;
             return match res {
                 Ok(Ok(source)) => ok_json(&serde_json::json!({ "ok": true, "source": source })),
                 Ok(Err(err)) => error_response(
@@ -1853,6 +2136,7 @@ pub async fn handle_network_config(
         return ok_json(&serde_json::json!({
             "config": sanitize_network_config(&cfg),
             "runtime": runtime,
+            "checks": state.sources.source_check_snapshot(),
         }));
     }
 
@@ -1898,6 +2182,7 @@ pub async fn handle_network_config(
                 "ok": true,
                 "config": sanitize_network_config(&saved),
                 "runtime": runtime,
+                "checks": state.sources.source_check_snapshot(),
             }))
         }
         Ok(Err(err)) => error_response(
@@ -2056,12 +2341,42 @@ pub async fn handle_clear_network_cache(
     }))
 }
 
-/// `POST /api/sources/network/benchmark`
-pub async fn handle_benchmark_sources(state: Arc<AppState>) -> Response<ServerBody> {
+#[derive(Default, Deserialize)]
+struct CheckRequest {
+    source_id: Option<String>,
+    query: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AutoCheckRequest { enabled: bool }
+
+pub async fn handle_auto_check(state: Arc<AppState>, req: Request<Incoming>) -> Response<ServerBody> {
+    let body = match read_json_body::<AutoCheckRequest>(req).await {
+        Ok(v) => v,
+        Err(response) => return response,
+    };
     let hub = state.sources.clone();
-    let res = tokio::task::spawn_blocking(move || hub.benchmark_sources()).await;
+    match tokio::task::spawn_blocking(move || hub.set_auto_check_sources(body.enabled)).await {
+        Ok(Ok(())) => ok_json(&serde_json::json!({"enabled":body.enabled})),
+        _ => error_response(StatusCode::INTERNAL_SERVER_ERROR,"auto_check_failed","未能保存定期检查设置"),
+    }
+}
+
+/// Empty POST retains the existing whole-library check. A query is never persisted.
+pub async fn handle_benchmark_sources(state: Arc<AppState>, req: Request<Incoming>) -> Response<ServerBody> {
+    let body = match read_optional_json_body::<CheckRequest>(req).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    if body.query.as_ref().is_some_and(|q| q.chars().count() > 80) || body.source_id.as_ref().is_some_and(|s| s.trim().is_empty()) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_check", "来源不能为空，搜索词最多 80 个字");
+    }
+    let hub = state.sources.clone();
+    let res = tokio::task::spawn_blocking(move || hub.check_sources(body.source_id.as_deref(),body.query.as_deref(),false)).await;
     match res {
-        Ok(results) => ok_json(&serde_json::json!({
+        Ok(None) => error_response(StatusCode::CONFLICT, "check_running", "已有检查在进行，稍后可查看结果"),
+        Ok(Some(results)) => ok_json(&serde_json::json!({
+            "checks": state.sources.source_check_snapshot(),
             "ok": true,
             "results": results,
             "runtime": state.sources.get_network_runtime_status(),

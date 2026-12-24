@@ -1,0 +1,421 @@
+/* ==========================================================================
+   Sumi 1.4.0 · 奶蛙主题皮肤（Opt-in 独立皮肤层：data-skin="milk_frog"）
+   - 默认关闭时对标准 4 套护眼主题 0 侵入
+   - 日间：奶油柔黄（奶蛙肚皮色）× 豆绿点缀（奶蛙眼眶色），高级耐看不刺眼
+   - 夜间（叠加 OLED / 临时夜读）：古典暗夜油画奶蛙调（深炭棕 × 暗金 × 橄榄绿）
+   ========================================================================== */
+
+/* ── 设置页入口卡（任何主题下均可见，用来主动开启/关闭奶蛙皮肤） ── */
+.frog-skin-card {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 16px;
+  margin: 12px 0 6px;
+  border-radius: var(--r-lg, 16px);
+  background: linear-gradient(135deg, rgba(253, 248, 231, 0.72), rgba(244, 234, 204, 0.42));
+  border: 1px solid rgba(154, 120, 42, 0.22);
+  transition: border-color 220ms ease, box-shadow 220ms ease, background 220ms ease;
+}
+:root:is([data-theme="oled_black"], [data-night-override="1"]) .frog-skin-card {
+  background: linear-gradient(135deg, rgba(30, 27, 36, 0.92), rgba(22, 20, 27, 0.85));
+  border-color: rgba(223, 182, 78, 0.24);
+}
+.frog-skin-card.is-active {
+  border-color: #5A8F3D;
+  box-shadow: 0 0 0 1px rgba(90, 143, 61, 0.22), 0 6px 18px rgba(90, 143, 61, 0.1);
+}
+:root:is([data-theme="oled_black"], [data-night-override="1"]) .frog-skin-card.is-active {
+  border-color: #8EC462;
+  box-shadow: 0 0 0 1px rgba(142, 196, 98, 0.24), 0 6px 18px rgba(0, 0, 0, 0.36);
+}
+.frog-skin-preview {
+  width: 48px;
+  height: 48px;
+  flex-shrink: 0;
+  border-radius: 13px;
+  display: grid;
+  place-items: center;
+  background: #FFFCF5;
+  box-shadow: 0 2px 8px rgba(36, 32, 24, 0.1);
+  overflow: hidden;
+}
+:root:is([data-theme="oled_black"], [data-night-override="1"]) .frog-skin-preview {
+  background: #181A22;
+}
+.frog-skin-preview .sumi-frog {
+  width: 48px;
+  height: 48px;
+  display: block;
+}
+.frog-skin-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.frog-skin-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--ink);
+}
+.frog-skin-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(90, 143, 61, 0.14);
+  color: #386322;
+}
+:root:is([data-theme="oled_black"], [data-night-override="1"]) .frog-skin-pill {
+  background: rgba(142, 196, 98, 0.2);
+  color: #A6D97C;
+}
+.frog-skin-sub {
+  margin-top: 2px;
+  font-size: 12.5px;
+  color: var(--ink-2);
+  line-height: 1.45;
+}
+
+/* ==========================================================================
+   日间奶蛙皮肤色板：奶油柔黄（奶蛙肚皮）× 豆绿点缀（奶蛙眼眶）
+   ========================================================================== */
+:root[data-skin="milk_frog"] {
+  --bg: #FDF8E7;
+  --bg-secondary: #F5ECCE;
+  --bg-elevated: #FFFDF5;
+  --bg-muted: #EFE4BE;
+
+  --ink: #242018;
+  --ink-2: #5D5544;
+  --ink-3: #8D846D;
+
+  --accent: #5A8F3D;
+  --accent-text: #44732B;
+  --accent-hover: #4A7A30;
+  --accent-soft: rgba(90, 143, 61, 0.14);
+  --accent-ink: #FFFDF5;
+
+  --cta-bg: #262119;
+  --cta-hover: #3B3327;
+  --cta-ink: #FFFDF5;
+
+  --sumi-accent: #5A8F3D;
+  --sumi-panel: #F3E9C9;
+  --sumi-active: #FFFDF5;
+  --sumi-shadow: 0 2px 4px rgba(84, 62, 16, 0.06), 0 8px 22px rgba(84, 62, 16, 0.08);
+
+  --border-hairline: rgba(145, 114, 38, 0.15);
+  --border-subtle: rgba(145, 114, 38, 0.2);
+  --sep: rgba(145, 114, 38, 0.15);
+  --sep-strong: rgba(145, 114, 38, 0.28);
+
+  --fill: rgba(145, 114, 38, 0.09);
+  --fill-2: rgba(145, 114, 38, 0.15);
+  --fill-3: rgba(145, 114, 38, 0.22);
+
+  --glass: rgba(253, 248, 231, 0.88);
+  --glass-thick: rgba(255, 253, 245, 0.94);
+  --glass-border: rgba(145, 114, 38, 0.18);
+  --glass-highlight: rgba(255, 255, 255, 0.82);
+
+  --ring: rgba(90, 143, 61, 0.34);
+}
+
+/* ==========================================================================
+   夜间奶蛙皮肤色板：古典暗夜油画奶蛙调（深炭棕 × 暗金 × 橄榄绿）
+   ========================================================================== */
+:root[data-skin="milk_frog"]:is([data-theme="oled_black"], [data-night-override="1"]) {
+  --bg: #0D0C10;
+  --bg-secondary: #15141A;
+  --bg-elevated: #1C1A23;
+  --bg-muted: #26232F;
+
+  --ink: #F4EFE0;
+  --ink-2: #B8B09A;
+  --ink-3: #837C6A;
+
+  --accent: #8EC462;
+  --accent-text: #A6D97C;
+  --accent-hover: #9DD172;
+  --accent-soft: rgba(142, 196, 98, 0.18);
+  --accent-ink: #121510;
+
+  --cta-bg: #F2EAD4;
+  --cta-hover: #E5D9BA;
+  --cta-ink: #1C1812;
+
+  --sumi-accent: #DFB64E;
+  --sumi-panel: #1F1D27;
+  --sumi-active: #302C3A;
+  --sumi-shadow: 0 2px 10px rgba(0, 0, 0, 0.42);
+
+  --border-hairline: rgba(223, 182, 78, 0.15);
+  --border-subtle: rgba(223, 182, 78, 0.21);
+  --sep: rgba(223, 182, 78, 0.15);
+  --sep-strong: rgba(223, 182, 78, 0.28);
+
+  --fill: rgba(223, 182, 78, 0.1);
+  --fill-2: rgba(223, 182, 78, 0.16);
+  --fill-3: rgba(223, 182, 78, 0.24);
+
+  --glass: rgba(18, 17, 23, 0.88);
+  --glass-thick: rgba(28, 26, 35, 0.94);
+  --glass-border: rgba(223, 182, 78, 0.2);
+  --glass-highlight: rgba(255, 240, 190, 0.1);
+
+  --ring: rgba(142, 196, 98, 0.36);
+}
+
+/* ── 1. 底部/侧栏导航胶囊 Q 弹果冻感 + 激活图标微弹 ── */
+:root[data-skin="milk_frog"] #bottom-nav .nav-liquid-pill,
+:root[data-skin="milk_frog"] #sidebar-links .nav-liquid-pill {
+  transition: transform 360ms cubic-bezier(0.34, 1.38, 0.64, 1),
+              width 340ms cubic-bezier(0.34, 1.32, 0.64, 1);
+  box-shadow: 0 2px 8px rgba(90, 143, 61, 0.14), inset 0 0 0 1px rgba(90, 143, 61, 0.22);
+}
+:root[data-skin="milk_frog"] #bottom-nav .bottom-nav-item.active .icon,
+:root[data-skin="milk_frog"] #sidebar-links .sidebar-item.active .icon {
+  animation: frog-tab-pop 320ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+@keyframes frog-tab-pop {
+  0% { transform: scale(0.84); }
+  55% { transform: scale(1.16) rotate(-5deg); }
+  100% { transform: none; }
+}
+
+/* ── 2. 开关滑块奶蛙化（打开后变成豆绿轨道，圆形滑块上透出两颗极微妙的小绿眼点） ── */
+:root[data-skin="milk_frog"] .switch input:checked + .switch-track {
+  background: var(--accent);
+}
+:root[data-skin="milk_frog"] .switch input:checked + .switch-track::after {
+  background:
+    radial-gradient(circle at 36% 48%, #4C8033 0 2px, transparent 2.4px),
+    radial-gradient(circle at 64% 48%, #4C8033 0 2px, transparent 2.4px),
+    #FFFDF5;
+}
+:root[data-skin="milk_frog"]:is([data-theme="oled_black"], [data-night-override="1"]) .switch input:checked + .switch-track::after {
+  background:
+    radial-gradient(circle at 36% 48%, #8EC462 0 2px, transparent 2.4px),
+    radial-gradient(circle at 64% 48%, #8EC462 0 2px, transparent 2.4px),
+    #1B1922;
+}
+
+/* ── 2b. Toast 轻提示奶蛙化（成功狂笑 / 报错战斗脸 / 普通呆滞凝视） ── */
+.toast.is-frog-toast {
+  gap: 8px;
+  padding-left: 10px;
+}
+.toast-frog-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+}
+.toast-frog-icon .sumi-frog {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  display: block;
+}
+:root[data-skin="milk_frog"] .toast.is-frog-toast {
+  background: var(--glass-thick);
+  color: var(--ink);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--sumi-shadow);
+}
+
+/* ── 2c. 全站细部收色（清零泛蓝漏色，统一奶油/暗夜油画奶蛙调） ── */
+:root[data-skin="milk_frog"] .chip.active,
+:root[data-skin="milk_frog"] .badge-accent,
+:root[data-skin="milk_frog"] .book-select-dot {
+  border-color: var(--accent);
+}
+:root[data-skin="milk_frog"] .modal-panel,
+:root[data-skin="milk_frog"] .scrubber-preview-card {
+  background: var(--bg-elevated);
+  border-color: var(--border-subtle);
+}
+:root[data-skin="milk_frog"] .reader-bookmark-ribbon.is-frog-ribbon {
+  color: var(--accent, #5A8F3D);
+  z-index: calc(var(--z-reader-hud, 50) + 2);
+  filter: drop-shadow(0 4px 10px rgba(36, 32, 24, 0.22));
+}
+:root[data-skin="milk_frog"] .frog-scrubber-rider.is-edge-bonk {
+  animation: frog-edge-bonk 300ms cubic-bezier(.22, .9, .32, 1.25);
+}
+@keyframes frog-edge-bonk {
+  0% { transform: scale(1); }
+  30% { transform: scale(1.22, 0.86) rotate(-8deg); }
+  65% { transform: scale(0.92, 1.14) rotate(6deg); }
+  100% { transform: scale(1); }
+}
+
+/* ── 3. 进度条奶油金 → 豆绿柔和渐变 ── */
+:root[data-skin="milk_frog"] .book-cover-progress-fill,
+:root[data-skin="milk_frog"] .sumi-line-fill,
+:root[data-skin="milk_frog"] .progress-fill {
+  background: linear-gradient(90deg, #E8B838 0%, #6AA14B 100%);
+}
+
+/* ── 4. 阅读器进度条「奶蛙头滑块」（快拖狂笑，松手秒开战斗脸！） ── */
+.reader-scrubber-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  min-width: 44px;
+}
+.reader-scrubber-wrap .reader-scrubber {
+  width: 100%;
+}
+.frog-scrubber-rider {
+  display: none;
+  position: absolute;
+  top: 50%;
+  left: var(--frog-scrub-pct, 0%);
+  width: 28px;
+  height: 28px;
+  margin-left: -14px;
+  margin-top: -14px;
+  pointer-events: none;
+  z-index: 3;
+  transition: transform 140ms cubic-bezier(.22, .9, .32, 1.2);
+}
+.frog-scrubber-rider .sumi-frog {
+  display: block;
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  box-shadow: 0 2px 7px rgba(36, 32, 24, 0.22);
+}
+:root[data-skin="milk_frog"] .frog-scrubber-rider {
+  display: block;
+}
+:root[data-skin="milk_frog"] .reader-scrubber {
+  accent-color: var(--accent);
+}
+:root[data-skin="milk_frog"] .reader-scrubber::-webkit-slider-thumb {
+  opacity: 0;
+}
+:root[data-skin="milk_frog"] .reader-scrubber::-moz-range-thumb {
+  opacity: 0;
+}
+:root[data-skin="milk_frog"] .frog-scrubber-rider.is-tilt-l {
+  transform: scale(1.12) rotate(-10deg);
+}
+:root[data-skin="milk_frog"] .frog-scrubber-rider.is-tilt-r {
+  transform: scale(1.12) rotate(10deg);
+}
+:root[data-skin="milk_frog"] .frog-scrubber-rider.is-scrub-laugh {
+  transform: scale(1.24);
+}
+:root[data-skin="milk_frog"] .frog-scrubber-rider.is-scrub-snap {
+  transform: scale(1.14);
+}
+
+/* ── 5. 读完一卷「奶蛙狂笑圆章」 ── */
+.reader-complete-seal.is-frog-seal {
+  position: relative;
+  width: 118px;
+  height: 118px;
+  display: grid;
+  place-items: center;
+}
+.reader-complete-seal.is-frog-seal .frog-seal-ring {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.reader-complete-seal.is-frog-seal .frog-seal-face {
+  position: relative;
+  z-index: 1;
+  width: 64px;
+  height: 64px;
+  margin-top: -6px;
+}
+.reader-complete-seal.is-frog-seal .frog-seal-face .sumi-frog {
+  width: 64px;
+  height: 64px;
+  display: block;
+}
+.reader-complete-seal.is-frog-seal .frog-seal-face .sumi-frog-bg { fill: none; }
+.reader-complete-seal.is-frog-seal .frog-seal-tag {
+  position: absolute;
+  bottom: 11px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 2;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--accent, #5A8F3D);
+  color: #FFFDF5;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  white-space: nowrap;
+}
+
+/* ── 6. 书架底部「探头暗中观察」隐藏彩蛋（仅奶蛙皮肤可见，平时完全隐身） ── */
+.sumi-shelf-peeker {
+  display: none;
+}
+:root[data-skin="milk_frog"] .sumi-shelf-peeker {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin: 28px auto 0;
+  padding-top: 8px;
+  width: min(260px, 100%);
+  overflow: hidden;
+  border-bottom: 1px solid var(--border-hairline);
+}
+:root[data-skin="milk_frog"] .sumi-shelf-peeker-btn {
+  display: inline-flex;
+  align-items: flex-end;
+  justify-content: center;
+  width: 72px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  overflow: hidden;
+  -webkit-tap-highlight-color: transparent;
+  transform: translateY(34px);
+  opacity: 0;
+  transition: transform 420ms cubic-bezier(0.22, 1, 0.36, 1), opacity 320ms ease;
+}
+:root[data-skin="milk_frog"] .sumi-shelf-peeker.is-peeking .sumi-shelf-peeker-btn {
+  transform: translateY(6px);
+  opacity: 1;
+}
+:root[data-skin="milk_frog"] .sumi-shelf-peeker-btn .sumi-frog {
+  width: 68px;
+  height: 68px;
+  margin-bottom: -24px;
+  display: block;
+}
+:root[data-skin="milk_frog"] .sumi-shelf-peeker-btn .sumi-frog-bg { fill: none; }
+:root[data-skin="milk_frog"] .sumi-shelf-peeker-btn.is-convulse,
+:root[data-skin="milk_frog"] .sumi-shelf-peeker-btn.is-battle-snap,
+:root[data-skin="milk_frog"] .sumi-shelf-peeker-btn.is-fainted {
+  overflow: visible;
+  height: 68px;
+}
+:root[data-skin="milk_frog"] .sumi-shelf-peeker-btn.is-convulse .sumi-frog,
+:root[data-skin="milk_frog"] .sumi-shelf-peeker-btn.is-battle-snap .sumi-frog,
+:root[data-skin="milk_frog"] .sumi-shelf-peeker-btn.is-fainted .sumi-frog {
+  margin-bottom: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root[data-skin="milk_frog"] #bottom-nav .bottom-nav-item.active .icon,
+  :root[data-skin="milk_frog"] #sidebar-links .sidebar-item.active .icon { animation: none !important; }
+  :root[data-skin="milk_frog"] .sumi-shelf-peeker-btn { transition: none !important; transform: translateY(6px); opacity: 1; }
+}

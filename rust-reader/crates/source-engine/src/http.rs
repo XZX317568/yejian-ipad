@@ -21,6 +21,7 @@ use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::network::{self, RoutePlan};
 use reqwest::Method;
 use reqwest::blocking::{Client, RequestBuilder};
 use reqwest::header::{HeaderName, HeaderValue};
@@ -265,6 +266,8 @@ impl NetResponseData {
 #[derive(Clone)]
 pub struct NativeHttp {
     client: Arc<Client>,
+    user_agent: Arc<str>,
+    share_jar: bool,
     max_body_bytes: usize,
 }
 
@@ -302,6 +305,8 @@ impl NativeHttp {
         let client = build_client_with_proxy(user_agent, None, jar.is_some())?;
         Ok(Self {
             client: Arc::new(client),
+            user_agent: Arc::from(user_agent),
+            share_jar: jar.is_some(),
             max_body_bytes,
         })
     }
@@ -331,6 +336,7 @@ impl NativeHttp {
         method: Method,
         request: &NetRequestData,
         timeout_ms_override: Option<u64>,
+        route: &str,
     ) -> Result<NetResponseData, String> {
         let mut builder: RequestBuilder = client.request(method, parsed.clone());
         for (name, value) in &request.headers {
@@ -369,9 +375,12 @@ impl NativeHttp {
         let timeout_ms = timeout_ms_override
             .map(|o| o.min(base_timeout))
             .unwrap_or(base_timeout);
-        builder = builder.timeout(Duration::from_millis(timeout_ms));
-
-        let response = builder.send().map_err(|e| describe_transport_error(&e))?;
+        let mut outgoing = builder.build().map_err(|e| describe_transport_error(&e))?;
+        let timeout = Duration::from_millis(timeout_ms);
+        *outgoing.timeout_mut() = Some(network::begin_attempt(route, timeout)?);
+        let response = client
+            .execute(outgoing)
+            .map_err(|e| describe_transport_error(&e))?;
         let status_code = response.status().as_u16();
         let final_url = Some(response.url().to_string());
         let headers: Vec<(String, String)> = response
@@ -427,72 +436,77 @@ impl NativeHttp {
 
         let source_id = crate::network::current_source_id();
         let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
-        let plan = crate::network::resolve_route_plan(source_id.as_deref(), &parsed);
+        let (plan, winner) = network::request_plan(source_id.as_deref(), &parsed);
         let started = std::time::Instant::now();
-
-        let (active_client, active_proxy, route_label, result) = match plan {
-            crate::network::RoutePlan::Direct => {
-                let res = self.execute_once(&self.client, &parsed, method.clone(), &request, None);
-                (Arc::clone(&self.client), None, "direct".to_string(), res)
+        let probing = network::probing();
+        let invalidate = || {
+            if let (Some(winner), Some(id)) = (&winner, source_id.as_deref()) {
+                winner.invalidate(id);
             }
-            crate::network::RoutePlan::Proxy(profile) => {
-                let pclient = crate::network::get_pooled_client(Some(&profile))?;
+        };
+        // Probe clients have a stricter redirect policy, even if NativeHttp was
+        // created before this scope. Never place them in the daily pool.
+        let client_for = |proxy: Option<&network::ProxyProfile>| {
+            if probing {
+                return build_client(
+                    &self.user_agent,
+                    proxy.map(|p| (p.url.as_str(), p.username.as_deref(), p.password.as_deref())),
+                    self.share_jar,
+                    true,
+                )
+                .map(Arc::new)
+                .map_err(|e| e.to_string());
+            }
+            match proxy {
+                None => Ok(self.client.clone()),
+                Some(p) => network::get_pooled_client(Some(p)).inspect_err(|_| invalidate()),
+            }
+        };
+        let send = |client: &Client, timeout, label: &str| {
+            self.execute_once(client, &parsed, method.clone(), &request, timeout, label)
+        };
+        let (active_client, active_proxy, route_label, result) = match plan {
+            RoutePlan::Blocked(reason) => return Err(reason.into()),
+            RoutePlan::Direct => {
+                let client = client_for(None)?;
+                let res = send(&client, None, "direct");
+                (client, None, "direct".to_string(), res)
+            }
+            RoutePlan::Proxy(profile) => {
+                let pclient = client_for(Some(&profile))?;
                 let label = format!("proxy:{}", profile.id);
-                let res = self.execute_once(&pclient, &parsed, method.clone(), &request, None);
+                let res = send(&pclient, None, &label);
                 (pclient, Some(profile), label, res)
             }
-            crate::network::RoutePlan::AutoFallback {
+            RoutePlan::AutoFallback {
                 proxy,
                 probe_timeout_ms,
             } => {
-                // Step 1: Fast direct probe
-                match self.execute_once(
-                    &self.client,
-                    &parsed,
-                    method.clone(),
-                    &request,
-                    Some(probe_timeout_ms),
-                ) {
-                    Ok(resp) => (
-                        Arc::clone(&self.client),
-                        None,
-                        "direct".to_string(),
-                        Ok(resp),
-                    ),
-                    Err(_direct_err) => {
-                        // Step 2: Transparent proxy fallback + learn winning route for host
-                        let pclient = crate::network::get_pooled_client(Some(&proxy))?;
-                        let res = self.execute_once(
-                            &pclient,
-                            &parsed,
-                            method.clone(),
-                            &request,
-                            None,
-                        );
-                        if res.is_ok() {
-                            crate::network::learn_host_proxy_route(&host, &proxy.id);
+                let direct = client_for(None)?;
+                match send(&direct, Some(probe_timeout_ms), "direct") {
+                    Ok(resp) => (direct, None, "direct".to_string(), Ok(resp)),
+                    Err(_) => {
+                        let pclient = client_for(Some(&proxy))?;
+                        let label = format!("proxy:{}", proxy.id);
+                        let res = send(&pclient, None, &label);
+                        if !probing && res.is_ok() {
+                            network::learn_host_proxy_route(&host, &proxy.id);
                         }
-                        let label = format!("auto->proxy:{}", proxy.id);
-                        (pclient, Some(proxy), label, res)
+                        (pclient, Some(proxy), format!("auto->{label}"), res)
                     }
                 }
             }
         };
 
-        // If a learned/configured proxy fails completely, forget cached host route
-        if result.is_err() && active_proxy.is_some() {
-            crate::network::forget_host_proxy_route(&host);
-            let elapsed = started.elapsed().as_millis() as u64;
-            crate::network::record_request_telemetry(
-                source_id.as_deref(),
-                elapsed,
-                false,
-                None,
-                &route_label,
-                false,
-                false,
-            );
+        // No daily telemetry, route mutation, retry or challenge handling.
+        if probing {
             return result;
+        }
+        if result.is_err() {
+            invalidate();
+            if active_proxy.is_some() {
+                network::forget_host_proxy_route(&host);
+            }
         }
 
         let mut resp = match result {
@@ -523,7 +537,7 @@ impl NativeHttp {
                 if wait_ms > 0 {
                     std::thread::sleep(Duration::from_millis(wait_ms));
                 }
-                match self.execute_once(&active_client, &parsed, method.clone(), &request, None) {
+                match send(&active_client, None, &route_label) {
                     Ok(next) => {
                         resp = next;
                         if !is_transient_retryable_status(resp.status_code)
@@ -556,13 +570,7 @@ impl NativeHttp {
                     ) {
                         Ok(Some(_solved)) => {
                             // Retry original request transparently with newly injected cf_clearance + UA
-                            if let Ok(retried) = self.execute_once(
-                                &active_client,
-                                &parsed,
-                                method.clone(),
-                                &request,
-                                None,
-                            ) {
+                            if let Ok(retried) = send(&active_client, None, &route_label) {
                                 resp = retried;
                                 if !is_challenge(resp.status_code, &resp.headers, &resp.body) {
                                     cf_solved = true;
@@ -586,6 +594,9 @@ impl NativeHttp {
 
         let elapsed = started.elapsed().as_millis() as u64;
         let ok = (200..=399).contains(&resp.status_code) && (!hit_cf || cf_solved);
+        if !ok {
+            invalidate();
+        }
         crate::network::record_request_telemetry(
             source_id.as_deref(),
             elapsed,
@@ -607,11 +618,36 @@ pub(crate) fn build_client_with_proxy(
     proxy: Option<(&str, Option<&str>, Option<&str>)>,
     share_jar: bool,
 ) -> Result<Client, crate::SourceError> {
+    build_client(user_agent, proxy, share_jar, false)
+}
+
+fn build_client(
+    user_agent: &str,
+    proxy: Option<(&str, Option<&str>, Option<&str>)>,
+    share_jar: bool,
+    probe: bool,
+) -> Result<Client, crate::SourceError> {
+    // reqwest redirects run on its own executor, outside our TLS. Never
+    // carry a probe route to another host (including private destinations).
+    let redirects = if probe {
+        reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10
+                || attempt.previous().first().and_then(url::Url::host_str)
+                    != attempt.url().host_str()
+            {
+                attempt.error("probe redirect denied")
+            } else {
+                attempt.follow()
+            }
+        })
+    } else {
+        reqwest::redirect::Policy::limited(10)
+    };
     let mut builder = Client::builder()
         .user_agent(user_agent)
         .tls_backend_preconfigured(build_tls_config()?)
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .connect_timeout(Duration::from_secs(20));
+        .redirect(redirects)
+        .connect_timeout(Duration::from_secs(if probe { 8 } else { 20 }));
     builder = match proxy {
         Some((proxy_url, user, pass)) => {
             let mut p = reqwest::Proxy::all(proxy_url).map_err(|e| {

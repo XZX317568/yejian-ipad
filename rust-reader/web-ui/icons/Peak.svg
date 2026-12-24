@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 256 256">
+  <title>奶蛙抱书 · 雪山</title>
+  <rect x="0" y="0" width="256" height="256" rx="0" fill="#FFFCF5"/>
+  <g transform="rotate(-6 128 115)">
+    <path d="M44 155C45 132 59 119 61 93C64 52 87 28 128 28C169 28 192 52 195 93C197 119 211 132 212 155Z" fill="#FFCA41"/>
+    <circle cx="91.5" cy="81" r="17" fill="#80AF5F"/><circle cx="89.8" cy="82.6" r="10.4" fill="#101416"/><circle cx="164.5" cy="81" r="17" fill="#80AF5F"/><circle cx="166.2" cy="82.6" r="10.4" fill="#101416"/>
+    <path d="M109 102Q128 105.5 147 102" stroke="#191A18" stroke-width="3.7" stroke-linecap="round" fill="none"/>
+  </g>
+  <path fill="#FFCA41" d="M52 125C29 148 31 178 59 195Q128 211 192 196C222 189 225 146 198 118L177 111L75 116Z"/><path fill="#FFF0BE" d="M78 177C78 141 96 118 128 118C161 118 178 143 178 178L168 190Q128 204 88 190Z"/>
+  <g transform="rotate(-10 128 170)"><rect x="65" y="116" width="124" height="104" rx="10" fill="#3496BD"/><rect x="70" y="120" width="115" height="98" rx="7" fill="#FFFDF3"/><rect x="65" y="127" width="124" height="93" rx="9" fill="#78CBE5"/><path fill="#3496BD" d="M75 127H86V220H75Q65 220 65 210V137Q65 127 75 127Z"/><path fill="none" stroke="#FFF0CC" stroke-width="4.8" stroke-linecap="round" stroke-linejoin="round" d="M75 144V161"/><circle cx="157" cy="152" r="13" fill="#FFF09C"/><path fill="#3157A0" d="M86 205L129 147Q132 143 135 147L183 208L170 220H86Z"/><path fill="#FFFDF3" d="M110 173L129 147Q132 143 135 147L157 175L142 170L136 177L126 170L120 175Z"/><path fill="#1F4079" d="M86 181Q123 201 164 205L168 220H86Z"/><path fill="#337C86" d="M86 209Q137 201 171 181L176 216L169 220H86Z"/><path fill="none" stroke="#FFFDF3" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" d="M97 151H111"/></g>
+  <path fill="#FFCA41" d="M55 140Q28 150 35 186Q39 207 67 209C94 211 98 181 74 179L60 178Q52 164 55 140Z"/><g transform="translate(256 -10) scale(-1 1)"><path fill="#FFCA41" d="M55 140Q28 150 35 186Q39 207 67 209C94 211 98 181 74 179L60 178Q52 164 55 140Z"/></g>
+</svg>

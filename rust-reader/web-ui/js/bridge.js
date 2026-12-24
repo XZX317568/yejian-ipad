@@ -1,10 +1,14 @@
 /* ==========================================================================
-   页间 v6 · iOS 原生 WKWebView Bridge + 桌面浏览器优雅降级
-   支持：pickFiles, shareFile, openWebVerify, setKeepAwake, setStatusBarHidden, haptic
+   页间 v6 · iOS / Android 原生 WebView Bridge + 桌面浏览器优雅降级
+   支持：pickFiles, shareFile, openWebVerify, savePageImage, setKeepAwake,
+         setStatusBarHidden, setReaderActive, haptic
    ========================================================================== */
+
+import { api } from './api.js';
 
 const pendingCalls = new Map();
 let callCounter = 0;
+const MAX_SAVE_IMAGE_BYTES = 32 * 1024 * 1024;
 
 function getNativeHandler() {
   try {
@@ -18,16 +22,130 @@ export function isIosNative() {
   return Boolean(getNativeHandler());
 }
 
-// 供 Swift 壳异步回传结果的全局回调入口
-window.__yejianNativeCallback = function __yejianNativeCallback(callId, ok, payload) {
+function getAndroidIconBridge() {
+  try {
+    const native = window.sumiAndroid;
+    return native && typeof native.getAppIcon === 'function' && typeof native.setAppIcon === 'function'
+      ? native
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function getAndroidNativeBridge() {
+  try {
+    const native = window.sumiNative;
+    return native && typeof native === 'object' ? native : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isAndroidNative() {
+  return Boolean(getAndroidIconBridge() || getAndroidNativeBridge());
+}
+
+export function hasNativeAppIcon() {
+  return Boolean(getAndroidIconBridge()) || isIosNative();
+}
+
+// 供 iOS Swift / Android Java 原生壳异步回传结果的全局回调入口
+function handleNativeCallback(callId, ok, payload) {
   const entry = pendingCalls.get(callId);
   if (!entry) return;
   pendingCalls.delete(callId);
   if (ok) entry.resolve(payload);
   else entry.reject(new Error(typeof payload === 'string' ? payload : (payload?.error || '原生操作已取消')));
-};
+}
+
+function ensureNativeCallback() {
+  if (typeof window !== 'undefined') {
+    window.__yejianNativeCallback = handleNativeCallback;
+  }
+}
+
+ensureNativeCallback();
+
+function callAndroidAsync(invoker, timeoutMs = 180000) {
+  ensureNativeCallback();
+  const id = `cb_${++callCounter}_${Date.now()}`;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pendingCalls.delete(id);
+      reject(new Error('原生桥接响应超时'));
+    }, timeoutMs);
+    pendingCalls.set(id, {
+      resolve: (val) => { clearTimeout(timer); resolve(val); },
+      reject: (err) => { clearTimeout(timer); reject(err); },
+    });
+    try {
+      invoker(id);
+    } catch (err) {
+      clearTimeout(timer);
+      pendingCalls.delete(id);
+      reject(err);
+    }
+  });
+}
+
+function bytesToBase64(bytes) {
+  if (typeof btoa !== 'function' && typeof Buffer !== 'undefined') {
+    return Buffer.from(bytes).toString('base64');
+  }
+  let binary = '';
+  const chunkSize = 0x4000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const sub = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    binary += String.fromCharCode.apply(null, sub);
+  }
+  return btoa(binary);
+}
+
+async function extractImageBase64(blobOrDataUrl) {
+  if (typeof blobOrDataUrl === 'string') {
+    const match = blobOrDataUrl.trim().match(/^data:([^;,]+);base64,(.+)$/is);
+    if (!match) {
+      throw new Error('无效的图片 Data URL');
+    }
+    const mimeType = match[1].trim().toLowerCase();
+    const base64Data = match[2].replace(/\s+/g, '');
+    const approxBytes = Math.floor((base64Data.length * 3) / 4);
+    if (!base64Data || approxBytes > MAX_SAVE_IMAGE_BYTES) {
+      throw new Error('图片体积超出 32 MiB 限制');
+    }
+    return { base64Data, mimeType };
+  }
+  if (blobOrDataUrl && typeof blobOrDataUrl.arrayBuffer === 'function') {
+    if (typeof blobOrDataUrl.size === 'number' && blobOrDataUrl.size > MAX_SAVE_IMAGE_BYTES) {
+      throw new Error('图片体积超出 32 MiB 限制');
+    }
+    const buf = await blobOrDataUrl.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    if (bytes.byteLength === 0 || bytes.byteLength > MAX_SAVE_IMAGE_BYTES) {
+      throw new Error('图片体积无效或超出 32 MiB 限制');
+    }
+    const mimeType = String(blobOrDataUrl.type || 'image/jpeg').trim().toLowerCase() || 'image/jpeg';
+    return { base64Data: bytesToBase64(bytes), mimeType };
+  }
+  throw new Error('不支持的图片数据类型');
+}
+
+function hasValidCookies(cookies) {
+  if (Array.isArray(cookies)) {
+    return cookies.some((item) => typeof item === 'string' && item.includes('='));
+  }
+  if (typeof cookies === 'string') {
+    return cookies.trim().length > 0 && cookies.includes('=');
+  }
+  if (cookies && typeof cookies === 'object') {
+    return Object.keys(cookies).length > 0;
+  }
+  return false;
+}
 
 function postNative(action, params = {}, expectReply = false) {
+  ensureNativeCallback();
   const handler = getNativeHandler();
   if (!handler) return Promise.resolve(null);
   if (!expectReply) {
@@ -94,6 +212,36 @@ function browserPickFiles({ accept = '.cbz,.cbr,.cbt,.zip', multiple = true } = 
 
 export const bridge = {
   isIosNative,
+  isAndroidNative,
+  hasNativeAppIcon,
+
+  async getAppIcon() {
+    const android = getAndroidIconBridge();
+    if (android) {
+      const raw = android.getAppIcon();
+      return typeof raw === 'string' ? JSON.parse(raw) : raw;
+    }
+    if (isIosNative()) {
+      return postNative('getAppIcon', {}, true);
+    }
+    return null;
+  },
+
+  async setAppIcon(id) {
+    const android = getAndroidIconBridge();
+    if (android) {
+      const raw = android.setAppIcon(String(id));
+      const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      if (parsed && parsed.ok === false) {
+        throw new Error(parsed.error || '系统未能更换桌面图标');
+      }
+      return parsed;
+    }
+    if (isIosNative()) {
+      return postNative('setAppIcon', { id: String(id) }, true);
+    }
+    return null;
+  },
 
   /**
    * 文件选择：iOS 优先调用 UIDocumentPickerViewController（返回路径或文件），
@@ -158,10 +306,54 @@ export const bridge = {
   },
 
   /**
-   * 过盾 / 网站登录验证：iOS 唤起独立模态 WKWebView 并将 Cookie 同步至 Rust；
+   * 过盾 / 网站登录验证：Android / iOS 唤起独立模态 WebView 并将 Cookie 同步至 Rust；
    * 桌面浏览器在新标签打开目标页并返回 { fallback: true } 提示展示手动 Cookie 回传框。
    */
   async openWebVerify(url, userAgent = '', sourceId = '') {
+    const android = getAndroidNativeBridge();
+    if (isAndroidNative() && android && typeof android.openWebVerify === 'function') {
+      try {
+        const res = await callAndroidAsync(
+          (cbId) => android.openWebVerify(
+            String(url || ''),
+            String(userAgent || ''),
+            String(sourceId || ''),
+            cbId,
+          ),
+          300000,
+        );
+        if (!res || res.cancelled) {
+          return { native: true, cancelled: true, ...(res?.error ? { error: res.error } : {}) };
+        }
+        const targetUrl = String(res.url || url || '').trim();
+        const actualUa = String(res.user_agent || userAgent || '').trim();
+        const cookies = res.cookies;
+        if (hasValidCookies(cookies)) {
+          await api.submitSourceCookies(
+            { url: targetUrl, cookies, user_agent: actualUa },
+            { silent: true },
+          );
+          return {
+            native: true,
+            cancelled: false,
+            synced: true,
+            url: targetUrl,
+            cookies,
+            user_agent: actualUa,
+          };
+        }
+        return {
+          native: true,
+          cancelled: false,
+          synced: false,
+          url: targetUrl,
+          cookies: Array.isArray(cookies) ? cookies : [],
+          user_agent: actualUa,
+        };
+      } catch (err) {
+        return { native: true, cancelled: true, synced: false, error: err?.message || '验证已取消' };
+      }
+    }
     if (isIosNative()) {
       try {
         const res = await postNative('openWebVerify', { url, userAgent, sourceId }, true);
@@ -170,27 +362,93 @@ export const bridge = {
         return { native: true, cancelled: true, error: err.message };
       }
     }
-    if (url) {
+    if (url && typeof window !== 'undefined' && typeof window.open === 'function') {
       window.open(url, '_blank', 'noopener,noreferrer');
     }
     return { native: false, fallback: true };
   },
 
+  /**
+   * 保存阅读器当前页原图到手机相册（Android 10+ 零权限 MediaStore，Android 7-9 系统分享面板；
+   * 桌面浏览器与 iOS 返回 { native: false, fallback: true } 由调用方走原有下载链路）。
+   */
+  async savePageImage(blobOrDataUrl, filename = 'sumi-page.jpg') {
+    const android = getAndroidNativeBridge();
+    if (!isAndroidNative() || !android || typeof android.saveImageToGallery !== 'function') {
+      return { native: false, fallback: true };
+    }
+    const { base64Data, mimeType } = await extractImageBase64(blobOrDataUrl);
+    const res = await callAndroidAsync(
+      (cbId) => android.saveImageToGallery(base64Data, mimeType, String(filename || 'sumi-page.jpg'), cbId),
+      30000,
+    );
+    if (res && res.ok === false) {
+      throw new Error(res.error || '保存图片到相册失败');
+    }
+    return {
+      native: true,
+      ok: Boolean(res?.ok ?? true),
+      saved: Boolean(res?.saved),
+      shared: Boolean(res?.shared),
+      location: res?.location || '',
+      filename: res?.filename || filename,
+    };
+  },
+
   setKeepAwake(enabled) {
+    const android = getAndroidNativeBridge();
+    if (android && typeof android.setKeepAwake === 'function') {
+      try {
+        android.setKeepAwake(Boolean(enabled));
+      } catch {
+        // 忽略原生不可用
+      }
+      return;
+    }
     if (isIosNative()) {
       postNative('setKeepAwake', { enabled: Boolean(enabled) }, false);
     }
   },
 
   setStatusBarHidden(hidden) {
+    const android = getAndroidNativeBridge();
+    if (android && typeof android.setStatusBarHidden === 'function') {
+      try {
+        android.setStatusBarHidden(Boolean(hidden));
+      } catch {
+        // 忽略原生不可用
+      }
+      return;
+    }
     if (isIosNative()) {
       postNative('setStatusBarHidden', { hidden: Boolean(hidden) }, false);
     }
   },
 
   haptic(style = 'light') {
+    const normalized = String(style || 'light');
+    const android = getAndroidNativeBridge();
+    if (android && typeof android.haptic === 'function') {
+      try {
+        android.haptic(normalized);
+      } catch {
+        // 忽略原生不可用
+      }
+      return;
+    }
     if (isIosNative()) {
-      postNative('haptic', { style }, false);
+      postNative('haptic', { style: normalized }, false);
+    }
+  },
+
+  setReaderActive(active) {
+    const android = getAndroidNativeBridge();
+    if (android && typeof android.setReaderActive === 'function') {
+      try {
+        android.setReaderActive(Boolean(active));
+      } catch {
+        // 忽略原生不可用
+      }
     }
   },
 };

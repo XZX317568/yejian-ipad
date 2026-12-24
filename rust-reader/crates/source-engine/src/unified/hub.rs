@@ -48,8 +48,15 @@ use crate::network::{
     register_cookie_persist_hook, set_active_network_config, with_source_context,
 };
 
+mod batch_preview;
+mod probes;
+mod watch;
+
 const STATE_FILENAME: &str = "unified-sources.json";
 const MAX_INDEX_REDIRECTS: u8 = 2;
+// Allocate once per installed script, including a fresh load of the hub. A
+// replacement may advertise exactly the same ID, URL and version as before.
+static NEXT_JS_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PersistedCookieSite {
@@ -78,6 +85,8 @@ struct HubStateFile {
     opds_servers: Vec<OpdsServerConfig>,
     #[serde(default)]
     js_sources: Vec<JsSourceMeta>,
+    #[serde(skip)]
+    js_instances: BTreeMap<String, u64>,
     #[serde(default)]
     enabled_overrides: BTreeMap<String, bool>,
     #[serde(default)]
@@ -86,6 +95,8 @@ struct HubStateFile {
     cookies: BTreeMap<String, PersistedCookieSite>,
     #[serde(default)]
     network_config: NetworkConfig,
+    #[serde(default)]
+    auto_check_sources: bool,
 }
 
 enum SourceRef {
@@ -106,12 +117,24 @@ struct HubInner {
     opds_clients: Mutex<HashMap<String, OpdsClient>>,
     js_runtimes: Mutex<HashMap<String, Arc<JsSourceRuntime>>>,
     latest_generation: AtomicU64,
+    probes: probes::ProbeCache,
+    state_writer: Mutex<()>,
+    install_writer: Mutex<()>,
 }
 
 /// Thread-safe unified coordinator for Aidoku, Suwayomi/Mihon, and JS sources.
 #[derive(Clone)]
 pub struct UnifiedSourceHub {
     inner: Arc<HubInner>,
+    trial: Option<Arc<TrialAdapters>>,
+}
+
+/// A fresh set of adapter instances per measurement. One site and one route
+/// per set. Neither the next trial nor the live reader can reuse its catalogue.
+#[derive(Default)]
+struct TrialAdapters {
+    js: Mutex<HashMap<String, Arc<JsSourceRuntime>>>,
+    wasm: Mutex<HashMap<String, Arc<SourceEngine>>>,
 }
 
 impl std::fmt::Debug for UnifiedSourceHub {
@@ -133,12 +156,19 @@ impl UnifiedSourceHub {
         std::fs::create_dir_all(&js_dir)?;
 
         let state_path = data_dir.join(STATE_FILENAME);
-        let state: HubStateFile = if state_path.is_file() {
+        let mut state: HubStateFile = if state_path.is_file() {
             let text = std::fs::read_to_string(&state_path)?;
             serde_json::from_str(&text).unwrap_or_default()
         } else {
             HubStateFile::default()
         };
+
+        for meta in &state.js_sources {
+            state.js_instances.insert(
+                meta.full_id.clone(),
+                NEXT_JS_INSTANCE.fetch_add(1, Ordering::Relaxed),
+            );
+        }
 
         // Replay persisted browser cookies & pinned UAs into shared HTTP jar.
         for site in state.cookies.values() {
@@ -169,6 +199,7 @@ impl UnifiedSourceHub {
         }
 
         let hub = Self {
+            trial: None,
             inner: Arc::new(HubInner {
                 data_dir: data_dir.to_path_buf(),
                 js_dir,
@@ -180,6 +211,9 @@ impl UnifiedSourceHub {
                 opds_clients: Mutex::new(opds_clients),
                 js_runtimes: Mutex::new(HashMap::new()),
                 latest_generation: AtomicU64::new(0),
+                probes: probes::ProbeCache::default(),
+                state_writer: Mutex::new(()),
+                install_writer: Mutex::new(()),
             }),
         };
 
@@ -199,18 +233,37 @@ impl UnifiedSourceHub {
     /// Lists every known source across Aidoku, Suwayomi/Mihon, and JS ecosystems.
     pub fn list_sources(&self) -> Vec<UnifiedSourceInfo> {
         let state = self.inner.state.lock().clone();
+        self.sources_in(&state)
+    }
+
+    /// Inventory and process-local JS installation IDs from one snapshot.
+    pub fn list_sources_with_js_instances(&self) -> (Vec<UnifiedSourceInfo>, BTreeMap<String, u64>) {
+        let state = self.inner.state.lock().clone();
+        (self.sources_in(&state), state.js_instances)
+    }
+
+    fn sources_in(&self, state: &HubStateFile) -> Vec<UnifiedSourceInfo> {
         let mut sources = Vec::new();
 
         // 1. Aidoku WASM sources from local catalog.
         if let Ok(installed_list) = self.inner.aidoku_catalog.list() {
             for inst in installed_list {
-                sources.push(aidoku_source_info(&inst, &state));
+                sources.push(aidoku_source_info(&inst, state));
             }
         }
 
         // 2. Cached Suwayomi/Mihon sources.
         for s in &state.suwayomi_sources {
             let mut info = s.clone();
+            // Older snapshots used the relay URL for missing upstream metadata.
+            if let Some(base) = &info.base_url
+                && state.suwayomi_servers.iter().any(|relay| {
+                    info.server_id.as_deref() == Some(relay.id.as_str())
+                        && relay.base_url.trim_end_matches('/') == base.trim_end_matches('/')
+                })
+            {
+                info.base_url = None;
+            }
             if let Some(&enabled) = state.enabled_overrides.get(&info.id) {
                 info.enabled = enabled;
             }
@@ -285,11 +338,15 @@ impl UnifiedSourceHub {
             let mut state = self.inner.state.lock();
             state.enabled_overrides.insert(id.to_string(), enabled);
         }
+        self.inner.probes.forget(id);
         self.persist_state()
     }
 
     pub fn remove_source(&self, id: &str) -> Result<()> {
-        match parse_source_ref(id)? {
+        let source = parse_source_ref(id)?;
+        let _writer = matches!(&source, SourceRef::Aidoku(_) | SourceRef::Js(_))
+            .then(|| self.inner.install_writer.lock());
+        match source {
             SourceRef::Aidoku(raw_id) => {
                 if let Some(engine) = self.inner.aidoku_engines.lock().remove(&raw_id) {
                     engine.close();
@@ -310,14 +367,18 @@ impl UnifiedSourceHub {
                 }
             }
             SourceRef::Js(raw_id) => {
-                self.inner.js_runtimes.lock().remove(id);
                 let removed = {
                     let mut state = self.inner.state.lock();
                     let pos = state
                         .js_sources
                         .iter()
                         .position(|m| m.full_id == id || m.raw_id == raw_id);
-                    pos.map(|idx| state.js_sources.remove(idx))
+                    pos.map(|idx| {
+                        let meta = state.js_sources.remove(idx);
+                        state.js_instances.remove(&meta.full_id);
+                        self.inner.js_runtimes.lock().remove(&meta.full_id);
+                        meta
+                    })
                 };
                 let Some(meta) = removed else {
                     return Err(anyhow::Error::new(SourceDiagnosis::not_found(format!(
@@ -339,6 +400,7 @@ impl UnifiedSourceHub {
             state.enabled_overrides.remove(id);
             state.health_records.remove(id);
         }
+        self.inner.probes.forget(id);
         self.persist_state()
     }
 
@@ -406,22 +468,60 @@ impl UnifiedSourceHub {
     // -----------------------------------------------------------------------
 
     pub fn list_aidoku_repos(&self) -> Vec<String> {
-        self.inner.state.lock().aidoku_repos.clone()
+        normalize_repo_list(&self.inner.state.lock().aidoku_repos)
     }
 
     pub fn add_aidoku_repo(&self, url: &str) -> Result<RepositoryIndex> {
-        let index = fetch_aidoku_index_following_redirects(url, 0)?;
+        let trimmed = url.trim();
+        let index = fetch_aidoku_index_following_redirects(trimmed, 0)?;
         {
             let mut state = self.inner.state.lock();
-            if !state.aidoku_repos.iter().any(|existing| existing == url) {
-                state.aidoku_repos.push(url.to_string());
+            if !state
+                .aidoku_repos
+                .iter()
+                .any(|existing| existing.trim() == trimmed)
+            {
+                state.aidoku_repos.push(trimmed.to_string());
             }
         }
         self.persist_state()?;
         Ok(index)
     }
 
+    pub fn remove_aidoku_repo(&self, url: &str) -> Result<bool> {
+        let target = url.trim();
+        if target.is_empty() {
+            return Ok(false);
+        }
+        let removed = {
+            let mut state = self.inner.state.lock();
+            let before = state.aidoku_repos.len();
+            state
+                .aidoku_repos
+                .retain(|existing| existing != url && existing.trim() != target);
+            state.aidoku_repos.len() < before
+        };
+        if removed {
+            self.persist_state()?;
+        }
+        Ok(removed)
+    }
+
+    pub fn fetch_aidoku_repo_index(&self, url: &str) -> Result<Value> {
+        let index = fetch_aidoku_index_following_redirects(url.trim(), 0)?;
+        serde_json::to_value(index)
+            .map_err(|e| anyhow!("serializing Aidoku repository index: {e}"))
+    }
+
     pub fn install_aidoku_from_url(&self, url: &str) -> Result<UnifiedSourceInfo> {
+        self.install_aidoku_from_url_checked(url, None)
+    }
+
+    pub fn install_aidoku_from_url_checked(
+        &self,
+        url: &str,
+        create_only: Option<&str>,
+    ) -> Result<UnifiedSourceInfo> {
         let parsed = url::Url::parse(url).map_err(|e| {
             anyhow::Error::new(SourceDiagnosis::broken(format!(
                 "invalid Aidoku package URL \"{url}\": {e}"
@@ -442,14 +542,23 @@ impl UnifiedSourceHub {
             timeout_ms: 30_000,
         });
         check_http_response(url, &resp)?;
-        self.install_aidoku_bytes(&resp.body)
+        self.install_aidoku_bytes_checked(&resp.body, create_only)
     }
 
     pub fn install_aidoku_bytes(&self, bytes: &[u8]) -> Result<UnifiedSourceInfo> {
+        self.install_aidoku_bytes_checked(bytes, None)
+    }
+
+    pub fn install_aidoku_bytes_checked(
+        &self,
+        bytes: &[u8],
+        create_only: Option<&str>,
+    ) -> Result<UnifiedSourceInfo> {
+        let _writer = self.inner.install_writer.lock();
         let installed = self
             .inner
             .aidoku_catalog
-            .install_aix_bytes(bytes)
+            .install_aix_bytes_checked(bytes, create_only)
             .map_err(|e| anyhow::Error::new(SourceDiagnosis::broken(e.to_string())))?;
         // Evict any cached engine for this source ID so the updated module loads fresh.
         if let Some(old) = self
@@ -460,6 +569,7 @@ impl UnifiedSourceHub {
         {
             old.close();
         }
+        self.inner.probes.forget(&format!("aidoku:{}", installed.manifest.id));
         let state = self.inner.state.lock().clone();
         Ok(aidoku_source_info(&installed, &state))
     }
@@ -597,7 +707,7 @@ impl UnifiedSourceHub {
     // -----------------------------------------------------------------------
 
     pub fn list_js_repos(&self) -> Vec<String> {
-        self.inner.state.lock().js_repos.clone()
+        normalize_repo_list(&self.inner.state.lock().js_repos)
     }
 
     pub fn import_js_source(
@@ -605,27 +715,60 @@ impl UnifiedSourceHub {
         script: &str,
         filename_hint: Option<&str>,
     ) -> Result<UnifiedSourceInfo> {
-        // First validate & extract metadata with in-memory prefs.
-        let probe = JsSourceRuntime::from_script(
+        self.import_js_source_checked(script, filename_hint, None)
+    }
+
+    pub fn import_js_source_checked(
+        &self,
+        script: &str,
+        filename_hint: Option<&str>,
+        create_only: Option<&str>,
+    ) -> Result<UnifiedSourceInfo> {
+        let prefs = JsPrefsStore::in_memory();
+        let probe = JsSourceRuntime::from_script_checked(
             script,
             filename_hint,
-            JsPrefsStore::in_memory(),
+            prefs.clone(),
             DEFAULT_JS_TIMEOUT,
+            create_only,
         )?;
-        let meta = probe.meta().clone();
-
-        std::fs::create_dir_all(&self.inner.js_dir)?;
+        let meta = probe.meta();
         let script_path = self.inner.js_dir.join(&meta.script_file);
-        std::fs::write(&script_path, script)?;
-
-        // Bind a persistent per-source prefs store and cache the live runtime.
         let prefs_path = self.inner.js_dir.join(format!("{}.prefs.json", meta.raw_id));
-        let runtime = Arc::new(JsSourceRuntime::from_script(
-            script,
-            filename_hint,
-            JsPrefsStore::open(prefs_path),
-            DEFAULT_JS_TIMEOUT,
-        )?);
+        let _writer = self.inner.install_writer.lock();
+        let runtime = if create_only.is_some() {
+            use std::io::Write;
+            let occupied = self.inner.state.lock().js_sources.iter().any(|m| {
+                m.full_id.eq_ignore_ascii_case(&meta.full_id)
+                    || m.raw_id.eq_ignore_ascii_case(&meta.raw_id)
+                    || m.script_file.eq_ignore_ascii_case(&meta.script_file)
+            });
+            if occupied || prefs_path.try_exists()? || script_path.try_exists()? {
+                return Err(anyhow!("JS 来源或文件已存在，已跳过以免覆盖"));
+            }
+            // Keep the validated instance. A second init could return a different ID.
+            let mut file = std::fs::File::create_new(&script_path)?;
+            let result = file.write_all(script.as_bytes());
+            drop(file);
+            if let Err(err) = result
+                .map_err(anyhow::Error::from)
+                .and_then(|_| prefs.bind_new(prefs_path))
+            {
+                let _ = std::fs::remove_file(&script_path);
+                return Err(err);
+            }
+            Arc::new(probe)
+        } else {
+            // Manual upgrades retain the existing preferences and replacement semantics.
+            std::fs::create_dir_all(&self.inner.js_dir)?;
+            std::fs::write(&script_path, script)?;
+            Arc::new(JsSourceRuntime::from_script(
+                script,
+                filename_hint,
+                JsPrefsStore::open(prefs_path),
+                DEFAULT_JS_TIMEOUT,
+            )?)
+        };
         let final_meta = runtime.meta().clone();
 
         let info = {
@@ -651,30 +794,75 @@ impl UnifiedSourceHub {
                     last_error: None,
                 },
             );
+            // Publish the replacement cache entry and its ID together. Never
+            // expose a new installation with the previous runtime still cached.
+            self.inner
+                .js_runtimes
+                .lock()
+                .insert(final_meta.full_id.clone(), runtime);
+            state.js_instances.insert(
+                final_meta.full_id.clone(),
+                NEXT_JS_INSTANCE.fetch_add(1, Ordering::Relaxed),
+            );
             final_meta.to_source_info(enabled, SourceHealthState::Healthy, None)
         };
 
-        self.inner
-            .js_runtimes
-            .lock()
-            .insert(final_meta.full_id.clone(), runtime);
+        self.inner.probes.forget(&final_meta.full_id);
         self.persist_state()?;
         Ok(info)
     }
 
     pub fn install_js_repo(&self, repo_url: &str) -> Result<Vec<JsRepoEntry>> {
-        let entries = fetch_js_repo(repo_url)?;
+        let trimmed = repo_url.trim();
+        let entries = fetch_js_repo(trimmed)?;
         {
             let mut state = self.inner.state.lock();
-            if !state.js_repos.iter().any(|u| u == repo_url) {
-                state.js_repos.push(repo_url.to_string());
+            if !state.js_repos.iter().any(|u| u.trim() == trimmed) {
+                state.js_repos.push(trimmed.to_string());
             }
         }
         self.persist_state()?;
         Ok(entries)
     }
 
+    pub fn remove_js_repo(&self, url: &str) -> Result<bool> {
+        let target = url.trim();
+        if target.is_empty() {
+            return Ok(false);
+        }
+        let removed = {
+            let mut state = self.inner.state.lock();
+            let before = state.js_repos.len();
+            state
+                .js_repos
+                .retain(|existing| existing != url && existing.trim() != target);
+            state.js_repos.len() < before
+        };
+        if removed {
+            self.persist_state()?;
+        }
+        Ok(removed)
+    }
+
+    pub fn fetch_js_repo_index(&self, url: &str) -> Result<Value> {
+        let trimmed = url.trim();
+        let entries = fetch_js_repo(trimmed)?;
+        Ok(json!({
+            "url": trimmed,
+            "entries": entries,
+            "sources": entries,
+        }))
+    }
+
     pub fn install_js_from_url(&self, url: &str) -> Result<UnifiedSourceInfo> {
+        self.install_js_from_url_checked(url, None)
+    }
+
+    pub fn install_js_from_url_checked(
+        &self,
+        url: &str,
+        create_only: Option<&str>,
+    ) -> Result<UnifiedSourceInfo> {
         let script = download_js_script(url)?;
         let hint = url::Url::parse(url)
             .ok()
@@ -683,7 +871,7 @@ impl UnifiedSourceHub {
                     .and_then(|mut s| s.next_back().map(str::to_string))
             })
             .filter(|s| !s.is_empty());
-        self.import_js_source(&script, hint.as_deref())
+        self.import_js_source_checked(&script, hint.as_deref(), create_only)
     }
 
     /// Configures execution timeout for a loaded JS source (primarily useful
@@ -1186,6 +1374,11 @@ impl UnifiedSourceHub {
     }
 
     fn record_outcome<T>(&self, source_id: &str, result: Result<T>) -> Result<T> {
+        // A probe may deliberately try an unavailable alternative. Its intermediate
+        // calls must never overwrite a normal reading session’s health record.
+        if crate::network::probing() {
+            return result;
+        }
         match result {
             Ok(val) => {
                 let changed = {
@@ -1245,7 +1438,8 @@ impl UnifiedSourceHub {
     }
 
     fn get_aidoku_engine(&self, raw_id: &str) -> Result<Arc<SourceEngine>> {
-        if let Some(cached) = self.inner.aidoku_engines.lock().get(raw_id).cloned()
+        let engines = self.trial.as_ref().map_or(&self.inner.aidoku_engines, |t| &t.wasm);
+        if let Some(cached) = engines.lock().get(raw_id).cloned()
             && !cached.is_closed()
         {
             return Ok(cached);
@@ -1264,10 +1458,7 @@ impl UnifiedSourceHub {
             SourceEngine::load_installed_with(&installed, options)
                 .map_err(|e| anyhow::Error::new(SourceDiagnosis::from_source_error(&e)))?,
         );
-        self.inner
-            .aidoku_engines
-            .lock()
-            .insert(raw_id.to_string(), Arc::clone(&engine));
+        engines.lock().insert(raw_id.to_string(), Arc::clone(&engine));
         Ok(engine)
     }
 
@@ -1297,22 +1488,20 @@ impl UnifiedSourceHub {
     }
 
     fn get_js_runtime(&self, full_source_id: &str) -> Result<Arc<JsSourceRuntime>> {
-        if let Some(rt) = self.inner.js_runtimes.lock().get(full_source_id).cloned() {
+        let runtimes = self.trial.as_ref().map_or(&self.inner.js_runtimes, |t| &t.js);
+        if let Some(rt) = runtimes.lock().get(full_source_id).cloned() {
             return Ok(rt);
         }
-        let meta = self
-            .inner
-            .state
-            .lock()
-            .js_sources
-            .iter()
-            .find(|m| m.full_id == full_source_id)
-            .cloned()
-            .ok_or_else(|| {
-                anyhow::Error::new(SourceDiagnosis::not_found(format!(
+        let (meta, instance) = {
+            let state = self.inner.state.lock();
+            let meta = state.js_sources.iter().find(|m| m.full_id == full_source_id);
+            let Some((meta, &instance)) = meta.zip(state.js_instances.get(full_source_id)) else {
+                return Err(anyhow::Error::new(SourceDiagnosis::not_found(format!(
                     "JS source \"{full_source_id}\" not installed"
-                )))
-            })?;
+                ))));
+            };
+            (meta.clone(), instance)
+        };
         let script_path = self.inner.js_dir.join(&meta.script_file);
         let script = std::fs::read_to_string(&script_path).map_err(|e| {
             anyhow::Error::new(SourceDiagnosis::broken(format!(
@@ -1324,17 +1513,22 @@ impl UnifiedSourceHub {
         let runtime = Arc::new(JsSourceRuntime::from_script(
             &script,
             Some(&meta.script_file),
-            JsPrefsStore::open(prefs_path),
+            if self.trial.is_some() { JsPrefsStore::snapshot(prefs_path) } else { JsPrefsStore::open(prefs_path) },
             DEFAULT_JS_TIMEOUT,
         )?);
-        self.inner
-            .js_runtimes
-            .lock()
-            .insert(full_source_id.to_string(), Arc::clone(&runtime));
-        Ok(runtime)
+        // A slow cold load must never overwrite a replacement installed while
+        // the extension was initializing. No hub lock is held during JS calls.
+        let state = self.inner.state.lock();
+        if state.js_instances.get(full_source_id) != Some(&instance) {
+            return Err(anyhow!("JS source changed while loading"));
+        }
+        let mut cache = runtimes.lock();
+        let loaded = cache.entry(full_source_id.to_owned()).or_insert(runtime);
+        Ok(Arc::clone(loaded))
     }
 
     fn persist_state(&self) -> Result<()> {
+        let _writer = self.inner.state_writer.lock();
         let snapshot = self.inner.state.lock().clone();
         let bytes = serde_json::to_vec_pretty(&snapshot)
             .map_err(|e| anyhow!("serializing unified-sources.json: {e}"))?;
@@ -1376,6 +1570,7 @@ impl UnifiedSourceHub {
             .opds_clients
             .lock()
             .insert(normalized.id.clone(), client);
+        self.inner.probes.forget(&format!("opds:{}", normalized.id));
         self.persist_state()?;
         Ok(normalized)
     }
@@ -1394,6 +1589,7 @@ impl UnifiedSourceHub {
             state.enabled_overrides.remove(&full_id);
             state.health_records.remove(&full_id);
         }
+        self.inner.probes.forget(&full_id);
         self.inner.opds_clients.lock().remove(server_id);
         self.persist_state()
     }
@@ -1446,6 +1642,9 @@ impl UnifiedSourceHub {
         cfg.normalize();
         {
             let mut state = self.inner.state.lock();
+            if probes::routing_changed(&state.network_config, &cfg) {
+                self.inner.probes.invalidate();
+            }
             state.network_config = cfg.clone();
         }
         set_active_network_config(cfg.clone());
@@ -1457,82 +1656,19 @@ impl UnifiedSourceHub {
         let cfg = self.get_network_config();
         let sources = self.list_sources();
         let mut source_health = HashMap::with_capacity(sources.len());
-        for s in sources {
-            source_health.insert(s.id, s.health);
+        let mut source_sites = HashMap::with_capacity(sources.len());
+        for s in &sources {
+            source_sites.insert(s.id.clone(), crate::dedup::site_key(s));
+            source_health.insert(s.id.clone(), s.health);
         }
         DedupRankContext {
+            source_sites,
+            probe_results: self.inner.probes.current(&sources),
             strategy: cfg.rank_strategy,
             source_health,
             source_telemetry: get_all_source_telemetry(),
             source_priorities: cfg.source_priorities,
         }
-    }
-
-    /// Probes every enabled source with bounded concurrency (up to 6 workers)
-    /// and returns latency, health state, and resolved route metadata.
-    pub fn benchmark_sources(&self) -> Vec<Value> {
-        let sources: Vec<UnifiedSourceInfo> = self
-            .list_sources()
-            .into_iter()
-            .filter(|s| s.enabled)
-            .collect();
-        if sources.is_empty() {
-            return Vec::new();
-        }
-        let worker_count = sources.len().min(6);
-        let queue = Mutex::new(
-            sources
-                .into_iter()
-                .enumerate()
-                .collect::<VecDeque<(usize, UnifiedSourceInfo)>>(),
-        );
-        let results: Mutex<Vec<(usize, Value)>> = Mutex::new(Vec::new());
-
-        std::thread::scope(|scope| {
-            for _ in 0..worker_count {
-                scope.spawn(|| {
-                    loop {
-                        let next = queue.lock().pop_front();
-                        let Some((idx, s)) = next else { break };
-                        let started = Instant::now();
-                        let probe = self.get_listings(&s.id);
-                        let elapsed_ms = started.elapsed().as_millis() as u64;
-                        let telem = get_all_source_telemetry().remove(&s.id);
-                        let row = match probe {
-                            Ok(listings) => json!({
-                                "source_id": s.id,
-                                "name": s.name,
-                                "ecosystem": s.ecosystem,
-                                "ok": true,
-                                "health": SourceHealthState::Healthy,
-                                "latency_ms": elapsed_ms,
-                                "listings_count": listings.len(),
-                                "route_used": telem.and_then(|t| t.last_route_used),
-                            }),
-                            Err(err) => {
-                                let diag = SourceDiagnosis::from_anyhow(&err);
-                                json!({
-                                    "source_id": s.id,
-                                    "name": s.name,
-                                    "ecosystem": s.ecosystem,
-                                    "ok": false,
-                                    "health": diag.to_health_state(),
-                                    "latency_ms": elapsed_ms,
-                                    "error_kind": diag.kind,
-                                    "error": diag.message,
-                                    "route_used": telem.and_then(|t| t.last_route_used),
-                                })
-                            }
-                        };
-                        results.lock().push((idx, row));
-                    }
-                });
-            }
-        });
-
-        let mut indexed = results.into_inner();
-        indexed.sort_by_key(|(idx, _)| *idx);
-        indexed.into_iter().map(|(_, v)| v).collect()
     }
 }
 
@@ -1579,6 +1715,17 @@ fn infer_ecosystem(source_hint: &str) -> SourceEcosystem {
     } else {
         SourceEcosystem::AidokuWasm
     }
+}
+
+fn normalize_repo_list(repos: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(repos.len());
+    for raw in repos {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
 }
 
 fn fetch_aidoku_index_following_redirects(url: &str, depth: u8) -> Result<RepositoryIndex> {
@@ -1928,5 +2075,68 @@ fn block_on_future<F: Future>(fut: F) -> F::Output {
             Poll::Ready(val) => return val,
             Poll::Pending => std::thread::park(),
         }
+    }
+}
+
+#[cfg(test)]
+mod create_only_tests {
+    use super::*;
+    use std::fs;
+
+    const SCRIPT: &str = r#"
+        new SharedPreferences().set('init', 'fresh');
+        registerSource({id: 'MOON', name: 'Moon'});
+    "#;
+    const EXPECTED: Option<&str> = Some("js:moon");
+
+    #[test]
+    fn rejects_mismatch_and_missing_id_without_writes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let hub = UnifiedSourceHub::open(dir.path())?;
+        let hint = Some("moon.js");
+        for script in [SCRIPT.replace("MOON", "other"), SCRIPT.replace("id: 'MOON',", "")] {
+            assert!(hub.import_js_source_checked(&script, hint, EXPECTED).is_err());
+            assert_eq!(fs::read_dir(&hub.inner.js_dir)?.count(), 0);
+            assert!(!hub.inner.state_path.exists());
+            assert!(hub.inner.state.lock().js_sources.is_empty());
+            assert!(hub.inner.js_runtimes.lock().is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_files_disabled_sources_and_manual_upgrades() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let hub = UnifiedSourceHub::open(dir.path())?;
+        let script = hub.inner.js_dir.join("moon.js");
+        let prefs = hub.inner.js_dir.join("moon.prefs.json");
+        for occupied in [&script, &prefs] {
+            fs::write(occupied, "untouched")?;
+            assert!(hub.import_js_source_checked(SCRIPT, None, EXPECTED).is_err());
+            assert_eq!(fs::read_to_string(occupied)?, "untouched");
+            assert_eq!(fs::read_dir(&hub.inner.js_dir)?.count(), 1);
+            fs::remove_file(occupied)?;
+        }
+        let info = hub.import_js_source_checked(SCRIPT, None, EXPECTED)?;
+        assert_eq!(info.id, "js:moon");
+        assert_eq!(JsPrefsStore::open(prefs.clone()).get("init").as_deref(), Some("fresh"));
+        hub.set_source_enabled(&info.id, false)?;
+        let state = fs::read(&hub.inner.state_path)?;
+        let original = fs::read(&prefs)?;
+        let changed = SCRIPT.replace("Moon", "Updated").replace("fresh", "changed");
+        for target in [Some("js:other"), EXPECTED] {
+            assert!(hub.import_js_source_checked(&changed, None, target).is_err());
+            assert_eq!(fs::read_to_string(&script)?, SCRIPT);
+            assert_eq!(fs::read(&prefs)?, original);
+            assert_eq!(fs::read(&hub.inner.state_path)?, state);
+        }
+        fs::remove_file(&script)?;
+        fs::remove_file(&prefs)?;
+        assert!(hub.import_js_source_checked(&changed, None, EXPECTED).is_err());
+        assert!(!script.exists() && !prefs.exists());
+        let upgraded = hub.import_js_source(&changed, None)?;
+        assert_eq!(upgraded.name, "Updated");
+        assert!(!upgraded.enabled);
+        Ok(())
     }
 }

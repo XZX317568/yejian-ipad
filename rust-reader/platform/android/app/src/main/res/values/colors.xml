@@ -1,5 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- 页间 图标底色：墨色纸面。 -->
-    <color name="ic_launcher_background">#14161C</color>
+    <color name="ic_launcher_background">#FFFCF5</color>
 </resources>

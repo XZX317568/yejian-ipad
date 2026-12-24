@@ -182,9 +182,9 @@ fn mime_for_path(path: &Path) -> &'static str {
 fn fallback_placeholder_html(head_only: bool) -> Response<ServerBody> {
     const HTML: &str = r#"<!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><title>页间 Yejian v6</title></head>
+<head><meta charset="utf-8"><title>Sumi</title></head>
 <body style="font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#FAF7F2;color:#2C2621;padding:40px;">
-<h1>页间 Yejian v6 本地核心服务已启动</h1>
+<h1>Sumi 本地核心服务已启动</h1>
 <p>未找到前端静态资源目录（web-ui/index.html），但 HTTP/SSE API 已就绪。</p>
 </body>
 </html>"#;

@@ -106,12 +106,18 @@ impl SuwayomiClient {
     pub fn list_sources(&self) -> Result<Vec<UnifiedSourceInfo>> {
         let query = r#"query Sources {
             sources {
-                nodes { id name lang iconUrl isNsfw supportsLatest }
+                nodes { id name lang iconUrl isNsfw supportsLatest baseUrl }
             }
         }"#;
 
         if !self.prefer_rest.load(Ordering::Relaxed) {
-            match self.graphql_request(query, json!({}))? {
+            let mut response = self.graphql_request(query, json!({}))?;
+            if matches!(response, GraphqlOutcome::FallbackRest) {
+                // Older servers may not expose the upstream URL. Keep their
+                // original GraphQL API before falling back to REST.
+                response = self.graphql_request(&query.replace(" baseUrl", ""), json!({}))?;
+            }
+            match response {
                 GraphqlOutcome::Data(data) => {
                     let nodes = data
                         .get("sources")
@@ -756,9 +762,11 @@ impl SuwayomiClient {
             .and_then(|u| self.resolve_url(u));
         let base_url = node
             .get("baseUrl")
+            .or_else(|| node.get("base_url"))
             .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(|| Some(self.base_url.clone()));
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.trim_end_matches('/') != self.base_url.trim_end_matches('/'))
+            .map(str::to_string);
 
         Some(UnifiedSourceInfo {
             id: format!("mihon:{}:{}", self.config.id, raw_id),

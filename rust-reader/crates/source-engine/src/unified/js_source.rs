@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
@@ -72,27 +72,46 @@ static RE_EXPORT_DECL: Lazy<Option<Regex>> =
 /// Isolated per-source key-value preferences persisted to JSON.
 #[derive(Debug, Clone)]
 pub struct JsPrefsStore {
-    path: Option<PathBuf>,
+    // The host bridge captures clones before init. Bind all of them only after validation.
+    path: Arc<OnceLock<PathBuf>>,
     data: Arc<parking_lot::Mutex<BTreeMap<String, String>>>,
 }
 
 impl JsPrefsStore {
     pub fn in_memory() -> Self {
         Self {
-            path: None,
+            path: Arc::default(),
             data: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
         }
     }
 
-    pub fn open(path: PathBuf) -> Self {
-        let initial = std::fs::read_to_string(&path)
+    pub(super) fn snapshot(path: PathBuf) -> Self {
+        let initial = std::fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str::<BTreeMap<String, String>>(&s).ok())
             .unwrap_or_default();
         Self {
-            path: Some(path),
+            path: Arc::default(),
             data: Arc::new(parking_lot::Mutex::new(initial)),
         }
+    }
+
+    pub fn open(path: PathBuf) -> Self {
+        let store = Self::snapshot(path.clone());
+        let _ = store.path.set(path);
+        store
+    }
+
+    pub(super) fn bind_new(&self, path: PathBuf) -> Result<()> {
+        use std::io::Write;
+        let bytes = serde_json::to_vec_pretty(&*self.data.lock())?;
+        let mut file = std::fs::File::create_new(&path)?;
+        if let Err(err) = file.write_all(&bytes) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(err.into());
+        }
+        self.path.set(path).map_err(|_| anyhow!("JS prefs already bound"))
     }
 
     pub fn get(&self, key: &str) -> Option<String> {
@@ -112,7 +131,7 @@ impl JsPrefsStore {
             }
             map.clone()
         };
-        if let Some(path) = &self.path {
+        if let Some(path) = self.path.get() {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -575,6 +594,16 @@ impl JsSourceRuntime {
         prefs: JsPrefsStore,
         timeout: Duration,
     ) -> Result<Self> {
+        Self::from_script_checked(script, filename_hint, prefs, timeout, None)
+    }
+
+    pub(super) fn from_script_checked(
+        script: &str,
+        filename_hint: Option<&str>,
+        prefs: JsPrefsStore,
+        timeout: Duration,
+        expected_id: Option<&str>,
+    ) -> Result<Self> {
         if script.len() > MAX_JS_SCRIPT_BYTES {
             return Err(anyhow::Error::new(SourceDiagnosis::broken(format!(
                 "JS script exceeds {} byte size limit",
@@ -618,11 +647,19 @@ impl JsSourceRuntime {
             })
             .unwrap_or_else(|| "Untitled JS Source".into());
 
-        let raw_id_candidate = init_val
+        let declared_id = init_val
             .get("id")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty());
+        if let Some(expected) = expected_id {
+            // Filenames, display names and script hashes cannot confirm a repository ID.
+            let actual = sanitize_source_id(declared_id.unwrap_or_default());
+            if actual.is_empty() || expected.strip_prefix("js:") != Some(actual.as_str()) {
+                return Err(anyhow!("JS 来源未声明有效 ID 或与清单不符"));
+            }
+        }
+        let raw_id_candidate = declared_id
             .map(str::to_string)
             .unwrap_or_else(|| {
                 let stem = filename_hint
@@ -834,6 +871,15 @@ impl JsSourceRuntime {
             manga.key = manga_key.to_string();
         }
         Ok(manga)
+    }
+
+    /// A subscription must compare the provider's key, including a missing key.
+    pub fn get_watch_manga_details(&self, manga_key: &str) -> Result<UnifiedManga> {
+        let val = self.sandbox.call_json(
+            "manga",
+            &json!({ "key": manga_key, "require_key": true }),
+        )?;
+        Ok(self.parse_manga(&val))
     }
 
     pub fn get_chapters(&self, manga_key: &str) -> Result<Vec<UnifiedChapter>> {
@@ -2305,7 +2351,7 @@ const JS_SHIM_BOOTSTRAP: &str = r####"
         if (typeof fn !== "function") throw new Error("JS source missing manga details method");
         const res = await fn.call(inst, key);
         const mapped = mapMangaEntry(res);
-        if (!mapped.key) mapped.key = key;
+        if (!mapped.key && !payload.require_key) mapped.key = key;
         return mapped;
       }
       if (dialect === "mangayomi") {

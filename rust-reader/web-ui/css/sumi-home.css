@@ -1,0 +1,811 @@
+/* Home shares the same book, title and menu conventions as Library. */
+.sumi-shelves { container-type: inline-size; min-width: 0; color: var(--ink); }
+.sumi-heading { margin: 0; font: 700 clamp(20px, 2.15cqi, 24px)/1.28 var(--font-display); letter-spacing: -0.026em; }
+.sumi-current { display: grid; grid-template-columns: minmax(0, 1.85fr) minmax(0, 1fr); align-items: stretch; gap: clamp(22px, 3.4cqi, 48px); }
+
+/* Featured reading card: fine archival paper layered with soft cover-hue diffusion. */
+.sumi-lead {
+  --sumi-hue: var(--ink-3);
+  --sumi-glow-light: color-mix(in srgb, var(--sumi-hue) 11%, transparent);
+  --sumi-glow-dark: color-mix(in srgb, var(--sumi-hue) 15%, transparent);
+  position: relative;
+  isolation: isolate;
+  min-width: 0;
+  padding: clamp(24px, 3.2cqi, 40px);
+  border-radius: var(--r-xl);
+  display: grid;
+  grid-template-columns: clamp(140px, 19cqi, 224px) minmax(0, 1fr);
+  align-items: center;
+  gap: clamp(22px, 3.6cqi, 48px);
+  background: color-mix(in srgb, var(--bg-elevated) 96%, var(--bg-secondary));
+  box-shadow:
+    inset 0 1px 0 var(--glass-highlight),
+    inset 0 0 0 1px var(--border-hairline),
+    0 1px 2px rgba(24, 18, 12, 0.03),
+    0 10px 28px -12px rgba(24, 18, 12, 0.09);
+}
+.sumi-lead:only-child {
+  grid-column: 1 / -1;
+  grid-template-columns: clamp(142px, 18.5cqi, 212px) minmax(0, 1fr);
+}
+.sumi-lead::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    radial-gradient(66% 96% at 15% 54%, var(--sumi-glow-light) 0%, transparent 72%),
+    radial-gradient(46% 62% at 30% 88%, color-mix(in srgb, var(--sumi-glow-light) 55%, transparent) 0%, transparent 70%);
+}
+:root:is([data-night-override="1"], [data-theme="oled_black"]) .sumi-lead {
+  background: var(--bg-elevated);
+  box-shadow:
+    inset 0 1px 0 var(--glass-highlight),
+    inset 0 0 0 1px var(--border-hairline),
+    0 12px 32px -12px rgba(0, 0, 0, 0.62);
+}
+:root:is([data-night-override="1"], [data-theme="oled_black"]) .sumi-lead::before {
+  background:
+    radial-gradient(62% 88% at 16% 52%, color-mix(in srgb, var(--sumi-glow-dark) 82%, transparent) 0%, transparent 70%),
+    radial-gradient(42% 58% at 28% 86%, color-mix(in srgb, var(--sumi-glow-dark) 40%, transparent) 0%, transparent 68%);
+}
+
+.sumi-lead-kicker {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  color: var(--accent-text, var(--accent));
+}
+.sumi-lead-kicker > span:first-child {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.sumi-lead-kicker > span:first-child::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--sumi-accent, var(--accent));
+  flex-shrink: 0;
+}
+.sumi-lead-kicker span + span {
+  color: var(--ink-2);
+  font-weight: 500;
+  letter-spacing: 0;
+}
+.sumi-lead-kicker span + span::before {
+  content: '·';
+  margin-right: 8px;
+  color: var(--ink-3);
+}
+
+.sumi-mini-line {
+  height: 3.5px;
+  margin-top: 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--fill-2) 85%, transparent);
+  overflow: hidden;
+  max-width: 116px;
+}
+.sumi-mini-line-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--sumi-accent, var(--accent));
+}
+
+.sumi-lead-copy { min-width: 0; max-width: 390px; }
+.sumi-lead-title {
+  margin: 0;
+  font: 700 clamp(22px, 2.55cqi, 33px)/1.22 var(--font-display);
+  letter-spacing: -0.032em;
+}
+.sumi-lead-art, .sumi-volume-art { display: block; min-width: 0; width: 100%; border-radius: 4px; }
+.sumi-home .sumi-lead-art .book-cover {
+  border-radius: 2px 6px 6px 2px;
+  box-shadow:
+    0 2px 4px rgba(24, 16, 10, 0.11),
+    0 8px 18px -4px rgba(24, 16, 10, 0.17),
+    0 20px 34px -12px rgba(24, 16, 10, 0.24);
+}
+:root:is([data-night-override="1"], [data-theme="oled_black"]) .sumi-home .sumi-lead-art .book-cover {
+  box-shadow:
+    0 0 0 0.75px rgba(255, 255, 255, 0.13),
+    0 6px 18px rgba(0, 0, 0, 0.64),
+    0 20px 38px -10px rgba(0, 0, 0, 0.78);
+}
+.sumi-home .book-cover::after { display: none; }
+
+.sumi-name, .sumi-volume-title {
+  display: block;
+  color: inherit;
+  min-height: 44px;
+  text-align: left;
+  width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.sumi-name {
+  font: inherit;
+  letter-spacing: inherit;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+.sumi-name .sumi-edition {
+  display: block;
+  font-size: 0.72em;
+  font-weight: 550;
+  color: var(--ink-2);
+  margin-top: 6px;
+  letter-spacing: -0.015em;
+}
+.sumi-caption, .sumi-place-label {
+  color: var(--ink-2);
+  font-size: 13px;
+  line-height: 1.42;
+  font-variant-numeric: tabular-nums;
+}
+.sumi-caption { display: block; margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sumi-lead-copy .sumi-caption { margin-top: 8px; font-size: 14.5px; }
+
+.sumi-place { margin-top: clamp(18px, 2.5cqi, 30px); max-width: 296px; }
+.sumi-place-label { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.sumi-place-pct { font-weight: 650; color: var(--ink); }
+.sumi-line {
+  height: 5px;
+  margin-top: 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--fill-2) 85%, transparent);
+  box-shadow: inset 0 1px 1px rgba(0, 0, 0, 0.06);
+  overflow: hidden;
+}
+.sumi-line-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--sumi-accent, var(--accent));
+  transition: width 320ms var(--ease-apple);
+}
+
+.sumi-lead-actions { display: flex; align-items: center; gap: 10px; margin-top: clamp(18px, 2.4cqi, 28px); }
+.sumi-continue, .sumi-info, .sumi-browse {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-width: 44px;
+  min-height: 44px;
+  border-radius: 999px;
+  transition: background-color 180ms var(--ease-apple),
+              color 180ms var(--ease-apple),
+              box-shadow 180ms var(--ease-apple),
+              transform 160ms var(--ease-spring);
+}
+.sumi-continue {
+  min-height: 46px;
+  background: var(--cta-bg);
+  color: var(--cta-ink);
+  padding-inline: clamp(18px, 2.5cqi, 26px);
+  white-space: nowrap;
+  font-size: 15px;
+  font-weight: 600;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.15),
+    0 2px 6px rgba(20, 16, 12, 0.12),
+    0 8px 18px -6px rgba(20, 16, 12, 0.16);
+}
+:root:is([data-night-override="1"], [data-theme="oled_black"]) .sumi-continue {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.65),
+    0 4px 14px rgba(0, 0, 0, 0.44);
+}
+.sumi-info {
+  color: var(--ink-2);
+  background: color-mix(in srgb, var(--bg-elevated) 72%, var(--fill));
+  box-shadow: inset 0 0 0 1px var(--border-subtle), inset 0 1px 0 var(--glass-highlight);
+}
+:root:is([data-night-override="1"], [data-theme="oled_black"]) .sumi-info {
+  background: color-mix(in srgb, var(--fill) 92%, transparent);
+  box-shadow: inset 0 0 0 1px var(--border-hairline), inset 0 1px 0 var(--glass-highlight);
+}
+.sumi-info .icon { width: 20px; height: 20px; }
+
+/* Recent reading companion card */
+.sumi-recent {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  justify-content: flex-start;
+  gap: clamp(14px, 1.8cqi, 22px);
+  padding: clamp(20px, 2.3cqi, 28px);
+  border-radius: var(--r-xl);
+  background: color-mix(in srgb, var(--bg-elevated) 96%, var(--bg-secondary));
+  box-shadow:
+    inset 0 1px 0 var(--glass-highlight),
+    inset 0 0 0 1px var(--border-hairline),
+    0 1px 2px rgba(24, 18, 12, 0.03),
+    0 10px 28px -12px rgba(24, 18, 12, 0.08);
+}
+:root:is([data-night-override="1"], [data-theme="oled_black"]) .sumi-recent {
+  background: var(--bg-elevated);
+  box-shadow:
+    inset 0 1px 0 var(--glass-highlight),
+    inset 0 0 0 1px var(--border-hairline),
+    0 10px 28px -10px rgba(0, 0, 0, 0.56);
+}
+.sumi-recent .sumi-heading {
+  font: 650 clamp(15px, 1.55cqi, 17px)/1.3 var(--font-sans);
+  letter-spacing: -0.01em;
+  color: var(--ink-2);
+}
+.sumi-volume { min-width: 0; position: relative; }
+.sumi-recent .sumi-volume {
+  display: grid;
+  grid-template-columns: clamp(62px, 7.6cqi, 90px) minmax(0, 1fr);
+  align-items: center;
+  gap: clamp(14px, 1.8cqi, 22px);
+}
+.sumi-recent .sumi-volume + .sumi-volume {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: clamp(14px, 1.7cqi, 22px);
+}
+.sumi-volume-name {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  font: 600 15px/1.4 var(--font-sans);
+  text-wrap: balance;
+  line-break: strict;
+}
+.sumi-volume-name .sumi-edition { display: block; font-weight: 500; color: var(--ink-2); }
+.sumi-recent .sumi-volume-name { font-size: clamp(15px, 1.65cqi, 18px); }
+.sumi-recent .sumi-caption { margin-top: 5px; }
+
+/* Generous editorial breathing room between sections (no hard horizontal rule). */
+.sumi-current + .sumi-section { margin-top: clamp(32px, 4.4cqi, 54px); }
+.sumi-section-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 16px; }
+.sumi-browse { gap: 3px; padding-inline: 10px; margin-right: -10px; font-size: 14px; font-weight: 550; color: var(--ink-2); }
+.sumi-browse .icon { width: 15px; height: 15px; transition: transform 180ms var(--ease-spring); }
+
+.sumi-migrated { margin: 0 0 28px; min-width: 0; }
+.sumi-migrated.is-standalone { max-width: 680px; margin-inline: auto; }
+.sumi-migrated .sumi-section-heading { flex-wrap: wrap; gap: 0 12px; }
+.sumi-migrated-recent {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  width: 100%;
+  min-width: 0;
+  padding: 18px 20px;
+  text-align: left;
+  color: var(--ink);
+  background: color-mix(in srgb, var(--bg-elevated) 96%, var(--bg-secondary));
+  border-radius: 20px;
+  box-shadow: inset 0 1px 0 var(--glass-highlight), inset 0 0 0 1px var(--border-hairline), var(--sumi-shadow, var(--shadow-card));
+  transition: box-shadow 200ms var(--ease-apple), transform 160ms var(--ease-spring);
+}
+.sumi-migrated-recent > span:first-child { min-width: 0; }
+.sumi-migrated-title { flex: 1; min-width: 0; min-height: 44px; text-align: left; }
+.sumi-migrated-recent button.sumi-continue { flex-shrink: 0; }
+.sumi-migrated-recent strong { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; font-size: 18px; }
+.sumi-migrated-recent .sumi-caption { white-space: normal; overflow-wrap: anywhere; }
+.sumi-migrated .empty-actions { margin-top: 24px; }
+
+/* Horizontal gallery rail with non-clipping feathered edge fades */
+.sumi-arrivals {
+  --rail-fade: 16px;
+  --rail-mask-l: var(--rail-fade);
+  --rail-mask-r: var(--rail-fade);
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: calc((100% - (var(--sumi-cols) - 1) * var(--sumi-gap)) / var(--sumi-cols));
+  gap: var(--sumi-gap);
+  overflow-x: auto;
+  scroll-snap-type: x proximity;
+  scrollbar-width: thin;
+  scrollbar-color: var(--sep-strong) transparent;
+  padding: 12px var(--rail-fade) 18px;
+  margin: -12px calc(var(--rail-fade) * -1) 0;
+  scroll-padding-inline: var(--rail-fade);
+  -webkit-overflow-scrolling: touch;
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 var(--rail-mask-l), #000 calc(100% - var(--rail-mask-r)), transparent 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 var(--rail-mask-l), #000 calc(100% - var(--rail-mask-r)), transparent 100%);
+}
+.sumi-arrivals.is-fade-left { --rail-mask-l: 30px; }
+.sumi-arrivals.is-fade-right { --rail-mask-r: 36px; }
+@media (pointer: coarse) {
+  .sumi-arrivals { scrollbar-width: none; }
+  .sumi-arrivals::-webkit-scrollbar { display: none; }
+}
+.sumi-arrivals .sumi-volume { scroll-snap-align: start; display: flex; flex-direction: column; }
+.sumi-arrivals .sumi-volume-title { margin-top: 10px; display: flex; flex: 1 0 auto; flex-direction: column; gap: 4px; }
+.sumi-arrivals .sumi-caption { margin-top: auto; max-width: 100%; }
+
+.sumi-home :is(.sumi-lead-art, .sumi-volume-art) {
+  position: relative;
+  aspect-ratio: var(--sumi-cover-ratio);
+  align-self: center;
+  flex: none;
+}
+.sumi-home .book-cover {
+  border-radius: 2px 6px 6px 2px;
+  transform-origin: bottom center;
+  transition: transform 240ms var(--ease-out-expo), box-shadow 240ms var(--ease-apple);
+}
+.sumi-home :is(.sumi-volume-art, .sumi-lead-art):active .book-cover {
+  transform: scale(0.972);
+  transition-duration: 110ms;
+}
+.sumi-home :is(.sumi-continue, .sumi-info):active { transform: scale(0.965); }
+.sumi-home :is(.sumi-name, .sumi-browse, .sumi-volume-title):active { opacity: 0.72; }
+
+@media (hover: hover) {
+  .sumi-home .sumi-volume-art:hover .book-cover {
+    transform: translateY(-4px) scale(1.012);
+    box-shadow: var(--sumi-line-hover);
+  }
+  .sumi-home .sumi-lead-art:hover .book-cover {
+    transform: translateY(-3px) scale(1.008);
+    box-shadow:
+      0 3px 8px rgba(24, 16, 10, 0.14),
+      0 12px 26px -4px rgba(24, 16, 10, 0.21),
+      0 24px 42px -12px rgba(24, 16, 10, 0.28);
+  }
+  :root:is([data-night-override="1"], [data-theme="oled_black"]) .sumi-home .sumi-lead-art:hover .book-cover {
+    box-shadow:
+      0 0 0 0.75px rgba(255, 255, 255, 0.16),
+      0 10px 26px rgba(0, 0, 0, 0.72),
+      0 26px 46px -10px rgba(0, 0, 0, 0.84);
+  }
+  .sumi-name:hover, .sumi-volume-title:hover .sumi-volume-name {
+    text-decoration: underline;
+    text-underline-offset: 4px;
+    text-decoration-thickness: 1px;
+  }
+  .sumi-browse:hover { color: var(--ink); background: var(--fill); }
+  .sumi-browse:hover .icon { transform: translateX(2px); }
+  .sumi-continue:hover { background: var(--cta-hover); transform: translateY(-1px); }
+  .sumi-info:hover { color: var(--ink); background: var(--fill-2); }
+}
+
+@container (max-width: 800px) {
+  .sumi-current { grid-template-columns: minmax(0, 1.85fr) minmax(0, 1fr); gap: 20px; }
+  .sumi-lead { padding: 20px; gap: 18px; }
+  .sumi-lead-title { font-size: 22px; }
+  .sumi-recent { padding: 18px; gap: 14px; }
+  .sumi-recent .sumi-volume { grid-template-columns: 58px minmax(0, 1fr); gap: 14px; }
+  .sumi-lead-actions { gap: 8px; }
+}
+@container (max-width: 652px) {
+  .sumi-current { grid-template-columns: minmax(0, 1fr); gap: 22px; }
+  .sumi-current .sumi-lead { grid-template-columns: 36% minmax(0, 1fr); border-radius: 20px; gap: 18px; padding: 18px; }
+  .sumi-recent {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    row-gap: 14px;
+    column-gap: 18px;
+    padding: 18px 18px 20px;
+    border-radius: 20px;
+  }
+  .sumi-recent h2 { grid-column: 1 / -1; }
+  .sumi-recent .sumi-volume + .sumi-volume { border: 0; padding: 0; }
+  .sumi-current + .sumi-section { margin-top: 30px; }
+  .sumi-lead-copy .sumi-caption { font-size: 14px; }
+  .sumi-lead-title { font-size: clamp(18px, 5.2cqi, 24px); }
+  .sumi-recent .sumi-volume { grid-template-columns: clamp(52px, 34%, 76px) minmax(0, 1fr); gap: 11px; }
+  .sumi-recent .sumi-volume-name { font-size: 14px; }
+}
+/* When recents sit side by side, let the longer title set the shared caption line. */
+@container (310px < width <= 652px) {
+  .sumi-recent .sumi-volume-title { align-self: stretch; display: flex; flex-direction: column; justify-content: center; }
+  .sumi-recent:has(.sumi-volume + .sumi-volume) .sumi-volume-name { min-height: 2.8em; }
+}
+@container (max-width: 390px) {
+  .sumi-current { gap: 18px; }
+  .sumi-current .sumi-lead { gap: 14px; padding: 16px; }
+  .sumi-lead-kicker { margin-bottom: 6px; }
+  .sumi-lead-actions { margin-top: 14px; gap: 6px; }
+  .sumi-continue { min-height: 44px; font-size: 14px; padding-inline: 15px; }
+  .sumi-continue .icon { display: none; }
+  .sumi-place { margin-top: 13px; }
+  .sumi-place-label, .sumi-recent .sumi-caption { font-size: 12px; }
+  .sumi-lead-copy .sumi-caption, .sumi-caption { font-size: 13px; }
+  .sumi-recent { padding: 16px; column-gap: 14px; row-gap: 12px; }
+  .sumi-arrivals { --rail-fade: 14px; grid-auto-columns: 42%; }
+  /* Keep captions above the floating bar on a phone, without shrinking the
+     main reading target. Taller phones can use the full two-up shelf. */
+  .sumi-current + .sumi-section { margin-top: 24px; }
+  .sumi-current + .sumi-section .sumi-section-heading { margin-bottom: 10px; }
+  .sumi-current + .sumi-section .sumi-arrivals {
+    grid-auto-columns: min(42%, clamp(108px, 13.5svh, 150px));
+  }
+  .sumi-arrivals .sumi-volume-title { margin-top: 6px; }
+}
+@container (max-width: 310px) {
+  .sumi-current .sumi-lead { padding: 12px; gap: 10px; grid-template-columns: 34% minmax(0, 1fr); }
+  .sumi-recent { grid-template-columns: minmax(0, 1fr); }
+  .sumi-recent .sumi-volume { grid-template-columns: 56px minmax(0, 1fr); }
+  .sumi-arrivals { --rail-fade: 12px; }
+}
+
+/* Static marks stay still. Launch choreographs authentic Milk Frog contrast:
+   Day = deadpan stare -> sudden convulsive laugh -> instant snapback -> FLIP into header.
+   Night = caught laughing in chiaroscuro dark -> instant battle-face freeze -> FLIP into header. */
+.sumi-intro {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483647;
+  display: grid;
+  place-items: center;
+  touch-action: none;
+  user-select: none;
+  pointer-events: auto;
+}
+.sumi-intro::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--bg, #FFFCF5);
+  transition: opacity 420ms cubic-bezier(.22, 1, .36, 1);
+}
+.sumi-intro.is-night::before {
+  background: #0A0B0F;
+}
+.sumi-intro.is-flying::before {
+  opacity: 0;
+}
+.sumi-intro-stage {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  justify-items: center;
+  align-items: center;
+}
+.sumi-intro-halo {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 240px;
+  height: 240px;
+  margin-left: -120px;
+  margin-top: -120px;
+  border-radius: 50%;
+  background: radial-gradient(circle, color-mix(in srgb, var(--intro-accent, #F76051) 14%, transparent) 0%, transparent 66%);
+  pointer-events: none;
+  transition: opacity 260ms ease-out;
+}
+.sumi-intro.is-night .sumi-intro-halo {
+  /* Solemn classical chiaroscuro spotlight from above */
+  background: radial-gradient(ellipse at 50% 32%, rgba(229, 199, 122, 0.16) 0%, rgba(117, 168, 82, 0.06) 44%, transparent 72%);
+}
+.sumi-intro.is-flying .sumi-intro-halo {
+  opacity: 0;
+}
+.sumi-intro-icon {
+  position: relative;
+  z-index: 2;
+  width: 104px;
+  height: 104px;
+  border-radius: 24px;
+  transform: translate3d(0, 0, 0) scale(1);
+  transition: transform 520ms cubic-bezier(.22, 1, .36, 1),
+              opacity 360ms ease-out;
+  will-change: transform, opacity;
+}
+.sumi-intro-icon .sumi-mugi {
+  display: block;
+  width: 100%;
+  height: 100%;
+  filter: drop-shadow(0 12px 26px rgba(32, 24, 18, 0.1));
+}
+.sumi-intro.is-night .sumi-intro-icon .sumi-mugi {
+  filter: drop-shadow(0 14px 30px rgba(0, 0, 0, 0.55));
+}
+/* Deadpan stare lock: pupils slowly zoom-lock straight at the viewer */
+.is-stare-lock .sumi-pupil-l,
+.is-stare-lock .sumi-pupil-r {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: sumi-stare-focus 440ms ease-out both;
+}
+@keyframes sumi-stare-focus {
+  0% { transform: scale(1.12); }
+  100% { transform: scale(0.92); }
+}
+
+.sumi-intro-brand {
+  position: absolute;
+  top: calc(100% + 20px);
+  left: 50%;
+  transform: translateX(-50%);
+  display: grid;
+  justify-items: center;
+  white-space: nowrap;
+  pointer-events: none;
+  transition: opacity 200ms ease-out, transform 220ms ease-out;
+}
+.sumi-intro.is-flying .sumi-intro-brand {
+  opacity: 0;
+  transform: translateX(-50%) translateY(6px);
+}
+.sumi-wordmark {
+  font: 680 27px/1.1 'New York', Georgia, var(--font-display, serif);
+  color: var(--ink, #211f20);
+  letter-spacing: -0.025em;
+  animation: sumi-word-in 380ms 440ms cubic-bezier(.22, 1, .36, 1) both;
+}
+.sumi-intro.is-night .sumi-wordmark {
+  color: #F2F3F7;
+  animation-delay: 500ms;
+}
+.sumi-intro.is-flying.has-anchor .sumi-intro-icon {
+  transform: translate3d(var(--intro-dx, 0px), var(--intro-dy, 0px), 0) scale(var(--intro-scale, 0.28));
+}
+.sumi-intro.is-flying:not(.has-anchor) .sumi-intro-icon {
+  transform: translate3d(0, -16px, 0) scale(0.86);
+  opacity: 0;
+}
+#app.sumi-app-entering {
+  animation: sumi-app-rise 520ms cubic-bezier(.22, 1, .36, 1) both;
+}
+@keyframes sumi-word-in {
+  from { opacity: 0; transform: translateY(6px); letter-spacing: 0.06em; }
+  to { opacity: 1; transform: none; letter-spacing: -0.025em; }
+}
+@keyframes sumi-app-rise {
+  from { opacity: 0.16; transform: translate3d(0, 14px, 0) scale(0.986); }
+  to { opacity: 1; transform: none; }
+}
+
+/* ── 手机顶栏静谧小奶蛙（入场飞跃的精准落点，平时一动不动不抢戏） ── */
+.sumi-title-with-frog {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.sumi-header-frog {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  width: 44px;
+  height: 44px;
+  margin: -7px -5px -7px -7px;
+  padding: 0;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  cursor: pointer;
+  flex-shrink: 0;
+  -webkit-tap-highlight-color: transparent;
+}
+.sumi-header-frog .sumi-frog {
+  display: block;
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  box-shadow: 0 1px 3px rgba(32, 24, 18, 0.12);
+}
+@media (min-width: 680px) {
+  .sumi-header-frog { display: none; }
+}
+
+/* ── 奶蛙灵魂三动效：捧腹高频抽搐狂笑 / 0.05s 秒开战斗脸 / 笑晕歪倒诈尸坐直 ── */
+.sumi-frog .sumi-eye-l,
+.sumi-frog .sumi-eye-r,
+.sumi-frog .sumi-pupil-l,
+.sumi-frog .sumi-pupil-r {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+.sumi-header-frog.is-landed,
+#sidebar-nav .brand-mark.is-landed {
+  animation: sumi-frog-land 240ms cubic-bezier(.22, .9, .32, 1.2);
+}
+@keyframes sumi-frog-land {
+  0% { transform: scale(1.08); }
+  100% { transform: scale(1); }
+}
+
+/* 1. 捧腹抽搐狂笑（整只高频颤抖 + 头后仰颠簸 + 嘴巴抖动） */
+.is-convulse .sumi-frog {
+  animation: sumi-convulse-body 115ms linear infinite;
+}
+.is-convulse .sumi-laugh-mouth {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: sumi-convulse-mouth 110ms ease-in-out infinite;
+}
+.is-convulse .sumi-mugi-book,
+.is-convulse .sumi-frog-hands {
+  transform-origin: 128px 176px;
+  animation: sumi-convulse-hands 120ms ease-in-out infinite;
+}
+@keyframes sumi-convulse-body {
+  0%   { transform: translate(0, 0) rotate(-2deg) scale(1.02, 0.97); }
+  25%  { transform: translate(-2px, -3px) rotate(2.5deg) scale(0.97, 1.04); }
+  50%  { transform: translate(2px, 1px) rotate(-3deg) scale(1.04, 0.95); }
+  75%  { transform: translate(-1.5px, -2.5px) rotate(2deg) scale(0.98, 1.03); }
+  100% { transform: translate(0, 0) rotate(-2deg) scale(1.02, 0.97); }
+}
+@keyframes sumi-convulse-mouth {
+  0%, 100% { transform: scale(1, 0.88); }
+  50% { transform: scale(1.06, 1.12); }
+}
+@keyframes sumi-convulse-hands {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-4px); }
+}
+
+/* 2. 秒开战斗脸（0.05 秒瞬间僵直定格 + 瞳孔微缩死盯） */
+.is-battle-snap .sumi-frog {
+  animation: sumi-battle-freeze 260ms cubic-bezier(.16, 1, .3, 1) both;
+}
+.is-battle-snap .sumi-pupil-l,
+.is-battle-snap .sumi-pupil-r {
+  animation: sumi-battle-pupil 320ms cubic-bezier(.16, 1, .3, 1) both;
+}
+@keyframes sumi-battle-freeze {
+  0% { transform: scale(1.08); }
+  35% { transform: scale(0.97); }
+  100% { transform: scale(1); }
+}
+@keyframes sumi-battle-pupil {
+  0% { transform: scale(1.22); }
+  100% { transform: scale(0.86); }
+}
+
+/* 3. 笑晕歪倒 84° 再诈尸坐直 */
+.is-fainted .sumi-frog {
+  transform-origin: 50% 80%;
+  animation: sumi-faint-drop 540ms cubic-bezier(.22, .85, .32, 1.08) both;
+}
+@keyframes sumi-faint-drop {
+  0% { transform: rotate(0) translateY(0); }
+  28%, 74% { transform: rotate(82deg) translateY(8px); }
+  100% { transform: rotate(0) translateY(0); }
+}
+
+/* 换封面时面无表情低头瞥一眼新书封 */
+.is-cover-swap .sumi-pupil-l,
+.is-cover-swap .sumi-pupil-r {
+  animation: sumi-pupil-check-book 500ms ease-in-out;
+}
+@keyframes sumi-pupil-check-book {
+  0%, 100% { transform: none; }
+  30%, 65% { transform: translate(0, 6px); }
+}
+
+.sumi-frog-stage {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.sumi-frog-tap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px;
+  min-width: 44px;
+  min-height: 44px;
+  border-radius: 20px;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.sumi-frog-tap .sumi-frog { display: block; width: 68px; height: auto; opacity: 0.94; }
+.sumi-frog-stage.is-quiet .sumi-frog-tap .sumi-frog { width: 64px; }
+.sumi-frog-stage.is-mini .sumi-frog-tap { min-width: 44px; min-height: 44px; padding: 2px; }
+.sumi-frog-stage.is-mini .sumi-frog-tap .sumi-frog { width: 24px; }
+
+/* 加载/搜索时的迷你探头微晃（仅在真实加载态挂载，静置 0% 耗电） */
+.sumi-frog-loader {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  padding-top: 4px;
+}
+.sumi-frog-loader .sumi-frog {
+  width: 44px;
+  height: auto;
+  animation: sumi-frog-peek-in 260ms cubic-bezier(.22, 1, .36, 1) both;
+}
+.sumi-frog-loader .sumi-pupil-l,
+.sumi-frog-loader .sumi-pupil-r {
+  animation: sumi-loader-scan 1.5s ease-in-out infinite;
+}
+.sumi-frog-loader .sumi-frog-bg { fill: none; }
+@keyframes sumi-frog-peek-in {
+  from { opacity: 0; transform: translateY(10px) scale(0.92); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes sumi-loader-scan {
+  0%, 100% { transform: translate(-5px, 0); }
+  50% { transform: translate(5px, 0); }
+}
+
+/* 阅读器「读完」朱红印章右下角极克制迷你奶蛙签章 */
+.reader-complete-seal { position: relative; }
+.reader-complete-seal-frog {
+  position: absolute;
+  right: -6px;
+  bottom: -4px;
+  width: 34px;
+  height: 34px;
+  pointer-events: none;
+  animation: sumi-seal-frog-in 380ms 260ms cubic-bezier(.22, .9, .32, 1.24) both;
+}
+.reader-complete-seal-frog .sumi-frog {
+  display: block;
+  width: 34px;
+  height: 34px;
+  filter: drop-shadow(0 3px 8px rgba(0, 0, 0, 0.18));
+}
+.reader-complete-seal-frog .sumi-frog-bg { fill: none; }
+@keyframes sumi-seal-frog-in {
+  from { opacity: 0; transform: scale(0.55) rotate(-14deg); }
+  to { opacity: 1; transform: scale(1) rotate(6deg); }
+}
+
+/* 设置页底部极淡单行署名 */
+.sumi-quiet-footer {
+  margin-top: 24px;
+  padding: 6px 0 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.sumi-quiet-footer .sumi-frog-bg { fill: none; }
+.dropzone-icon .sumi-frog { width: 56px; height: auto; }
+.dropzone-icon .sumi-frog-bg { fill: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .sumi-intro { display: none; animation: none; }
+  .sumi-home .book-cover,
+  .sumi-line-fill,
+  .sumi-continue,
+  .sumi-info,
+  .sumi-browse,
+  .sumi-browse .icon,
+  .sumi-migrated-recent {
+    transition: none !important;
+  }
+  .sumi-home :is(.sumi-volume-art, .sumi-lead-art):is(:hover, :active) .book-cover,
+  .sumi-home :is(.sumi-continue, .sumi-info):is(:hover, :active),
+  .sumi-browse:hover .icon {
+    transform: none !important;
+  }
+  #app.sumi-app-entering,
+  .sumi-header-frog.is-landed,
+  #sidebar-nav .brand-mark.is-landed,
+  .is-convulse .sumi-frog,
+  .is-convulse .sumi-laugh-mouth,
+  .is-convulse .sumi-mugi-book,
+  .is-convulse .sumi-frog-hands,
+  .is-battle-snap .sumi-frog,
+  .is-battle-snap .sumi-pupil-l,
+  .is-battle-snap .sumi-pupil-r,
+  .is-fainted .sumi-frog,
+  .is-cover-swap .sumi-pupil-l,
+  .is-cover-swap .sumi-pupil-r,
+  .sumi-frog-loader .sumi-frog,
+  .sumi-frog-loader .sumi-pupil-l,
+  .sumi-frog-loader .sumi-pupil-r,
+  .reader-complete-seal-frog { animation: none !important; transition: none !important; }
+}

@@ -1,5 +1,5 @@
 /* ==========================================================================
-   页间 v6 · Apple Books 级沉浸式漫画阅读器画布
+   Sumi v6 · Apple Books 级沉浸式漫画阅读器画布
    - 日漫 RTL / 美漫 LTR 单双页（智能跨页检测 + spreadOffset 校正，根治 E20）
    - 条漫连续纵滚（虚拟窗口仅渲染当前 ±3 页及时卸载释放内存 E03 + 旋转/分屏锚点恢复 E05）
    - 单指双击缩放 / 双指捏合缩放 / 拖曳平移 / 键盘快捷键 (←/→/Space/G/T/Esc)
@@ -8,19 +8,28 @@
    ========================================================================== */
 
 import { api, withTokenUrl } from '../api.js';
+import { migrationChapter } from './migration-core.js';
+import { stageMigrationProgress, waitForMigration } from './migration-progress.js';
+import { openMigrationLibrary, switchMigrationSource } from './migration.js';
+import {
+  findReplacement, loadOnlinePages, mapReaderPage, readerCandidates, recoveryChain,
+} from './reader-failover.js';
 import { bridge } from '../bridge.js';
 import { sse } from '../sse.js';
 import { iconHtml } from '../icons.js';
+import { milkFrogMark, milkFrogHeadMark, updateFrogScrubberHead } from '../mugi.js';
+import { linkedChapters, openReaderNavigation } from './reader-navigation.js';
+import { syncOnlineWorkInStore } from './online-shelf.js';
+import { isBookInVault } from './library-vault.js';
 import {
   store,
   updateAppSettings,
   openModal,
-  closeModal,
   showToast,
   esc,
-  formatRelativeTime,
   navigate,
   isDarkReading,
+  isMilkFrogSkin,
 } from '../state.js';
 import {
   prefersReducedMotion,
@@ -46,6 +55,7 @@ import {
   showTapZonePreview,
   startReadingFlowTracker,
   handleReaderKeyDown,
+  handleReaderVolumePage,
   openShortcutsModal,
 } from './reader-controls.js';
 import {
@@ -71,6 +81,10 @@ import {
   resolveSplitHalfSide,
   attachScrubberPreview,
 } from './reader-ambient.js';
+import {
+  attachPagedGestures,
+  attachWebtoonGestures,
+} from './reader-gestures.js';
 
 const DEFAULT_PREFS = {
   direction: 'rtl',     // rtl | ltr | webtoon
@@ -87,12 +101,61 @@ const ZOOM_ACTIVE_THRESHOLD = 1.05;
 
 let activeSession = null;
 
+// A split spread is a horizontal view preference. Keep it out of the
+// vertical scroll fraction, and never remember private or online pages.
+function splitMarker(session, mode) {
+  if (session.online || !session.bookId || store.incognito || isBookInVault(session.bookId)) return false;
+  const key = 'sumi.split.v1.' + session.bookId;
+  const value = session.currentPage + '/' + session.pages.length + '/' + session.prefs.direction;
+  try {
+    if (mode === 'read') return localStorage.getItem(key) === value;
+    if (session.prefs.direction !== 'webtoon' && session.splitHalf === 'second') {
+      localStorage.setItem(key, value);
+    } else if (session.pendingHalfPage == null) {
+      localStorage.removeItem(key);
+    }
+  } catch { /* Storage may be unavailable; the server still owns page progress. */ }
+  return false;
+}
+
 export function isReaderOpen() {
   return Boolean(activeSession);
 }
 
 function clamp(val, min, max) {
   return Math.max(min, Math.min(max, val));
+}
+
+function syncTopbarHeight(root) {
+  const topbarEl = root?.querySelector?.('#reader-topbar');
+  if (topbarEl && topbarEl.offsetHeight > 0 && root?.style?.setProperty) {
+    root.style.setProperty('--reader-topbar-h', `${topbarEl.offsetHeight}px`);
+  }
+}
+
+function syncRangeFill(el, { isRtl = false } = {}) {
+  if (!el || !el.style?.setProperty) return;
+  const min = Number(el.min) || 0;
+  const max = Number(el.max) || 0;
+  const raw = Number(el.value);
+  const span = max - min;
+  const ratio = span > 0 ? clamp(((Number.isFinite(raw) ? raw : min) - min) / span, 0, 1) : 0;
+  el.style.setProperty('--slider-fill', `${(ratio * 100).toFixed(2)}%`);
+  el.style.setProperty('--slider-dir', isRtl ? 'to left' : 'to right');
+}
+
+// Only override the built-in direction. A person's saved Sumi choices win at every scope.
+function migratedPrefs(session, resolved) {
+  const effective = resolved.effective || resolved;
+  const direction = session.migrationViewer;
+  if (!session.migrationId || !['rtl', 'ltr', 'vertical'].includes(direction)) return effective;
+  const layer = resolved.explanations?.reading_mode?.source_layer;
+  if (layer && layer !== 'preset') return effective;
+  if (['user_default', 'source_override', 'book_override'].some(key => {
+    const data = resolved.layers?.[key];
+    return data?.preset || data?.reading_mode || data?.direction;
+  })) return effective;
+  return { ...effective, direction };
 }
 
 function normalizePrefs(raw = {}, viewerHint = '') {
@@ -245,45 +308,118 @@ function formatPageRange(visiblePages, total) {
   return `${first}-${last} / ${total}`;
 }
 
-export async function openReader(opts = {}, actions = {}) {
-  if (activeSession) {
-    await closeReader({ silent: true });
+function disposeSessionRuntime(session) {
+  if (!session || session.destroyed) return;
+  session.destroyed = true;
+  session.onlineImages?.clear();
+  cancelNavigation(session);
+  if (session.saveTimer) { clearTimeout(session.saveTimer); session.saveTimer = null; }
+  if (session.jumpBackTimer) { clearTimeout(session.jumpBackTimer); session.jumpBackTimer = null; }
+  if (session.resizeTimer) { clearTimeout(session.resizeTimer); session.resizeTimer = null; }
+  if (session.zoomAnimTimer) { clearTimeout(session.zoomAnimTimer); session.zoomAnimTimer = null; }
+  if (session.scrollRaf) { cancelAnimationFrame(session.scrollRaf); session.scrollRaf = 0; }
+  session.edgeBrightness?.destroy();
+  session.edgeBrightness = null;
+  session.gestureCleanup?.();
+  session.gestureCleanup = null;
+  session.preloadedImages?.clear();
+  session.scrubberPreview?.destroy();
+  session.scrubberPreview = null;
+  session.loupe?.destroy();
+  session.loupe = null;
+  session.autoRead?.destroy();
+  session.autoRead = null;
+  session.flowTracker?.stop();
+  session.flowTracker = null;
+  session.translator?.destroy();
+  for (const fn of session.cleanups || []) {
+    try { fn(); } catch { /* ignore */ }
   }
+  session.cleanups = [];
+}
 
+function setChapterLoadingPill(root, text) {
+  if (!root) return;
+  root.querySelector('#reader-chapter-loading-pill')?.remove();
+  if (!text) return;
+  const pill = document.createElement('div');
+  pill.id = 'reader-chapter-loading-pill';
+  pill.className = 'reader-chapter-loading-pill';
+  pill.setAttribute('role', 'status');
+  pill.textContent = text;
+  root.appendChild(pill);
+}
+
+export async function openReader(opts = {}, actions = {}) {
   const root = document.getElementById('reader-root');
   if (!root) return;
 
-  root.hidden = false;
-  root.classList.add('hud-visible');
-  root.innerHTML = `
-    <div class="empty-state" style="margin:auto;">
-      <div class="spinner" style="width:28px;height:28px;"></div>
-      <p class="empty-desc" style="margin-top:14px;">正在准备阅读画布…</p>
-    </div>
-  `;
+  const prevSession = activeSession;
+  const seamless = Boolean(
+    opts.seamlessTransition
+    && prevSession
+    && !prevSession.destroyed
+    && !root.hidden
+    && root.querySelector('#reader-stage'),
+  );
+
+  if (!seamless && prevSession) {
+    // closeReader 同步完成清理；在新会话注册前不让出执行权，防止并发打开互相覆盖。
+    closeReader({ silent: true });
+  }
+
+  const keepHudVisible = seamless ? Boolean(prevSession.hudVisible) : true;
+  if (!seamless) {
+    root.hidden = false;
+    root.classList.add('hud-visible');
+    root.innerHTML = `
+      <div class="empty-state" style="margin:auto;">
+        <div class="sumi-frog-loader">${typeof milkFrogMark === 'function' ? milkFrogMark('reading') : '<div class="spinner" style="width:28px;height:28px;"></div>'}</div>
+        <p class="empty-desc" style="margin-top:10px;">正在打开漫画…</p>
+      </div>
+    `;
+  } else if (!opts.onlinePages) {
+    setChapterLoadingPill(root, `正在切换到 ${opts.chapterTitle || '下一话'}…`);
+  }
 
   bridge.setKeepAwake(true);
-  bridge.setStatusBarHidden(false);
+  bridge.setStatusBarHidden(!keepHudVisible);
+  bridge.setReaderActive?.(true);
 
   const session = {
     online: Boolean(opts.online),
+    migrationId: opts.online ? opts.migrationId : null,
+    migrationChapter: opts.migrationChapter,
+    migrationBinding: opts.migrationBinding || null,
+    migrationSavedPosition: opts.migrationSavedPosition || null,
+    migrationPassiveEntry: Boolean(opts.migrationPassiveEntry),
+    migrationViewer: opts.migrationViewer || '',
     bookId: opts.bookId || '',
     sourceId: opts.sourceId || '',
     mangaKey: opts.mangaKey || '',
     chapterKey: opts.chapterKey || '',
     workId: opts.workId || opts.mangaKey || opts.bookId || 'default',
     title: opts.title || '阅读器',
+    author: opts.author || '',
+    coverUrl: opts.coverUrl || '',
     chapterTitle: opts.chapterTitle || '',
     chapters: Array.isArray(opts.chapters) ? opts.chapters : [],
+    knownChapterKeys: Array.isArray(opts.knownChapterKeys)
+      ? opts.knownChapterKeys
+      : (Array.isArray(opts.chapters) ? opts.chapters.map((c) => c?.key).filter(Boolean) : []),
     chapterIndex: Number.isInteger(opts.chapterIndex) ? opts.chapterIndex : -1,
     chapterNumber: opts.chapterNumber ?? null,
-    backupCandidates: Array.isArray(opts.backupCandidates) ? opts.backupCandidates : [],
+    chapterVolume: opts.chapterVolume ?? null,
+    backupCandidates: opts.online && !opts.migrationId ? readerCandidates(opts.backupCandidates, opts.sourceId, opts.mangaKey) : [],
+    recovery: opts.recovery,
+    resumeAnchor: opts.resumeAnchor,
+    navigation: null,
     viewerHint: opts.viewerHint || '',
     actions,
 
     pages: [],
-    currentPage: Math.max(0, Number(opts.startPage) || 0),
-    pageFraction: 0,
+    currentPage: Math.max(0, Math.round(Number(opts.startPage) || 0)),
+    pageFraction: clamp(Number(opts.pageFraction) || 0, 0, 0.99),
     prefs: { ...DEFAULT_PREFS },
     enhance: loadEnhanceState(),
     tapZonePreset: loadTapZonePreset(),
@@ -291,8 +427,9 @@ export async function openReader(opts = {}, actions = {}) {
     prefsExplanations: null,
     activeScope: opts.bookId ? 'book' : (opts.sourceId ? 'source' : 'user_default'),
 
-    hudVisible: true,
+    hudVisible: keepHudVisible,
     aaOpen: false,
+    aaAdvancedOpen: false,
     jumpBackPage: null,
     jumpBackTimer: null,
 
@@ -313,13 +450,19 @@ export async function openReader(opts = {}, actions = {}) {
     resizeTimer: null,
     isRestoringAnchor: false,
 
-    // 进度节流
+    // 只保留画布内的图片实例，同一页重挂载后必须重新确认。
+    onlineImages: new Map(),
+    seenChapter: null, // 本次会话实际看过的最后一页，与导入记录和当前翻页位置分开
+    seenKeepPosition: false,
+    pageHidden: false,
     saveTimer: null,
     lastSavedKey: '',
     destroyed: false,
 
     // 事件清理函数集
     cleanups: [],
+    gestureCleanup: null,
+    preloadedImages: new Map(),
     translator: null,
     flowTracker: null,
     autoRead: null,
@@ -329,6 +472,7 @@ export async function openReader(opts = {}, actions = {}) {
     etaTracker: createReadingEtaTracker(),
     proPrefs: loadProPrefs(),
     splitHalf: null,            // null | 'first' | 'second'
+    pendingHalfPage: null,      // images can report their dimensions after first paint
     fullSpreadBypassPage: null, // 单页临时查看完整跨页
     lastBoundaryHitAt: 0,
     lastBoundaryDir: 0,
@@ -338,13 +482,29 @@ export async function openReader(opts = {}, actions = {}) {
     bookmarkPages: [],
   };
 
-  activeSession = session;
+  if (!seamless) {
+    activeSession = session;
+  }
+  if (session.online) {
+    session.recovery ??= recoveryChain(session);
+    if (!seamless) {
+      const back = document.createElement('button');
+      back.className = 'btn btn-secondary';
+      back.textContent = '返回';
+      back.onclick = () => { if (activeSession === session) closeReader(); };
+      root.querySelector('.empty-state')?.appendChild(back);
+    }
+  }
 
   try {
     // 并行拉取页面列表、四级预设与本地 ComicInfo.xml 元数据（非阻塞）
-    const [pagesRes, prefsRes, comicInfoRes, bmRes] = await Promise.all([
+    // 只有关联作品才需要拉取本地章节表，普通归档直接使用 ComicInfo 卷内目录。
+    const local = store.books.find(book => book.id === session.bookId);
+    const loadChapters = !session.online && !session.chapters.length && session.bookId
+      && (!local || local.chapter_link || session.sourceId);
+    const [pagesRes, prefsRes, comicInfoRes, bmRes, localChapters] = await Promise.all([
       session.online
-        ? api.getSourcePages(session.sourceId, session.mangaKey, session.chapterKey)
+        ? opts.onlinePages ?? loadOnlinePages(api, session.sourceId, session.mangaKey, session.chapterKey)
         : api.getReaderPages(session.bookId),
       api.getReaderPrefs({ bookId: session.bookId, sourceId: session.sourceId }, { silent: true }).catch(() => null),
       !session.online && session.bookId
@@ -353,8 +513,21 @@ export async function openReader(opts = {}, actions = {}) {
       !session.online && session.bookId
         ? api.getBookmarks(session.bookId, { silent: true }).catch(() => null)
         : Promise.resolve(null),
+      loadChapters ? linkedChapters(session.bookId).catch(() => []) : null,
     ]);
 
+    if (localChapters?.length) {
+      const idx = localChapters.findIndex(ch => ch.book_id === session.bookId);
+      if (idx >= 0) {
+        session.chapterIndex = idx;
+        session.chapters = localChapters;
+        session.chapterNumber = localChapters[idx].chapter_number;
+        if (!session.chapterTitle && localChapters[idx].title !== session.title) {
+          session.chapterTitle = localChapters[idx].title || '';
+        }
+      }
+    }
+    if (!session.online && !opts.title && pagesRes?.title) session.title = pagesRes.title;
     if (comicInfoRes?.available && comicInfoRes.comic_info) {
       session.comicInfo = comicInfoRes.comic_info;
       if (Array.isArray(comicInfoRes.double_page_indices)) {
@@ -375,13 +548,24 @@ export async function openReader(opts = {}, actions = {}) {
     }
 
     if (session.destroyed) return;
+    if (seamless) {
+      // 如果旧会话已关闭或被别的打开操作替代，放弃本次无缝切章
+      if (activeSession !== prevSession || prevSession.destroyed) {
+        setChapterLoadingPill(root, '');
+        return;
+      }
+      setChapterLoadingPill(root, '');
+      disposeSessionRuntime(prevSession);
+      activeSession = session;
+    }
 
     if (session.online) {
-      const rawPages = Array.isArray(pagesRes) ? pagesRes : (pagesRes?.pages || []);
-      session.pages = rawPages.map((p, idx) => {
-        const directUrl = p.base64_data
-          ? (p.base64_data.startsWith('data:') ? p.base64_data : `data:image/jpeg;base64,${p.base64_data}`)
-          : api.proxyImageUrl(session.sourceId, p.url);
+      session.pages = pagesRes.map((entry, idx) => {
+        const p = entry || {};
+        const data = p.base64_data?.trim?.();
+        const directUrl = data
+          ? (data.startsWith('data:') ? data : `data:image/jpeg;base64,${data}`)
+          : api.proxyImageUrl(session.sourceId, p.url?.trim?.());
         return {
           index: Number.isInteger(p.index) ? p.index : idx,
           url: directUrl,
@@ -410,23 +594,40 @@ export async function openReader(opts = {}, actions = {}) {
     if (prefsRes && typeof prefsRes === 'object') {
       session.prefsLayers = prefsRes.layers || {};
       session.prefsExplanations = prefsRes.explanations || null;
-      const effective = prefsRes.effective || prefsRes;
+      const effective = migratedPrefs(session, prefsRes);
       session.prefs = normalizePrefs(effective, session.viewerHint);
     } else {
       session.prefs = normalizePrefs({}, session.viewerHint);
     }
+    if (opts.startPage == null && !pagesRes?.explicitly_unread && session.prefs.direction !== 'webtoon'
+        && session.proPrefs.splitWideSpreads && splitMarker(session, 'read')) {
+      session.pendingHalfPage = session.currentPage;
+    }
   } catch (err) {
+    setChapterLoadingPill(root, '');
+    if (seamless) {
+      showToast(`切换章节失败：${err?.message || '请稍后重试'}`, 'error', 3200);
+      return;
+    }
     if (session.destroyed) return;
+    if (session.online && !session.pages.length && session.backupCandidates.length) {
+      await tryOnlineNavigation(session);
+      if (session.destroyed) return;
+    }
     root.innerHTML = `
       <div class="empty-state" style="margin:auto;max-width:460px;">
         <div class="empty-icon">${iconHtml('alert', 'icon-lg')}</div>
         <h2 class="empty-title">无法加载章节页面</h2>
         <p class="empty-desc">${esc(err?.message || '请检查网络连接或返回重试。')}</p>
         <div class="empty-actions">
+          ${session.online ? '<button type="button" class="btn btn-secondary" id="reader-err-retry">重试本话</button>' : ''}
           <button type="button" class="btn btn-primary" id="reader-err-close">返回</button>
         </div>
       </div>
     `;
+    root.querySelector('#reader-err-retry')?.addEventListener('click', () => {
+      if (activeSession === session) openReader(opts, actions);
+    });
     root.querySelector('#reader-err-close')?.addEventListener('click', () => closeReader());
     return;
   }
@@ -447,6 +648,28 @@ export async function openReader(opts = {}, actions = {}) {
   }
 
   session.currentPage = clamp(session.currentPage, 0, session.pages.length - 1);
+  const savedPosition = session.migrationSavedPosition;
+  const savedChapter = session.migrationChapter;
+  if (session.online && savedPosition && savedChapter
+      && savedPosition.source_id === session.sourceId && savedPosition.manga_key === session.mangaKey
+      && savedPosition.source_id === session.migrationBinding?.source_id
+      && savedPosition.manga_key === session.migrationBinding?.manga_key
+      && savedPosition.chapter_key === session.chapterKey && savedPosition.chapter_key === savedChapter.key
+      && savedPosition.page === session.currentPage && savedPosition.page === savedChapter.page
+      && savedPosition.total === session.pages.length && savedPosition.total === savedChapter.total
+      && (savedPosition.number ?? null) === (session.chapterNumber ?? null)
+      && (savedPosition.number ?? null) === (savedChapter.number ?? null)
+      && (savedPosition.volume ?? null) === (session.chapterVolume ?? null)
+      && (savedPosition.volume ?? null) === (savedChapter.volume ?? null)
+      && savedPosition.read === Boolean(savedChapter.read)
+      && savedPosition.keep_position === (session.migrationPassiveEntry && session.currentPage === 0)) {
+    // 首屏解码和可见性自动保存只确认这份精确恢复位置；用户翻页或读完仍会写入新状态。
+    session.seenChapter = {
+      ...migrationChapter(session, false), read: savedPosition.read,
+      bookmarked: Boolean(savedChapter.bookmarked),
+    };
+    session.seenKeepPosition = savedPosition.keep_position;
+  }
 
   // 初始化沉浸式 AI 翻译控制器
   session.translator = createTranslateController({
@@ -540,8 +763,14 @@ export async function openReader(opts = {}, actions = {}) {
 export async function closeReader({ silent = false } = {}) {
   const session = activeSession;
   if (!session) return;
+  const canPersistOnline = session.online && !session.migrationId && session.sourceId && session.mangaKey && session.chapterKey;
+  if (session.migrationId || (!silent && session.pages.length > 0 && (canPersistOnline || (!session.online && session.bookId)))) {
+    persistProgressNow(session);
+  }
   activeSession = null;
   session.destroyed = true;
+  session.onlineImages.clear();
+  cancelNavigation(session);
 
   if (session.saveTimer) {
     clearTimeout(session.saveTimer);
@@ -564,12 +793,11 @@ export async function closeReader({ silent = false } = {}) {
     session.scrollRaf = 0;
   }
 
-  if (!silent && !session.online && session.bookId && session.pages.length > 0) {
-    persistProgressNow(session);
-  }
-
   session.edgeBrightness?.destroy();
   session.edgeBrightness = null;
+  session.gestureCleanup?.();
+  session.gestureCleanup = null;
+  session.preloadedImages?.clear();
   session.scrubberPreview?.destroy();
   session.scrubberPreview = null;
   session.loupe?.destroy();
@@ -596,6 +824,7 @@ export async function closeReader({ silent = false } = {}) {
 
   bridge.setKeepAwake(false);
   bridge.setStatusBarHidden(false);
+  bridge.setReaderActive?.(false);
 }
 
 function getVisiblePages(session) {
@@ -691,7 +920,7 @@ function mountReaderShell(session, root) {
         <button type="button" class="icon-btn" data-rd="tr-drawer" title="翻译与术语表抽屉" aria-label="翻译与术语表">
           ${iconHtml('sparkles')}
         </button>
-        <button type="button" class="icon-btn" data-rd="aa" title="阅读设置 (Aa)" aria-label="阅读设置">
+        <button type="button" class="icon-btn" data-rd="aa" title="阅读设置 (Aa)" aria-label="阅读设置" aria-expanded="false">
           ${iconHtml('aa')}
         </button>
       </div>
@@ -701,24 +930,46 @@ function mountReaderShell(session, root) {
 
     <footer class="reader-bottombar" id="reader-bottombar">
       <div class="reader-scrubber-row">
-        <input id="reader-scrubber" class="reader-scrubber" type="range"
-               min="0" max="${Math.max(0, session.pages.length - 1)}"
-               value="${session.currentPage}" aria-label="阅读进度条" />
+        <div class="reader-scrubber-wrap">
+          <input id="reader-scrubber" class="reader-scrubber" type="range"
+                 min="0" max="${Math.max(0, session.pages.length - 1)}"
+                 value="${session.currentPage}" aria-label="阅读进度条" />
+          <span class="frog-scrubber-rider" id="frog-scrubber-rider" aria-hidden="true">${typeof milkFrogHeadMark === 'function' ? milkFrogHeadMark('reading') : ''}</span>
+        </div>
         <div class="reader-page-meta">
           <span class="reader-page-label" id="reader-page-label"></span>
           <span class="reader-eta-label" id="reader-eta-label"></span>
         </div>
       </div>
-      <div class="reader-bottom-actions">
+      <div class="reader-bottom-actions${session.migrationId ? ' migration-reader-actions' : ''}">
         <div class="reader-quick-group">
-          <button type="button" class="btn btn-ghost btn-sm" data-rd="thumbs" title="页面缩略图 (G)">
-            ${iconHtml('grid', 'icon-sm')}<span>缩略图</span>
+          <button type="button" class="btn btn-ghost btn-sm" data-rd="toc" aria-label="目录与页面" aria-haspopup="dialog">
+            ${iconHtml('list', 'icon-sm')}<span>目录</span>
           </button>
+          <button type="button" class="btn btn-ghost btn-sm" data-rd="quick-layout" aria-label="切换单双页"></button>
           ${!session.online ? `
-            <button type="button" class="btn btn-ghost btn-sm" data-rd="bookmarks" title="书签与摘录 (B)">
+            <button type="button" class="btn btn-ghost btn-sm" data-rd="bookmarks" title="书签与摘录 (B)" aria-label="书签与摘录" aria-haspopup="dialog">
               ${iconHtml('bookmark', 'icon-sm')}<span>书签</span>
             </button>
           ` : ''}
+          <button type="button" class="btn btn-ghost btn-sm" data-rd="tools" aria-expanded="false" aria-controls="reader-tools" aria-label="更多阅读工具">
+            ${iconHtml('more','icon-sm')}<span>更多</span>
+          </button>
+        </div>
+        <div class="reader-quick-group">
+          ${session.chapters.length > 1 ? `
+            <button type="button" class="btn btn-secondary btn-sm" data-rd="prev-chapter" ${session.chapterIndex <= 0 ? 'disabled' : ''}>上一话</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-rd="next-chapter" ${session.chapterIndex < 0 || session.chapterIndex >= session.chapters.length - 1 ? 'disabled' : ''}>下一话</button>
+          ` : `
+            <button type="button" class="icon-btn" data-rd="prev-page" aria-label="上一页">${iconHtml('chevron-left', 'icon-sm')}</button>
+            <button type="button" class="icon-btn" data-rd="next-page" aria-label="下一页">${iconHtml('chevron-right', 'icon-sm')}</button>
+          `}
+        </div>
+      </div>
+      <div class="reader-tools" id="reader-tools" role="group" aria-label="阅读工具" hidden>
+          <button type="button" class="btn btn-ghost btn-sm" data-rd="thumbs" title="页面缩略图 (G)">
+            ${iconHtml('grid','icon-sm')}<span>缩略图</span>
+          </button>
           <button type="button" class="btn btn-ghost btn-sm reader-pro-btn" data-rd="save-page" title="保存当前页原图" aria-label="保存当前页原图">
             ${iconHtml('download', 'icon-sm')}<span>存图</span>
           </button>
@@ -738,21 +989,11 @@ function mountReaderShell(session, root) {
             ${iconHtml(store.appSettings.night_override ? 'sun' : 'moon', 'icon-sm')}
             <span id="reader-night-label">${store.appSettings.night_override ? '退夜读' : '夜读'}</span>
           </button>
-          ${session.online && session.backupCandidates.length > 0 ? `
-            <button type="button" class="btn btn-ghost btn-sm" data-rd="switch-source" title="当前源慢或缺章时一键切至同作品备选源">
+          ${session.online && (session.migrationId || session.backupCandidates.length > 0) ? `
+            <button type="button" class="btn btn-ghost btn-sm" data-rd="switch-source" aria-label="换源" title="选择同作品的其他来源">
               ${iconHtml('server', 'icon-sm')}<span>换源</span>
             </button>
           ` : ''}
-        </div>
-        <div class="reader-quick-group">
-          ${session.chapters.length > 1 ? `
-            <button type="button" class="btn btn-secondary btn-sm" data-rd="prev-chapter" ${session.chapterIndex <= 0 ? 'disabled' : ''}>上一话</button>
-            <button type="button" class="btn btn-secondary btn-sm" data-rd="next-chapter" ${session.chapterIndex < 0 || session.chapterIndex >= session.chapters.length - 1 ? 'disabled' : ''}>下一话</button>
-          ` : `
-            <button type="button" class="icon-btn" data-rd="prev-page" aria-label="上一页">${iconHtml('chevron-left', 'icon-sm')}</button>
-            <button type="button" class="icon-btn" data-rd="next-page" aria-label="下一页">${iconHtml('chevron-right', 'icon-sm')}</button>
-          `}
-        </div>
       </div>
     </footer>
   `;
@@ -771,9 +1012,44 @@ function mountReaderShell(session, root) {
     session.aaOpen = !session.aaOpen;
     renderAaPopover(session, root);
   });
-  root.querySelector('[data-rd="thumbs"]')?.addEventListener('click', () => openThumbsDrawer(session, root));
-  root.querySelector('[data-rd="switch-source"]')?.addEventListener('click', () => openSwitchSourceModal(session));
-  root.querySelector('[data-rd="bookmarks"]')?.addEventListener('click', () => openBookmarksDrawer(session, root));
+  root.querySelector('[data-rd="toc"]').addEventListener('click', () => openNavigation(session, root, 'chapters'));
+  root.querySelector('[data-rd="tools"]').addEventListener('click', () => {
+    session.aaOpen = false;
+    renderAaPopover(session, root);
+    setToolsVisible(root, root.querySelector('#reader-tools').hidden);
+  });
+  const dismissTools = (event) => {
+    if (!event.target.closest('#reader-tools,[data-rd="tools"]')) setToolsVisible(root, false);
+  };
+  root.addEventListener('pointerdown', dismissTools, true);
+  session.cleanups.push(() => root.removeEventListener('pointerdown', dismissTools, true));
+  root.querySelector('#reader-tools').addEventListener('click', event => {
+    if (event.target.closest('button')) setToolsVisible(root, false);
+  });
+  root.querySelector('[data-rd="quick-layout"]').addEventListener('click', async event => {
+    const button = event.currentTarget;
+    const spread = isDoubleSpreadActive(session.prefs) ? 'single' : 'double';
+    haptic('light');
+    button.disabled = true;
+    try {
+      await savePrefPatch(session, root, { spread }, { rerenderStage: true, scope: session.bookId ? 'book' : (session.sourceId ? 'source' : session.activeScope) });
+    } finally { button.disabled = false; }
+  });
+  root.querySelector('[data-rd="thumbs"]')?.addEventListener('click', () => openNavigation(session, root, 'pages'));
+  root.querySelector('[data-rd="switch-source"]')?.addEventListener('click', () => {
+    if (session.destroyed || session !== activeSession) return;
+    if (!session.migrationId) return openSwitchSourceModal(session);
+    session.autoRead?.pause('chapter_switch');
+    cancelNavigation(session);
+    persistProgressNow(session);
+    // 换源定位到用户正在尝试的页（可能断图），只继承历史或实际看过的已读状态。
+    const target = migrationChapter(session);
+    target.read = Boolean(session.migrationChapter?.read || isOnLastPage(session));
+    switchMigrationSource(session, target, () => {
+      if (activeSession === session) closeReader();
+    });
+  });
+  root.querySelector('[data-rd="bookmarks"]')?.addEventListener('click', () => openNavigation(session, root, 'bookmarks'));
   root.querySelector('[data-rd="save-page"]')?.addEventListener('click', () => saveCurrentPageImage(session, root));
   root.querySelector('[data-rd="spread-offset"]')?.addEventListener('click', async () => {
     if (!isDoubleSpreadActive(session.prefs)) return;
@@ -825,11 +1101,29 @@ function mountReaderShell(session, root) {
     ],
   });
   let scrubOrigin = null;
+  let lastScrubVal = session.currentPage;
+  let lastScrubTs = 0;
+  let scrubSnapTimer = 0;
+  const syncFrogRiderPos = (val) => {
+    syncRangeFill(scrubber, { isRtl: session.prefs.direction === 'rtl' });
+    const rider = root.querySelector('#frog-scrubber-rider');
+    if (!rider) return;
+    const max = Math.max(1, session.pages.length - 1);
+    const ratio = clamp((Number(val) || 0) / max, 0, 1);
+    const pct = (session.prefs.direction === 'rtl' ? (1 - ratio) : ratio) * 100;
+    rider.style.setProperty('--frog-scrub-pct', `${pct.toFixed(2)}%`);
+  };
+  syncRangeFill(scrubber, { isRtl: session.prefs.direction === 'rtl' });
+  syncTopbarHeight(root);
   scrubber?.addEventListener('pointerdown', () => {
     scrubOrigin = session.currentPage;
+    lastScrubVal = session.currentPage;
+    lastScrubTs = Date.now();
   });
   scrubber?.addEventListener('touchstart', () => {
     scrubOrigin = session.currentPage;
+    lastScrubVal = session.currentPage;
+    lastScrubTs = Date.now();
   }, { passive: true });
   scrubber?.addEventListener('blur', () => {
     scrubOrigin = null;
@@ -839,11 +1133,46 @@ function mountReaderShell(session, root) {
     const target = clamp(Number(scrubber.value) || 0, 0, session.pages.length - 1);
     const label = root.querySelector('#reader-page-label');
     if (label) label.textContent = `${target + 1} / ${session.pages.length}`;
+    syncFrogRiderPos(target);
+    const rider = root.querySelector('#frog-scrubber-rider');
+    if (rider && typeof isMilkFrogSkin === 'function' && isMilkFrogSkin()) {
+      const now = Date.now();
+      const delta = target - lastScrubVal;
+      const fast = Math.abs(delta) >= 2 || (Math.abs(delta) >= 1 && (now - lastScrubTs) < 85);
+      lastScrubVal = target;
+      lastScrubTs = now;
+      window.clearTimeout(scrubSnapTimer);
+      rider.classList.remove('is-scrub-snap', 'is-battle-snap', 'is-tilt-l', 'is-tilt-r');
+      if (fast) {
+        if (typeof updateFrogScrubberHead === 'function') updateFrogScrubberHead(rider, 'laughing');
+        rider.classList.add('is-scrub-laugh', 'is-convulse');
+      } else {
+        rider.classList.remove('is-scrub-laugh', 'is-convulse');
+        if (typeof updateFrogScrubberHead === 'function') updateFrogScrubberHead(rider, 'reading');
+        if (delta !== 0) {
+          const goRight = session.prefs.direction === 'rtl' ? delta < 0 : delta > 0;
+          rider.classList.add(goRight ? 'is-tilt-r' : 'is-tilt-l');
+        }
+      }
+    }
   });
   scrubber?.addEventListener('change', () => {
     const target = clamp(Number(scrubber.value) || 0, 0, session.pages.length - 1);
     const fromPage = scrubOrigin !== null ? scrubOrigin : session.currentPage;
     scrubOrigin = null;
+    syncFrogRiderPos(target);
+    const rider = root.querySelector('#frog-scrubber-rider');
+    if (rider && typeof isMilkFrogSkin === 'function' && isMilkFrogSkin()) {
+      rider.classList.remove('is-scrub-laugh', 'is-convulse', 'is-tilt-l', 'is-tilt-r');
+      if (typeof updateFrogScrubberHead === 'function') updateFrogScrubberHead(rider, 'serious');
+      rider.classList.add('is-scrub-snap', 'is-battle-snap');
+      window.clearTimeout(scrubSnapTimer);
+      scrubSnapTimer = window.setTimeout(() => {
+        if (!rider.isConnected) return;
+        rider.classList.remove('is-scrub-snap', 'is-battle-snap');
+        if (typeof updateFrogScrubberHead === 'function') updateFrogScrubberHead(rider, 'reading');
+      }, 480);
+    }
     jumpToPage(session, root, target, { recordJumpBackFrom: fromPage });
   });
 }
@@ -924,12 +1253,24 @@ function updateHud(session) {
   if (scrubber) {
     scrubber.value = String(session.currentPage);
     // 日漫 RTL 下把进度条设为从右向左自然符合直觉（条漫/LTR 从左到右）
-    scrubber.style.direction = session.prefs.direction === 'rtl' ? 'rtl' : 'ltr';
+    const isRtl = session.prefs.direction === 'rtl';
+    scrubber.style.direction = isRtl ? 'rtl' : 'ltr';
+    syncRangeFill(scrubber, { isRtl });
+    const rider = root.querySelector('#frog-scrubber-rider');
+    if (rider) {
+      const max = Math.max(1, session.pages.length - 1);
+      const ratio = clamp((Number(session.currentPage) || 0) / max, 0, 1);
+      const pct = (isRtl ? (1 - ratio) : ratio) * 100;
+      rider.style.setProperty('--frog-scrub-pct', `${pct.toFixed(2)}%`);
+    }
   }
 
-  // 更新顶栏三态翻译胶囊
+  // 更新顶栏三态翻译胶囊（未启用翻译且在原图态时，窄屏隐藏第二行以免挤厚顶栏）
   const trHost = root.querySelector('#reader-tr-pill-host');
   if (trHost && session.translator) {
+    const trMode = typeof session.translator.getMode === 'function' ? session.translator.getMode() : 'original';
+    const trActive = Boolean(store.translateConfig?.enabled || store.health?.translator_ready || trMode !== 'original');
+    trHost.classList.toggle('is-tr-idle', !trActive);
     trHost.innerHTML = session.translator.renderModePillHtml();
     trHost.querySelectorAll('[data-tr-mode]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
@@ -938,6 +1279,7 @@ function updateHud(session) {
       });
     });
   }
+  syncTopbarHeight(root);
 
   // 更新翻译状态轻胶囊
   const statusHost = root.querySelector('#reader-status-slot');
@@ -950,6 +1292,18 @@ function updateHud(session) {
         const pg = Number(retryBtn.dataset.trRetry);
         session.translator.ensurePagesTranslated([pg], { force: true });
       });
+    }
+  }
+
+  const layoutBtn = root.querySelector('[data-rd="quick-layout"]');
+  if (layoutBtn) {
+    layoutBtn.hidden = session.prefs.direction === 'webtoon';
+    const double = isDoubleSpreadActive(session.prefs);
+    const label = double ? '单页' : '双页';
+    if (layoutBtn.dataset.target !== label) {
+      layoutBtn.dataset.target = label;
+      layoutBtn.setAttribute('aria-label', '切换至' + label);
+      layoutBtn.innerHTML = `${iconHtml(double ? 'page-single' : 'page-spread', 'icon-sm')}<span>${label}</span>`;
     }
   }
 
@@ -1029,7 +1383,7 @@ function sanitizeFilenamePart(raw) {
     .replace(/[\\/:*?"<>|\x00-\x1f]+/g, '_')
     .replace(/\s+/g, ' ')
     .trim();
-  return (cleaned || '页间').slice(0, 60);
+  return (cleaned || 'Sumi').slice(0, 60);
 }
 
 function triggerAnchorDownload(href, filename, { openNewTab = false } = {}) {
@@ -1061,6 +1415,18 @@ async function saveCurrentPageImage(session, root) {
 
   try {
     if (imgUrl.startsWith('data:')) {
+      if (bridge.isAndroidNative?.() && typeof bridge.savePageImage === 'function') {
+        const res = await bridge.savePageImage(imgUrl, filename);
+        if (res?.native) {
+          haptic(res.saved ? 'success' : 'light');
+          showToast(
+            res.saved ? `已保存到相册（${res.location || 'Pictures/Sumi'}）` : '已打开图片分享面板',
+            'success',
+            2200,
+          );
+          return;
+        }
+      }
       triggerAnchorDownload(imgUrl, filename);
       haptic('light');
       showToast(`已保存 ${filename}`, 'success', 2000);
@@ -1070,6 +1436,18 @@ async function saveCurrentPageImage(session, root) {
     const res = await fetch(imgUrl, { credentials: 'same-origin' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const blob = await res.blob();
+    if (bridge.isAndroidNative?.() && typeof bridge.savePageImage === 'function') {
+      const saved = await bridge.savePageImage(blob, filename);
+      if (saved?.native) {
+        haptic(saved.saved ? 'success' : 'light');
+        showToast(
+          saved.saved ? `已保存到相册（${saved.location || 'Pictures/Sumi'}）` : '已打开图片分享面板',
+          'success',
+          2200,
+        );
+        return;
+      }
+    }
     const objectUrl = URL.createObjectURL(blob);
     try {
       triggerAnchorDownload(objectUrl, filename);
@@ -1080,13 +1458,18 @@ async function saveCurrentPageImage(session, root) {
     }
     haptic('light');
     showToast(`已保存 ${filename}`, 'success', 2000);
-  } catch {
-    try {
-      triggerAnchorDownload(imgUrl, filename, { openNewTab: true });
-      haptic('light');
-      showToast(`已尝试下载 ${filename}`, 'info', 2000);
-    } catch {
-      showToast('保存当前页原图失败，请稍后重试', 'error', 2200);
+  } catch (err) {
+    if (bridge.isAndroidNative?.()) {
+      haptic('error');
+      showToast(err?.message || '保存当前页原图失败，请稍后重试', 'error', 2200);
+    } else {
+      try {
+        triggerAnchorDownload(imgUrl, filename, { openNewTab: true });
+        haptic('light');
+        showToast(`已尝试下载 ${filename}`, 'info', 2000);
+      } catch {
+        showToast('保存当前页原图失败，请稍后重试', 'error', 2200);
+      }
     }
   } finally {
     session.isSavingPage = false;
@@ -1100,11 +1483,16 @@ function getNextChapter(session) {
   return session.chapters[session.chapterIndex + 1] || null;
 }
 
+function hasReadablePage(session, index) {
+  const image = session.onlineImages?.get(index);
+  return Boolean(image?.ready && image.img.isConnected && image.img.src === image.src
+    && image.img.naturalWidth > 0 && image.img.naturalHeight > 0);
+}
+
 function isOnLastPage(session) {
-  if (!session.pages.length) return false;
-  const visible = getVisiblePages(session);
-  if (!visible.length) return false;
-  return Math.max(...visible) >= session.pages.length - 1;
+  const last = session.pages.length - 1;
+  if (last < 0 || !getVisiblePages(session).includes(last)) return false;
+  return !session.migrationId || (hasReadablePage(session, session.currentPage) && hasReadablePage(session, last));
 }
 
 function updateNextChapterPrompt(session, root) {
@@ -1146,8 +1534,8 @@ function updateNextChapterPrompt(session, root) {
             ${iconHtml('chevron-right', 'icon-sm')}
           </button>
         ` : ''}
-        <button type="button" class="reader-chapter-end-btn ${nextCh ? 'is-ghost' : 'is-primary'}" id="reader-end-library-btn" aria-label="返回书库">
-          <span>返回书库</span>
+        <button type="button" class="reader-chapter-end-btn ${nextCh ? 'is-ghost' : 'is-primary'}" id="reader-end-library-btn">
+          <span>${session.migrationId ? '返回迁入书架' : '返回书库'}</span>
         </button>
       </div>
     </div>
@@ -1169,12 +1557,14 @@ function updateNextChapterPrompt(session, root) {
     e.stopPropagation();
     haptic('light');
     closeReader();
+    if (session.migrationId) openMigrationLibrary(session.actions);
   });
 }
 
-function showJumpBack(session, root, fromPage, targetPage = session.currentPage) {
+function showJumpBack(session, root, fromPage, targetPage = session.currentPage, fromNavigation = false) {
   if (fromPage === null || fromPage === undefined) return;
-  if (Math.abs(targetPage - fromPage) < 3) return;
+  if (Math.abs(targetPage - fromPage) < (fromNavigation ? 1 : 3)) return;
+  const fromFraction = session.pageFraction;
   session.jumpBackPage = fromPage;
   if (session.jumpBackTimer) clearTimeout(session.jumpBackTimer);
 
@@ -1194,7 +1584,7 @@ function showJumpBack(session, root, fromPage, targetPage = session.currentPage)
     clearJumpBack(session, root);
     if (target !== null) {
       haptic('light');
-      jumpToPage(session, root, target, { recordJumpBackFrom: null });
+      jumpToPage(session, root, target, { fraction: fromFraction });
     }
   });
 
@@ -1216,6 +1606,8 @@ function clearJumpBack(session, root) {
 function setHudVisible(session, root, visible) {
   session.hudVisible = Boolean(visible);
   root.classList.toggle('hud-visible', session.hudVisible);
+  if (session.hudVisible) syncTopbarHeight(root);
+  if (!session.hudVisible) setToolsVisible(root, false);
   if (!session.hudVisible && session.aaOpen) {
     session.aaOpen = false;
     renderAaPopover(session, root);
@@ -1289,6 +1681,20 @@ function triggerEdgeBump(root, delta, isRtl) {
   void canvas.offsetWidth;
   canvas.classList.add(cls);
   setTimeout(() => canvas.classList.remove(cls), 280);
+
+  // 奶蛙皮肤专属：撞到首末页边界时，进度条奶蛙头同步轻震并闪一下战斗脸
+  const rider = root.querySelector('#frog-scrubber-rider');
+  if (rider && typeof isMilkFrogSkin === 'function' && isMilkFrogSkin()) {
+    rider.classList.remove('is-edge-bonk', 'is-battle-snap');
+    void rider.offsetWidth;
+    if (typeof updateFrogScrubberHead === 'function') updateFrogScrubberHead(rider, 'serious');
+    rider.classList.add('is-edge-bonk', 'is-battle-snap');
+    setTimeout(() => {
+      if (!rider.isConnected) return;
+      rider.classList.remove('is-edge-bonk', 'is-battle-snap');
+      if (typeof updateFrogScrubberHead === 'function') updateFrogScrubberHead(rider, 'reading');
+    }, 340);
+  }
 }
 
 function renderStage(session, root, { restoreAnchor = false } = {}) {
@@ -1301,6 +1707,7 @@ function renderStage(session, root, { restoreAnchor = false } = {}) {
   resetZoom(session, root);
 
   if (session.prefs.direction === 'webtoon') {
+    session.onlineImages.clear();
     stage.classList.add('is-webtoon');
     renderWebtoonStage(session, root, stage, { restoreAnchor });
   } else {
@@ -1335,12 +1742,16 @@ function renderPagedStage(session, root, stage, { transitionDir = 'none' } = {})
     comicInfoDoubleSet: session.comicInfoDoubleSet,
     fullSpreadBypassPage: session.fullSpreadBypassPage,
   });
+  if (session.pendingHalfPage !== session.currentPage) session.pendingHalfPage = null;
   if (isVirtualSplit) {
-    if (session.splitHalf !== 'first' && session.splitHalf !== 'second') {
-      session.splitHalf = 'first';
-    }
+    if (session.pendingHalfPage === activeSinglePage.index) session.splitHalf = 'second';
+    else if (session.splitHalf !== 'second') session.splitHalf = 'first';
+    session.pendingHalfPage = null;
   } else {
     session.splitHalf = null;
+    if (!pro.splitWideSpreads || visiblePages.every(i => session.pages[i]?.width > 0 && session.pages[i]?.height > 0)) {
+      session.pendingHalfPage = null;
+    }
   }
   const splitInfo = isVirtualSplit ? resolveSplitHalfSide(session.splitHalf, isRtl) : null;
 
@@ -1351,6 +1762,7 @@ function renderPagedStage(session, root, stage, { transitionDir = 'none' } = {})
     enterClass = isRtl ? 'is-enter-from-right' : 'is-enter-from-left';
   }
 
+  session.onlineImages.clear();
   stage.innerHTML = `
     <div class="reader-paged-canvas" id="reader-paged-canvas">
       <div class="reader-spread ${isRtl ? 'is-rtl' : ''} ${isDouble ? 'is-double' : ''} ${gutterClass} ${enterClass}">
@@ -1403,7 +1815,7 @@ function renderPagedStage(session, root, stage, { transitionDir = 'none' } = {})
     const pgIdx = Number(img.dataset.imgPage);
     const frame = img.closest('.page-media-frame');
     const onImgReady = () => {
-      if (session.destroyed) return;
+      if (session.destroyed || !img.isConnected) return;
       const page = session.pages[pgIdx];
       if (page && img.naturalWidth > 0 && img.naturalHeight > 0) {
         const hadDims = page.width > 0 && page.height > 0;
@@ -1444,7 +1856,7 @@ function renderPagedStage(session, root, stage, { transitionDir = 'none' } = {})
     } else {
       img.addEventListener('load', onImgReady, { once: true });
     }
-    attachResilientImageLoader(img, frame, pgIdx, session.pages[pgIdx]?.url || img.src, session);
+    attachResilientImageLoader(img, frame, pgIdx, session.pages[pgIdx]?.url || '', session);
   });
 
   // 绑定单指点击翻页 / 中心开关HUD / 双击缩放 / 双指捏合缩放
@@ -1460,42 +1872,27 @@ function renderPagedStage(session, root, stage, { transitionDir = 'none' } = {})
 
 function preloadAdjacent(session, visiblePages) {
   if (!visiblePages.length) return;
+  const minV = Math.min(...visiblePages);
   const maxV = Math.max(...visiblePages);
-  const targets = [maxV + 1, maxV + 2].filter((i) => i >= 0 && i < session.pages.length);
+  // 双向预热：前 1 页 + 后 2 页，并保留在有限 LRU Map 内防止浏览器 GC 导致回翻闪白
+  const targets = [maxV + 1, maxV + 2, minV - 1].filter((i) => i >= 0 && i < session.pages.length);
+  if (!session.preloadedImages) session.preloadedImages = new Map();
   for (const idx of targets) {
+    const url = session.pages[idx]?.url;
+    if (!url || session.preloadedImages.has(url)) continue;
     const img = new Image();
     img.decoding = 'async';
-    img.src = session.pages[idx].url;
+    img.src = url;
+    session.preloadedImages.set(url, img);
+  }
+  while (session.preloadedImages.size > 8) {
+    const oldest = session.preloadedImages.keys().next().value;
+    session.preloadedImages.delete(oldest);
   }
 }
 
 function bindPagedGestures(session, root, stage) {
-  const pointers = new Map();
-  let pinchStartDist = 0;
-  let pinchStartZoom = 1;
-  let pinchStartMidX = 0;
-  let pinchStartMidY = 0;
-  let pinchStartPanX = 0;
-  let pinchStartPanY = 0;
-  let dragStartX = 0;
-  let dragStartY = 0;
-  let panStartX = 0;
-  let panStartY = 0;
-  let moved = false;
-  let gestureHadMultiTouch = false;
-  let isHorizontalSwipe = false;
-  let singleTapTimer = null;
-
-  const dist2 = (a, b) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
-  const mid2 = (a, b) => ({ x: (a.clientX + b.clientX) / 2, y: (a.clientY + b.clientY) / 2 });
-
-  const clampPan = () => {
-    const maxX = Math.max(0, (stage.clientWidth * (session.zoom - 1)) / 2 + 40);
-    const maxY = Math.max(0, (stage.clientHeight * (session.zoom - 1)) / 2 + 40);
-    session.panX = clamp(session.panX, -maxX, maxX);
-    session.panY = clamp(session.panY, -maxY, maxY);
-  };
-
+  session.gestureCleanup?.();
   const isBoundaryDelta = (delta) => {
     const spreads = buildSpreads(session.pages, session.prefs);
     const curSpreadIdx = findSpreadIndexForPage(spreads, session.currentPage);
@@ -1508,212 +1905,26 @@ function bindPagedGestures(session, root, stage) {
     }
     return false;
   };
-
-  stage.onpointerdown = (e) => {
-    if (session.loupe?.isActive() || session.edgeBrightness?.isActive()) return;
-    if (e.target.closest('.translate-bubble')) return;
-    if (session.autoRead?.isRunning()) {
-      session.autoRead.notifyUserInteraction('user');
-    }
-    pointers.set(e.pointerId, e);
-    if (pointers.size === 1) {
-      moved = false;
-      gestureHadMultiTouch = false;
-      isHorizontalSwipe = false;
-      dragStartX = e.clientX;
-      dragStartY = e.clientY;
-      panStartX = session.panX;
-      panStartY = session.panY;
-      stage.classList.toggle('is-dragging', session.zoom > ZOOM_ACTIVE_THRESHOLD);
-    } else if (pointers.size === 2) {
-      gestureHadMultiTouch = true;
-      isHorizontalSwipe = false;
-      moved = true;
-      const [a, b] = Array.from(pointers.values());
-      const m = mid2(a, b);
-      pinchStartDist = Math.max(10, dist2(a, b));
-      pinchStartZoom = session.zoom;
-      pinchStartMidX = m.x;
-      pinchStartMidY = m.y;
-      pinchStartPanX = session.panX;
-      pinchStartPanY = session.panY;
-    }
-  };
-
-  stage.onpointermove = (e) => {
-    if (session.edgeBrightness?.isActive()) return;
-    if (!pointers.has(e.pointerId)) return;
-    pointers.set(e.pointerId, e);
-
-    if (pointers.size === 2) {
-      const [a, b] = Array.from(pointers.values());
-      const ratio = dist2(a, b) / pinchStartDist;
-      const m = mid2(a, b);
-      session.zoom = clamp(pinchStartZoom * ratio, 1, 4);
-      if (session.zoom <= 1.02) {
-        session.zoom = 1;
-        session.panX = 0;
-        session.panY = 0;
-      } else {
-        session.panX = pinchStartPanX + (m.x - pinchStartMidX);
-        session.panY = pinchStartPanY + (m.y - pinchStartMidY);
-        clampPan();
-      }
-      moved = true;
-      applyCanvasTransform(session, root, { animate: false });
-      return;
-    }
-
-    if (pointers.size === 1) {
-      const dx = e.clientX - dragStartX;
-      const dy = e.clientY - dragStartY;
-      if (Math.hypot(dx, dy) > 8) moved = true;
-
-      // 放大态（scale > 1.05）优先平移画面，防止边缘拖拽误触发翻页
-      if (session.zoom > ZOOM_ACTIVE_THRESHOLD) {
-        session.panX = panStartX + dx;
-        session.panY = panStartY + dy;
-        clampPan();
-        applyCanvasTransform(session, root, { animate: false });
-        return;
-      }
-
-      // 未放大态水平拖拽：提供轻盈跟手与边缘阻尼反馈
-      if (!gestureHadMultiTouch && Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.2) {
-        isHorizontalSwipe = true;
-        const isRtl = session.prefs.direction === 'rtl';
-        const delta = dx < 0 ? (isRtl ? -1 : 1) : (isRtl ? 1 : -1);
-        const atBoundary = isBoundaryDelta(delta);
-        const damped = atBoundary
-          ? Math.sign(dx) * Math.min(28, Math.pow(Math.abs(dx), 0.72))
-          : clamp(dx * 0.28, -56, 56);
-        applyCanvasTransform(session, root, { animate: false, dragOffsetX: damped });
-      }
-    }
-  };
-
-  const endPointer = (e) => {
-    if (!pointers.has(e.pointerId)) return;
-    const dx = e.clientX - dragStartX;
-    const dy = e.clientY - dragStartY;
-    const wasSingle = pointers.size === 1;
-    pointers.delete(e.pointerId);
-
-    // 双指松开其中一指时，将剩余一指平滑重锚为平移起点，避免画面跳变
-    if (!wasSingle) {
-      if (pointers.size === 1) {
-        const remaining = Array.from(pointers.values())[0];
-        dragStartX = remaining.clientX;
-        dragStartY = remaining.clientY;
-        panStartX = session.panX;
-        panStartY = session.panY;
-      }
-      return;
-    }
-
-    stage.classList.remove('is-dragging');
-
-    // 双指捏合结束时，若缩放接近 1x 则平滑复位
-    if (gestureHadMultiTouch) {
-      if (session.zoom <= ZOOM_ACTIVE_THRESHOLD) {
-        resetZoom(session, root, { animate: true });
-      }
-      return;
-    }
-
-    // 未放大时支持水平轻扫翻页；未达阈值则平滑回弹
-    if (session.zoom <= ZOOM_ACTIVE_THRESHOLD && (isHorizontalSwipe || (Math.abs(dx) > 54 && Math.abs(dx) > Math.abs(dy) * 1.4))) {
-      isHorizontalSwipe = false;
-      if (Math.abs(dx) > 54 && Math.abs(dx) > Math.abs(dy) * 1.3) {
-        const isRtl = session.prefs.direction === 'rtl';
-        const delta = dx < 0 ? (isRtl ? -1 : 1) : (isRtl ? 1 : -1);
-        if (isBoundaryDelta(delta)) {
-          applyCanvasTransform(session, root, { animate: true, dragOffsetX: 0 });
-        }
-        stepPage(session, root, delta);
-      } else {
-        applyCanvasTransform(session, root, { animate: true, dragOffsetX: 0 });
-      }
-      return;
-    }
-
-    if (moved || session.loupe?.isActive() || session.loupe?.wasJustUsed() || session.edgeBrightness?.isActive() || session.edgeBrightness?.wasJustUsed()) return;
-
-    // 检测单指双击缩放（若开启「0ms 零延迟单点翻页」则跳过双击等待）
-    const instantTap = Boolean(session.proPrefs?.disableDoubleTapZoom);
-    const now = Date.now();
-    const isDoubleTap = !instantTap
-      && (now - session.lastTapAt < 280)
-      && Math.hypot(e.clientX - session.lastTapX, e.clientY - session.lastTapY) < 32;
-    session.lastTapAt = now;
-    session.lastTapX = e.clientX;
-    session.lastTapY = e.clientY;
-
-    if (isDoubleTap) {
-      if (singleTapTimer) {
-        clearTimeout(singleTapTimer);
-        singleTapTimer = null;
-      }
-      if (session.zoom > ZOOM_ACTIVE_THRESHOLD) {
-        resetZoom(session, root, { animate: true });
-      } else {
-        const rect = stage.getBoundingClientRect();
-        session.zoom = 2.2;
-        session.panX = (rect.width / 2 - (e.clientX - rect.left)) * 0.9;
-        session.panY = (rect.height / 2 - (e.clientY - rect.top)) * 0.9;
-        clampPan();
-        applyCanvasTransform(session, root, { animate: true });
-      }
-      haptic('light');
-      return;
-    }
-
-    // 单击：按当前热区预设解析动作（开启 instantTap 时 0ms 瞬发）
-    const tapX = e.clientX;
-    const tapY = e.clientY;
-    const rect = stage.getBoundingClientRect();
-    const relX = (tapX - rect.left) / Math.max(1, rect.width);
-    const relY = (tapY - rect.top) / Math.max(1, rect.height);
-
-    const runSingleTap = () => {
-      singleTapTimer = null;
-      if (session.destroyed) return;
-      if (session.aaOpen) {
+  if (typeof attachPagedGestures === 'function') {
+    session.gestureCleanup = attachPagedGestures(stage, {
+      session,
+      root,
+      isBoundaryDelta,
+      applyCanvasTransform,
+      resetZoom,
+      stepPage,
+      setHudVisible,
+      closeAaIfOpen: () => {
+        if (!session.aaOpen) return false;
         session.aaOpen = false;
         renderAaPopover(session, root);
-        return;
-      }
-      // 放大态点击任意区域仅切换静谧 HUD，不误翻页
-      if (session.zoom > ZOOM_ACTIVE_THRESHOLD) {
-        setHudVisible(session, root, !session.hudVisible);
-        return;
-      }
-      const action = resolveTapZoneAction(relX, relY, session.tapZonePreset, session.prefs.direction === 'rtl');
-      if (action === 'prev') {
-        stepPage(session, root, -1);
-      } else if (action === 'next') {
-        stepPage(session, root, 1);
-      } else {
-        setHudVisible(session, root, !session.hudVisible);
-      }
-    };
-
-    if (instantTap) {
-      runSingleTap();
-    } else {
-      singleTapTimer = setTimeout(runSingleTap, 220);
-    }
-  };
-
-  stage.onpointerup = endPointer;
-  stage.onpointercancel = (e) => {
-    pointers.delete(e.pointerId);
-    stage.classList.remove('is-dragging');
-    if (isHorizontalSwipe && session.zoom <= ZOOM_ACTIVE_THRESHOLD) {
-      isHorizontalSwipe = false;
-      applyCanvasTransform(session, root, { animate: true, dragOffsetX: 0 });
-    }
-  };
+        return true;
+      },
+      resolveTapZoneAction,
+      haptic,
+      prefersReducedMotion,
+    });
+  }
 }
 
 /**
@@ -1743,31 +1954,44 @@ function renderWebtoonStage(session, root, stage, { restoreAnchor = false } = {}
           </div>
         `;
       }).join('')}
+      ${(() => {
+        const nextCh = getNextChapter(session);
+        if (!nextCh) return '';
+        const nextTitle = nextCh.title || `第 ${nextCh.chapter_number ?? (session.chapterIndex + 2)} 话`;
+        return `
+          <div class="reader-strip-next-card">
+            <div class="reader-strip-next-eyebrow">本章已读完</div>
+            <div class="reader-strip-next-title">${esc(nextTitle)}</div>
+            <button type="button" class="btn btn-primary" id="reader-strip-next-btn">
+              <span>无缝进入下一话</span>${iconHtml('chevron-right', 'icon-sm')}
+            </button>
+          </div>
+        `;
+      })()}
     </div>
   `;
 
-  stage.onpointerdown = (e) => {
-    if (session.loupe?.isActive() || session.edgeBrightness?.isActive()) return;
-    if (e.target.closest('.translate-bubble')) return;
-    if (session.autoRead?.isRunning()) {
-      session.autoRead.notifyUserInteraction('user');
-    }
-  };
-  stage.onpointermove = null;
-  stage.onpointerup = null;
-  stage.onpointercancel = null;
+  stage.querySelector('#reader-strip-next-btn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    haptic('light');
+    switchChapter(session, 1);
+  });
 
-  // 条漫轻点画布开关 HUD
-  stage.onclick = (e) => {
-    if (session.loupe?.isActive() || session.loupe?.wasJustUsed() || session.edgeBrightness?.isActive() || session.edgeBrightness?.wasJustUsed()) return;
-    if (e.target.closest('.translate-bubble')) return;
-    if (session.aaOpen) {
-      session.aaOpen = false;
-      renderAaPopover(session, root);
-      return;
-    }
-    setHudVisible(session, root, !session.hudVisible);
-  };
+  session.gestureCleanup?.();
+  if (typeof attachWebtoonGestures === 'function') {
+    session.gestureCleanup = attachWebtoonGestures(stage, {
+      session,
+      root,
+      setHudVisible,
+      closeAaIfOpen: () => {
+        if (!session.aaOpen) return false;
+        session.aaOpen = false;
+        renderAaPopover(session, root);
+        return true;
+      },
+      haptic,
+    });
+  }
 
   const syncScrollState = () => {
     if (session.destroyed || session.isRestoringAnchor || session.prefs.direction !== 'webtoon') return;
@@ -1798,6 +2022,8 @@ function renderWebtoonStage(session, root, stage, { restoreAnchor = false } = {}
     }
 
     const pageChanged = foundIdx !== session.currentPage;
+    if (pageChanged) session.migrationPassiveEntry = false;
+    if (pageChanged || Math.abs(foundFrac - session.pageFraction) > 0.001) resetReadingAnchor(session);
     session.currentPage = foundIdx;
     session.pageFraction = foundFrac;
 
@@ -1855,6 +2081,7 @@ function updateWebtoonWindow(session, stage) {
         slot.querySelectorAll('img').forEach((img) => { img.src = ''; });
         slot.innerHTML = `<div class="strip-placeholder" style="min-height:${measuredH}px;">第 ${mountedIdx + 1} 页</div>`;
       }
+      session.onlineImages.delete(mountedIdx);
       session.mountedStripPages.delete(mountedIdx);
     }
   }
@@ -1882,7 +2109,7 @@ function updateWebtoonWindow(session, stage) {
     const frame = slot.querySelector('.page-media-frame');
     const img = slot.querySelector('.reader-page-img');
     const onLoad = () => {
-      if (session.destroyed) return;
+      if (session.destroyed || !img.isConnected) return;
       if (img.naturalWidth > 0 && img.naturalHeight > 0) {
         page.width = img.naturalWidth;
         page.height = img.naturalHeight;
@@ -1909,40 +2136,97 @@ function updateWebtoonWindow(session, stage) {
  * 断图自动重试（最多 2 次退避重拉）+ 彻底失败时提供单页一键重载按钮
  */
 function attachResilientImageLoader(img, frame, pageIdx, baseUrl, session) {
-  if (!img || !baseUrl) return;
+  if (!img || !frame || !img.isConnected) return;
   let retries = 0;
-  const maxRetries = 2;
-
-  const appendRetryParam = (url, attempt) => {
-    const sep = url.includes('?') ? '&' : '?';
-    return `${url}${sep}_r=${attempt}&_t=${Date.now()}`;
+  let pending = false;
+  let decodeFailed = false;
+  let attempt = 0;
+  const image = { img, src: img.src, ready: false };
+  if (session.migrationId) session.onlineImages.set(pageIdx, image);
+  const mounted = () => !session.destroyed && img.isConnected
+    && (!session.migrationId || (activeSession === session && session.onlineImages.get(pageIdx) === image));
+  const live = () => mounted() && (decodeFailed || !img.naturalWidth);
+  const retry = () => {
+    pending = false;
+    if (!live()) return;
+    attempt++;
+    decodeFailed = false;
+    // 内联图片、blob 地址不能追加查询参数。
+    const sep = baseUrl.includes('?') ? '&' : '?';
+    img.src = /^(data|blob):/i.test(baseUrl) ? baseUrl : `${baseUrl}${sep}_r=${retries}&_t=${Date.now()}`;
+    image.src = img.src;
   };
 
-  img.addEventListener('error', () => {
-    if (session?.destroyed) return;
-    if (retries < maxRetries) {
-      retries += 1;
-      const delayMs = retries === 1 ? 450 : 1100;
-      setTimeout(() => {
-        if (session?.destroyed || !img.isConnected) return;
-        img.src = appendRetryParam(baseUrl, retries);
-      }, delayMs);
+  const onError = () => {
+    if (session.migrationId) {
+      if (!mounted() || img.src !== image.src) return;
+      attempt++;
+      image.ready = false;
+      decodeFailed = true;
+    }
+    if (!live()) return;
+    frame.classList.add('is-image-error');
+    if (pending || frame.querySelector('.reader-img-retry-pill')) return;
+    if (baseUrl && retries < 2) {
+      pending = true;
+      retries++;
+      setTimeout(retry, retries === 1 ? 450 : 1100);
       return;
     }
-    if (!frame || frame.querySelector('.reader-img-retry-pill')) return;
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'btn btn-secondary btn-sm reader-img-retry-pill';
-    btn.style.cssText = 'position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);z-index:8;';
     btn.textContent = `第 ${pageIdx + 1} 页加载失败 · 点此重试`;
+    btn.addEventListener('pointerdown', (e) => e.stopPropagation());
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
+      if (!live()) return;
+      cancelNavigation(session);
+      if (!baseUrl || /^(data|blob):/i.test(baseUrl)) {
+        if (session.online) return tryOnlineNavigation(session, { reload: true });
+      }
       btn.remove();
       retries = 0;
-      img.src = appendRetryParam(baseUrl, Date.now() % 10000);
+      retry();
     });
     frame.appendChild(btn);
-  });
+    if (session.online && getVisiblePages(session).includes(pageIdx)) {
+      tryOnlineNavigation(session, { failedImage: img });
+    }
+  };
+  const showDecoded = () => {
+    frame.classList.remove('is-image-error');
+    frame.querySelector('.reader-img-retry-pill')?.remove();
+  };
+  img.addEventListener('error', onError);
+  if (!baseUrl || (img.complete && !img.naturalWidth)) queueMicrotask(onError);
+  if (session.migrationId) {
+    // load 后仍可能解码失败。同一节点重试（包括同 URL 的内联图）也要作废旧回调。
+    const confirm = async () => {
+      if (!mounted() || img.src !== image.src || image.ready) return;
+      const current = ++attempt;
+      const valid = () => mounted() && current === attempt && img.src === image.src;
+      try {
+        if (typeof img.decode === 'function') await img.decode();
+      } catch {
+        if (valid()) onError();
+        return;
+      }
+      if (!valid()) return;
+      if (!(img.naturalWidth > 0 && img.naturalHeight > 0)) return onError();
+      decodeFailed = false;
+      image.ready = true;
+      showDecoded();
+      if (pageIdx === session.currentPage || isOnLastPage(session)) {
+        scheduleSaveProgress(session);
+        updateHud(session);
+      }
+    };
+    img.addEventListener('load', confirm);
+    if (img.complete && img.naturalWidth > 0) confirm();
+  } else {
+    img.addEventListener('load', () => { if (mounted()) showDecoded(); });
+  }
 }
 
 function refreshVisibleOverlays(session) {
@@ -1973,12 +2257,14 @@ function stepPage(session, root, delta, { fromAutoRead = false, fromHudButton = 
 
   // 竖屏/分屏宽跨页虚拟半页先在页内流转（first → second / second → first）
   if (session.splitHalf === 'first' && delta > 0) {
+    session.migrationPassiveEntry = false;
     session.splitHalf = 'second';
     haptic('light');
     renderPagedStage(session, root, stage, { transitionDir: 'next' });
     return true;
   }
   if (session.splitHalf === 'second' && delta < 0) {
+    session.migrationPassiveEntry = false;
     session.splitHalf = 'first';
     haptic('light');
     renderPagedStage(session, root, stage, { transitionDir: 'prev' });
@@ -2001,19 +2287,22 @@ function stepPage(session, root, delta, { fromAutoRead = false, fromHudButton = 
     }
   }
   if (nextSpreadIdx >= spreads.length) {
-    session.flowTracker?.recordChapterFinished();
+    const completed = !session.migrationId || isOnLastPage(session);
+    if (completed) session.flowTracker?.recordChapterFinished();
     if (session.chapters.length > 1 && session.chapterIndex >= 0 && session.chapterIndex < session.chapters.length - 1) {
       switchChapter(session, 1);
       return true;
     } else {
-      persistProgressNow(session, { completed: true });
+      persistProgressNow(session, { completed });
       haptic('light');
       triggerEdgeBump(root, delta, session.prefs.direction === 'rtl');
-      showCompletionCelebration(session, root);
+      if (completed) showCompletionCelebration(session, root);
       return false;
     }
   }
 
+  resetReadingAnchor(session);
+  session.migrationPassiveEntry = false;
   session.currentPage = spreads[nextSpreadIdx][0];
   session.splitHalf = delta < 0 ? 'second' : 'first';
   session.fullSpreadBypassPage = null;
@@ -2025,24 +2314,27 @@ function stepPage(session, root, delta, { fromAutoRead = false, fromHudButton = 
   return true;
 }
 
-function jumpToPage(session, root, targetPage, { recordJumpBackFrom = null } = {}) {
+function jumpToPage(session, root, targetPage, { recordJumpBackFrom = null, fromNavigation = false, fraction = 0 } = {}) {
   if (session.autoRead?.isRunning()) {
     session.autoRead.notifyUserInteraction('manual');
   }
   const clamped = clamp(Number(targetPage) || 0, 0, Math.max(0, session.pages.length - 1));
+  resetReadingAnchor(session);
+  session.migrationPassiveEntry = false;
   session.currentPage = clamped;
+  session.pendingHalfPage = null;
   session.splitHalf = 'first';
   session.fullSpreadBypassPage = null;
-  session.pageFraction = 0;
   session.etaTracker?.recordPageChange(clamped);
   if (recordJumpBackFrom !== null && recordJumpBackFrom !== undefined) {
-    showJumpBack(session, root, recordJumpBackFrom, clamped);
+    showJumpBack(session, root, recordJumpBackFrom, clamped, fromNavigation);
   }
+  session.pageFraction = fraction;
   const stage = root.querySelector('#reader-stage');
   if (!stage) return;
 
   if (session.prefs.direction === 'webtoon') {
-    scrollWebtoonToAnchor(session, stage, clamped, 0);
+    scrollWebtoonToAnchor(session, stage, clamped, fraction);
     updateHud(session);
     session.translator?.ensurePagesTranslated([clamped]);
     scheduleSaveProgress(session);
@@ -2052,7 +2344,82 @@ function jumpToPage(session, root, targetPage, { recordJumpBackFrom = null } = {
   }
 }
 
+function cancelNavigation(session) {
+  session.navigation?.abort();
+  session.navigation = null;
+}
+
+function resetReadingAnchor(session) {
+  cancelNavigation(session);
+  session.resumeAnchor = null;
+}
+
+// 保留旧画布直到拿到目标页表。每次 await 后检查会话和本次操作，即使请求忽略 abort 也不能抢回阅读器。
+async function tryOnlineNavigation(session, { index = session.chapterIndex, manual, failedImage, reload = false } = {}) {
+  if (!session.online || activeSession !== session || session.destroyed) return;
+  const changing = index !== session.chapterIndex;
+  const autoImage = Boolean(failedImage);
+  const blocked = () => document.visibilityState === 'hidden'
+    || document.querySelector('#modal-root .modal-backdrop:not(.is-closing)')
+    || session.aaOpen || session.loupe?.isActive();
+  if (autoImage && (session.navigation || blocked() || !session.backupCandidates.length)) return;
+  cancelNavigation(session);
+  const request = new AbortController();
+  session.navigation = request;
+  const { signal } = request;
+  const isCurrent = () => activeSession === session && !session.destroyed && !signal.aborted
+    && (!autoImage || (failedImage.isConnected && !failedImage.naturalWidth && !blocked()
+      && getVisiblePages(session).includes(Number(failedImage.dataset.imgPage))));
+  const anchor = changing ? { page: 0, count: 0, fraction: 0 } : session.resumeAnchor || {
+    page: session.currentPage, count: session.pages.length, fraction: session.pageFraction,
+  };
+  const chain = changing ? recoveryChain(session) : session.recovery;
+  const ch = session.chapters[index];
+  session.autoRead?.pause('chapter_switch');
+  try {
+    if (changing || reload) {
+      const chapterKey = changing ? ch.key || ch.id : session.chapterKey;
+      let onlinePages;
+      try {
+        onlinePages = await loadOnlinePages(api, session.sourceId, session.mangaKey, chapterKey, signal, anchor);
+      } catch (err) {
+        if (!isCurrent()) return;
+        if (reload || !session.backupCandidates.length) throw err;
+      }
+      if (!isCurrent()) return;
+      if (onlinePages) {
+        const startPage = mapReaderPage(anchor.page, anchor.count, onlinePages.length);
+        return openReader({
+          online: true, sourceId: session.sourceId, mangaKey: session.mangaKey, chapterKey,
+          migrationId: session.migrationId, migrationViewer: session.migrationViewer, migrationChapter: changing ? null : session.migrationChapter,
+          migrationBinding: session.migrationBinding,
+          migrationSavedPosition: changing ? null : migrationSavedPositionFor(session, startPage, onlinePages),
+          migrationPassiveEntry: changing || session.migrationPassiveEntry,
+          workId: session.workId, title: session.title, author: session.author, coverUrl: session.coverUrl, viewerHint: session.viewerHint,
+          chapterTitle: changing ? ch.title || `第 ${ch.chapter_number ?? index + 1} 话` : session.chapterTitle,
+          chapterNumber: changing ? ch.chapter_number ?? null : session.chapterNumber,
+          chapters: session.chapters, knownChapterKeys: session.knownChapterKeys, chapterIndex: index, backupCandidates: session.backupCandidates,
+          chapterVolume: changing ? ch.volume_number ?? null : session.chapterVolume,
+          onlinePages, recovery: chain, startPage,
+          pageFraction: anchor.fraction,
+          seamlessTransition: !session.migrationId,
+        }, session.actions);
+      }
+    }
+    const next = await findReplacement(api, session, { index, manual, chain, anchor, signal, isCurrent });
+    if (!next || !isCurrent()) return;
+    showToast(`${manual ? '已切换' : '已自动切换'}至「${next.sourceId}」 · 第 ${next.startPage + 1} 页`, 'info', 2200);
+    if (manual) haptic('success');
+    return openReader(next, session.actions);
+  } catch (err) {
+    if (isCurrent()) showToast(`${changing ? '切章' : reload ? '重试' : '换源'}失败：${err.message}`, 'error', 3500);
+  } finally {
+    if (session.navigation === request) session.navigation = null;
+  }
+}
+
 async function switchChapter(session, delta) {
+  if (session.destroyed) return;
   session.autoRead?.pause('chapter_switch');
   const nextIdx = session.chapterIndex + delta;
   if (nextIdx < 0 || nextIdx >= session.chapters.length) return;
@@ -2060,21 +2427,13 @@ async function switchChapter(session, delta) {
   if (!ch) return;
 
   if (session.online) {
-    await openReader({
-      online: true,
-      sourceId: session.sourceId,
-      mangaKey: session.mangaKey,
-      chapterKey: ch.key || ch.id,
-      workId: session.workId,
-      title: session.title,
-      chapterTitle: ch.title || `第 ${ch.chapter_number ?? nextIdx + 1} 话`,
-      chapterNumber: ch.chapter_number ?? null,
-      chapters: session.chapters,
-      chapterIndex: nextIdx,
-      viewerHint: session.viewerHint,
-      backupCandidates: session.backupCandidates,
-    }, session.actions);
+    if (!session.migrationId && session.sourceId && session.mangaKey && session.chapterKey) {
+      persistProgressNow(session);
+    }
+    await tryOnlineNavigation(session, { index: nextIdx });
   } else if (ch.book_id || ch.id) {
+    // 切章会走 silent 关闭，先提交尚未结束的进度节流。
+    persistProgressNow(session);
     await openReader({
       online: false,
       bookId: ch.book_id || ch.id,
@@ -2085,6 +2444,7 @@ async function switchChapter(session, delta) {
       chapters: session.chapters,
       chapterIndex: nextIdx,
       startPage: 0,
+      seamlessTransition: true,
     }, session.actions);
   }
 }
@@ -2094,14 +2454,15 @@ async function switchChapter(session, delta) {
  */
 function openSwitchSourceModal(session) {
   if (!session.online || !session.backupCandidates.length) return;
-  const targetNum = session.chapterNumber ?? session.chapters[session.chapterIndex]?.chapter_number ?? null;
+  cancelNavigation(session);
+  session.autoRead?.pause('chapter_switch');
 
   openModal({
     title: '换源续读（同作品备选源）',
     sheet: true,
     bodyHtml: `
       <p class="field-hint" style="margin:0 0 12px;">
-        当前正在阅读：<strong>${esc(session.chapterTitle || session.title)}</strong>${targetNum != null ? `（自动为您匹配第 ${targetNum} 话）` : ''}。
+        当前正在阅读：<strong>${esc(session.chapterTitle || session.title)}</strong> · 第 ${session.currentPage + 1} 页。无法确认同一话时请返回作品详情手动选话。
       </p>
       <div class="chapter-list">
         ${session.backupCandidates.map((cand, idx) => `
@@ -2120,57 +2481,54 @@ function openSwitchSourceModal(session) {
         el.addEventListener('click', async () => {
           const idx = Number(el.getAttribute('data-reader-pick-src'));
           const cand = session.backupCandidates[idx];
-          if (!cand) return;
+          if (!cand || session.destroyed || !panel.isConnected || panel.closest('.is-closing')) return;
           close();
-          showToast(`正在从「${cand.source_name || cand.source_id}」拉取同话章节…`, 'info', 1800);
-          try {
-            const res = await api.getSourceChapters(cand.source_id, cand.manga.key, { silent: true });
-            const chs = Array.isArray(res?.chapters) ? res.chapters : (Array.isArray(res) ? res : []);
-            if (!chs.length) {
-              showToast('该备选源暂未返回章节', 'error');
-              return;
-            }
-            let matchIdx = -1;
-            if (targetNum != null) {
-              matchIdx = chs.findIndex((c) => c.chapter_number != null && Number(c.chapter_number) === Number(targetNum));
-            }
-            if (matchIdx < 0) matchIdx = Math.min(Math.max(0, session.chapterIndex), chs.length - 1);
-            const nextCh = chs[matchIdx];
-            const nextBackups = [
-              {
-                source_id: session.sourceId,
-                source_name: session.sourceId,
-                manga: { key: session.mangaKey, title: session.title },
-              },
-              ...session.backupCandidates.filter((_, i) => i !== idx),
-            ];
-            openReader({
-              online: true,
-              sourceId: cand.source_id,
-              mangaKey: cand.manga.key,
-              chapterKey: nextCh.key,
-              title: cand.manga.title || session.title,
-              chapterTitle: nextCh.title || (nextCh.chapter_number != null ? `第 ${nextCh.chapter_number} 话` : ''),
-              chapterNumber: nextCh.chapter_number ?? null,
-              workId: `${cand.source_id}:${cand.manga.key}`,
-              chapters: chs,
-              chapterIndex: matchIdx,
-              viewerHint: session.viewerHint,
-              backupCandidates: nextBackups,
-              startPage: 0,
-            }, session.actions);
-            haptic('success');
-          } catch (err) {
-            showToast(`换源失败：${err?.message || '请稍后再试'}`, 'error', 2400);
-          }
+          showToast('正在匹配同一话…', 'info', 1500);
+          await tryOnlineNavigation(session, { manual: cand });
         });
       });
     },
   });
 }
 
+function migrationSavedPositionFor(session, page, pages) {
+  const binding = session.migrationBinding;
+  const chapter = session.seenChapter;
+  const total = pages.length;
+  const keep_position = session.migrationPassiveEntry && page === 0;
+  if (!Number.isSafeInteger(page) || page < 0 || page >= total || (pages[page]?.index ?? page) !== page
+      || !session.migrationId || !binding || binding.source_id !== session.sourceId
+      || binding.manga_key !== session.mangaKey || !chapter || page !== session.currentPage
+      || chapter.key !== session.chapterKey || chapter.page !== page || chapter.total !== total
+      || (chapter.number ?? null) !== (session.chapterNumber ?? null)
+      || (chapter.volume ?? null) !== (session.chapterVolume ?? null)
+      || session.seenKeepPosition !== keep_position) return null;
+  return {
+    source_id: binding.source_id, manga_key: binding.manga_key, chapter_key: chapter.key,
+    page, total, number: chapter.number ?? null, volume: chapter.volume ?? null,
+    read: Boolean(chapter.read), keep_position,
+  };
+}
+
 function scheduleSaveProgress(session) {
-  if (session.online || !session.bookId || session.destroyed) return;
+  const isNormalOnline = Boolean(session.online && !session.migrationId && session.sourceId && session.mangaKey && session.chapterKey);
+  if (session.destroyed || (session.online ? (!session.migrationId && !isNormalOnline) : !session.bookId)) return;
+  if (isNormalOnline && typeof store !== 'undefined' && store.incognito) return;
+  if (session.migrationId) {
+    if (session !== activeSession || (typeof store !== 'undefined' && store.incognito) || session.pageHidden || document.visibilityState === 'hidden'
+      || !hasReadablePage(session, session.currentPage)) return;
+    // 防抖只延迟写入。翻到断图或卸载旧画布时，仍能提交最后看到的页和当时的已读状态。
+    const read = Boolean(session.migrationChapter?.read || isOnLastPage(session));
+    const keep_position = session.migrationPassiveEntry && session.currentPage === 0;
+    if (session.seenChapter?.page === session.currentPage && session.seenChapter.read === read
+      && session.seenKeepPosition === keep_position) return;
+    session.seenChapter = migrationChapter(session, read);
+    session.migrationChapter = session.seenChapter;
+    session.seenKeepPosition = keep_position;
+    stageMigrationProgress(session.migrationId, {
+      chapter: session.seenChapter, source_id: session.sourceId, manga_key: session.mangaKey, keep_position,
+    });
+  }
   if (session.saveTimer) clearTimeout(session.saveTimer);
   session.saveTimer = setTimeout(() => {
     session.saveTimer = null;
@@ -2179,10 +2537,62 @@ function scheduleSaveProgress(session) {
 }
 
 function persistProgressNow(session, extra = {}) {
-  if (session.online || !session.bookId || !session.pages.length) return;
+  if (!session.pages.length) return;
+  if (session.online) {
+    if (session.migrationId) {
+      if (!session.seenChapter || (typeof store !== 'undefined' && store.incognito) || session.destroyed || session !== activeSession) return;
+      if (session.saveTimer) {
+        clearTimeout(session.saveTimer);
+        session.saveTimer = null;
+      }
+      waitForMigration(session.migrationId);
+      return;
+    }
+    if ((typeof store !== 'undefined' && store.incognito) || !session.sourceId || !session.mangaKey || !session.chapterKey) return;
+    if (typeof api === 'undefined' || typeof api.saveOnlineProgress !== 'function') return;
+    if (session.saveTimer) {
+      clearTimeout(session.saveTimer);
+      session.saveTimer = null;
+    }
+    const visible = getVisiblePages(session);
+    const maxVisible = visible.length ? Math.max(...visible) : session.currentPage;
+    const firstHalf = session.prefs.direction !== 'webtoon' && session.splitHalf === 'first';
+    const completed = extra.completed ?? (!firstHalf && maxVisible >= session.pages.length - 1);
+    const key = `online:${session.chapterKey}:${session.currentPage}:${session.pageFraction.toFixed(2)}:${completed ? 1 : 0}`;
+    if (key === session.lastSavedKey && !extra.completed) return;
+    session.lastSavedKey = key;
+
+    const payload = {
+      source_id: session.sourceId,
+      manga_key: session.mangaKey,
+      title: session.title || '',
+      author: session.author || '',
+      cover_url: session.coverUrl || '',
+      viewer: session.viewerHint || '',
+      chapter_key: session.chapterKey,
+      chapter_title: session.chapterTitle || '',
+      chapter_number: session.chapterNumber ?? null,
+      page: session.currentPage,
+      page_count: session.pages.length,
+      page_fraction: Number(session.pageFraction.toFixed(3)),
+      completed: Boolean(completed),
+      total_chapters: session.chapters.length || undefined,
+      known_chapter_keys: session.knownChapterKeys?.length ? session.knownChapterKeys : undefined,
+    };
+
+    api.saveOnlineProgress(payload).then((res) => {
+      if (res?.work && typeof syncOnlineWorkInStore === 'function') syncOnlineWorkInStore(res.work);
+    }).catch(() => {
+      // 离线容错
+    });
+    return;
+  }
+  if (!session.bookId) return;
   const visible = getVisiblePages(session);
   const maxVisible = visible.length ? Math.max(...visible) : session.currentPage;
-  const completed = extra.completed ?? (maxVisible >= session.pages.length - 1);
+  const firstHalf = session.prefs.direction !== 'webtoon' && session.splitHalf === 'first';
+  const completed = extra.completed ?? (!firstHalf && maxVisible >= session.pages.length - 1);
+  splitMarker(session, 'write');
   const key = `${session.currentPage}:${session.pageFraction.toFixed(2)}:${completed ? 1 : 0}`;
   if (key === session.lastSavedKey && !extra.completed) return;
   session.lastSavedKey = key;
@@ -2200,12 +2610,14 @@ function persistProgressNow(session, extra = {}) {
   const localBook = store.books.find((b) => b.id === session.bookId);
   if (localBook) {
     localBook.current_page = session.currentPage;
+    localBook.explicitly_unread = false;
+    localBook.page_fraction = session.pageFraction;
     localBook.completed = Boolean(completed);
     localBook.last_read_at = Date.now();
   }
 }
 
-async function savePrefPatch(session, root, patch, { rerenderStage = false, reset = false } = {}) {
+async function savePrefPatch(session, root, patch, { rerenderStage = false, reset = false, scope = session.activeScope } = {}) {
   const prevDir = session.prefs.direction;
   const prevSpread = session.prefs.spread;
   const prevOffset = session.prefs.spread_offset;
@@ -2219,7 +2631,6 @@ async function savePrefPatch(session, root, patch, { rerenderStage = false, rese
   }
   updateHud(session);
 
-  const scope = session.activeScope;
   const scopeId = scope === 'book' ? session.bookId : (scope === 'source' ? session.sourceId : null);
   try {
     const res = await api.putReaderPrefs({
@@ -2230,10 +2641,11 @@ async function savePrefPatch(session, root, patch, { rerenderStage = false, rese
       book_id: session.bookId || null,
       source_id: session.sourceId || null,
     }, { silent: true });
+    if (session.destroyed) return;
     if (res?.layers) session.prefsLayers = res.layers;
     if (res?.explanations) session.prefsExplanations = res.explanations;
     if (res?.effective) {
-      const nextEffective = normalizePrefs(res.effective, session.viewerHint);
+      const nextEffective = normalizePrefs(migratedPrefs(session, res), session.viewerHint);
       const layoutChanged = nextEffective.direction !== session.prefs.direction
         || nextEffective.spread !== session.prefs.spread
         || nextEffective.spread_offset !== session.prefs.spread_offset
@@ -2257,10 +2669,16 @@ async function savePrefPatch(session, root, patch, { rerenderStage = false, rese
 function renderAaPopover(session, root) {
   const host = root.querySelector('#reader-aa-host');
   if (!host) return;
+  const aaBtn = root.querySelector('[data-rd="aa"]');
+  if (aaBtn) {
+    aaBtn.classList.toggle('active', Boolean(session.aaOpen));
+    aaBtn.setAttribute('aria-expanded', String(Boolean(session.aaOpen)));
+  }
   if (!session.aaOpen) {
     host.innerHTML = '';
     return;
   }
+  syncTopbarHeight(root);
 
   const p = session.prefs;
   const enh = session.enhance || loadEnhanceState();
@@ -2268,42 +2686,28 @@ function renderAaPopover(session, root) {
   const isWebtoon = p.direction === 'webtoon';
   const activeImageBadges = getEnhanceBadges(enh);
   const enhIsDefault = isEnhanceDefault(enh);
+  const sharpenVal = Number(session.proPrefs.sharpen) || 0;
+  const activeOpticalPreset = (enhIsDefault && sharpenVal === 0)
+    ? 'raw'
+    : ((enh.colorMode === 'deyellow' && enh.contrast === 112 && enh.nightDim === 'off' && sharpenVal === 50)
+      ? 'crisp'
+      : ((enh.nightDim === 'soft' && enh.warmth === 16 && enh.brightness === 90 && sharpenVal === 0)
+        ? 'night'
+        : ''));
 
   host.innerHTML = `
     <div class="reader-popover" role="dialog" aria-label="阅读显示设置">
+      <!-- 1. 高频核心：阅读方式 -->
       <div class="pop-section">
-        <div class="pop-row">
-          <span class="pop-label">四级预设继承</span>
-          <span class="pop-source-tag">当前生效：${esc(activeLayer)}</span>
-        </div>
-        <div class="inherit-chain">
-          <span class="${activeLayer === '内置预设' ? 'badge badge-accent' : ''}">内置预设</span>
-          <span>→</span>
-          <span class="${activeLayer === '用户默认' ? 'badge badge-accent' : ''}">用户默认</span>
-          <span>→</span>
-          <span class="${activeLayer === '来源覆盖' ? 'badge badge-accent' : ''}">来源覆盖</span>
-          <span>→</span>
-          <span class="${activeLayer === '作品覆盖' ? 'badge badge-accent' : ''}">作品覆盖</span>
-        </div>
-        <div class="pop-row" style="margin-top:4px;">
-          <div class="segmented" style="width:100%;" id="aa-scope-seg">
-            ${session.bookId ? `<button type="button" class="segmented-item ${session.activeScope === 'book' ? 'active' : ''}" data-scope="book" style="flex:1;">仅本书</button>` : ''}
-            ${session.sourceId ? `<button type="button" class="segmented-item ${session.activeScope === 'source' ? 'active' : ''}" data-scope="source" style="flex:1;">此来源</button>` : ''}
-            <button type="button" class="segmented-item ${session.activeScope === 'user_default' ? 'active' : ''}" data-scope="user_default" style="flex:1;">全局默认</button>
-          </div>
-        </div>
-      </div>
-
-      <div class="pop-section">
-        <div class="pop-label">阅读方向与模式</div>
-        <div class="segmented" style="width:100%;" id="aa-dir-seg">
-          <button type="button" class="segmented-item ${p.direction === 'rtl' ? 'active' : ''}" data-dir="rtl" style="flex:1;">日漫 RTL</button>
-          <button type="button" class="segmented-item ${p.direction === 'ltr' ? 'active' : ''}" data-dir="ltr" style="flex:1;">美漫 LTR</button>
-          <button type="button" class="segmented-item ${p.direction === 'webtoon' ? 'active' : ''}" data-dir="webtoon" style="flex:1;">条漫纵滚</button>
+        <div class="pop-section-title">阅读方式</div>
+        <div class="segmented pop-seg-full" id="aa-dir-seg">
+          <button type="button" class="segmented-item ${p.direction === 'rtl' ? 'active' : ''}" data-dir="rtl">日漫 RTL</button>
+          <button type="button" class="segmented-item ${p.direction === 'ltr' ? 'active' : ''}" data-dir="ltr">美漫 LTR</button>
+          <button type="button" class="segmented-item ${p.direction === 'webtoon' ? 'active' : ''}" data-dir="webtoon">条漫纵滚</button>
         </div>
 
         ${!isWebtoon ? `
-          <div class="pop-row" style="margin-top:6px;">
+          <div class="pop-row pop-row-spaced">
             <span class="pop-label">单 / 双页排布</span>
             <div class="segmented" id="aa-spread-seg">
               <button type="button" class="segmented-item ${p.spread === 'auto' ? 'active' : ''}" data-spread="auto">自动</button>
@@ -2311,37 +2715,8 @@ function renderAaPopover(session, root) {
               <button type="button" class="segmented-item ${p.spread === 'double' ? 'active' : ''}" data-spread="double">双页</button>
             </div>
           </div>
-          <div class="pop-row">
-            <div>
-              <div class="pop-label">双页偏移校正</div>
-              <div class="text-muted" style="font-size:11px;">跨页错位时切换，自动保护横版大跨页</div>
-            </div>
-            <label class="switch">
-              <input type="checkbox" id="aa-offset-chk" ${p.spread_offset ? 'checked' : ''} />
-              <span class="switch-track"></span>
-            </label>
-          </div>
-          <div class="pop-row">
-            <span class="pop-label">双页中缝效果</span>
-            <div class="segmented" id="aa-gutter-seg">
-              <button type="button" class="segmented-item ${session.proPrefs.doublePageGutter === 'none' ? 'active' : ''}" data-gutter="none">无缝</button>
-              <button type="button" class="segmented-item ${session.proPrefs.doublePageGutter === 'paper' ? 'active' : ''}" data-gutter="paper">书脊折痕</button>
-              <button type="button" class="segmented-item ${session.proPrefs.doublePageGutter === 'gap' ? 'active' : ''}" data-gutter="gap">间距</button>
-            </div>
-          </div>
-          <div class="pop-row">
-            <div>
-              <div class="pop-label">竖屏宽跨页自动拆页</div>
-              <div class="text-muted" style="font-size:11px;">竖屏/分屏单页时自动分右/左两半读，不缩成小条</div>
-            </div>
-            <label class="switch">
-              <input type="checkbox" id="aa-splitwide-chk" ${session.proPrefs.splitWideSpreads ? 'checked' : ''} />
-              <span class="switch-track"></span>
-            </label>
-          </div>
         ` : `
-          <div class="text-muted" style="font-size:11px;">条漫模式已开启 ±3 页虚拟窗口内存保护与旋转锚点恢复。</div>
-          <div>
+          <div class="pop-slider-field pop-row-spaced">
             <div class="pop-row"><span class="pop-label">条漫内容宽度</span><span class="pop-value-num" id="aa-wt-width-val">${session.proPrefs.webtoonWidth}%</span></div>
             <input type="range" class="pop-slider" id="aa-wt-width" min="60" max="100" step="5" value="${session.proPrefs.webtoonWidth}" />
           </div>
@@ -2356,106 +2731,180 @@ function renderAaPopover(session, root) {
         `}
       </div>
 
+      <!-- 2. 高频核心：画面与护眼 -->
       <div class="pop-section">
-        <div class="pop-row">
-          <span class="pop-label">画面与护眼</span>
+        <div class="pop-row pop-section-head">
+          <span class="pop-section-title">画面与护眼</span>
           <div class="pop-enhance-actions">
-            <span id="aa-enhance-badge">${activeImageBadges.length ? `<span class="badge badge-amber">${esc(activeImageBadges.join(' · '))}</span>` : '<span class="text-muted" style="font-size:11px;">原画未修饰</span>'}</span>
+            <span id="aa-enhance-badge">${activeImageBadges.length ? `<span class="badge badge-amber">${esc(activeImageBadges.join(' · '))}</span>` : '<span class="pop-status-quiet">原画未修饰</span>'}</span>
             ${!enhIsDefault ? '<button type="button" class="pop-enhance-reset" id="aa-enhance-reset-btn">恢复默认</button>' : ''}
           </div>
         </div>
-        <div class="segmented" style="width:100%;" id="aa-optical-preset-seg" aria-label="快捷光学预设">
-          <button type="button" class="segmented-item" data-optical-preset="raw" style="flex:1;">原画</button>
-          <button type="button" class="segmented-item" data-optical-preset="crisp" style="flex:1;">清晰线稿</button>
-          <button type="button" class="segmented-item" data-optical-preset="night" style="flex:1;">深夜护眼</button>
+        <div class="segmented pop-seg-full" id="aa-optical-preset-seg" aria-label="快捷光学预设">
+          <button type="button" class="segmented-item ${activeOpticalPreset === 'raw' ? 'active' : ''}" data-optical-preset="raw">原画</button>
+          <button type="button" class="segmented-item ${activeOpticalPreset === 'crisp' ? 'active' : ''}" data-optical-preset="crisp">清晰线稿</button>
+          <button type="button" class="segmented-item ${activeOpticalPreset === 'night' ? 'active' : ''}" data-optical-preset="night">深夜护眼</button>
+        </div>
+        <div class="pop-slider-field">
+          <div class="pop-row"><span class="pop-label">画面亮度</span><span class="pop-value-num" id="aa-brightness-val">${enh.brightness}%</span></div>
+          <input type="range" class="pop-slider" id="aa-brightness" min="60" max="115" step="5" value="${enh.brightness}" />
         </div>
         <div class="pop-row">
-          <div>
-            <div class="pop-label">动态页缘环境色</div>
-            <div class="text-muted" style="font-size:11px;">自动采样页边融化黑/白留白，暗页更沉浸</div>
-          </div>
-          <label class="switch">
-            <input type="checkbox" id="aa-ambient-chk" ${session.proPrefs.ambientBg ? 'checked' : ''} />
-            <span class="switch-track"></span>
-          </label>
-        </div>
-        <div>
-          <div class="pop-row"><span class="pop-label">高清线稿锐化</span><span class="pop-value-num" id="aa-sharpen-val">${session.proPrefs.sharpen}%</span></div>
-          <input type="range" class="pop-slider" id="aa-sharpen" min="0" max="100" step="10" value="${session.proPrefs.sharpen}" />
-        </div>
-        <div class="pop-row">
-          <div>
+          <div class="pop-copy">
             <div class="pop-label">精准自动裁白边</div>
-            <div class="text-muted" style="font-size:11px;">智能识别四边白/黑边距（上限 18%），不误切气泡</div>
+            <div class="pop-desc">智能收紧漫画白/黑边距，不误切气泡</div>
           </div>
           <label class="switch">
             <input type="checkbox" id="aa-crop-chk" ${enh.autoCrop ? 'checked' : ''} />
             <span class="switch-track"></span>
           </label>
         </div>
-
-        <div class="pop-row" style="margin-top:2px;">
-          <div>
-            <div class="pop-label">深夜防刺眼压白</div>
-            <div class="text-muted" style="font-size:11px;">柔和压低高光与微暖纸色，不反色不毁画风</div>
-          </div>
-          <div class="segmented" id="aa-nightdim-seg">
-            <button type="button" class="segmented-item ${enh.nightDim === 'off' ? 'active' : ''}" data-night-dim="off">关闭</button>
-            <button type="button" class="segmented-item ${enh.nightDim === 'soft' ? 'active' : ''}" data-night-dim="soft">柔和</button>
-            <button type="button" class="segmented-item ${enh.nightDim === 'deep' ? 'active' : ''}" data-night-dim="deep">深度</button>
-          </div>
-        </div>
-
-        <div>
-          <div class="pop-row"><span class="pop-label">对比度增强</span><span class="pop-value-num" id="aa-contrast-val">${enh.contrast}%</span></div>
-          <input type="range" class="pop-slider" id="aa-contrast" min="90" max="130" step="2" value="${enh.contrast}" />
-        </div>
-        <div>
-          <div class="pop-row"><span class="pop-label">暖色护眼</span><span class="pop-value-num" id="aa-warmth-val">${enh.warmth}%</span></div>
-          <input type="range" class="pop-slider" id="aa-warmth" min="0" max="40" step="2" value="${enh.warmth}" />
-        </div>
-        <div>
-          <div class="pop-row"><span class="pop-label">画面亮度</span><span class="pop-value-num" id="aa-brightness-val">${enh.brightness}%</span></div>
-          <input type="range" class="pop-slider" id="aa-brightness" min="60" max="115" step="5" value="${enh.brightness}" />
-        </div>
       </div>
 
+      <!-- 3. 高频核心：手感 -->
       <div class="pop-section">
+        <div class="pop-section-title">翻页与沉浸手感</div>
         <div class="pop-row">
-          <span class="pop-label">操控与热区</span>
-          <button type="button" class="pop-enhance-reset" id="aa-shortcuts-btn" title="查看外接键盘与蓝牙翻页器快捷键 (?)">快捷键 ?</button>
-        </div>
-        <div class="segmented" style="width:100%;" id="aa-tapzone-seg">
-          ${TAP_ZONE_PRESETS.map((preset) => `
-            <button type="button" class="segmented-item ${session.tapZonePreset === preset.id ? 'active' : ''}" data-tap-zone="${preset.id}" style="flex:1;">${esc(preset.label)}</button>
-          `).join('')}
-        </div>
-        <div class="text-muted" style="font-size:11px;">
-          ${esc((TAP_ZONE_PRESETS.find((item) => item.id === session.tapZonePreset) || TAP_ZONE_PRESETS[0]).desc)}
-        </div>
-        <div class="pop-row" style="margin-top:2px;">
-          <div>
-            <div class="pop-label">翻页自动隐藏工具栏</div>
-            <div class="text-muted" style="font-size:11px;">无需额外轻点中央收起顶底栏</div>
-          </div>
-          <label class="switch">
-            <input type="checkbox" id="aa-hidehud-chk" ${session.proPrefs.hideHudOnTurn ? 'checked' : ''} />
-            <span class="switch-track"></span>
-          </label>
-        </div>
-        <div class="pop-row">
-          <div>
-            <div class="pop-label">禁用双击缩放（0ms 瞬发翻页）</div>
-            <div class="text-muted" style="font-size:11px;">消除双击判定等待，双指捏合依然可用</div>
+          <div class="pop-copy">
+            <div class="pop-label">0ms 瞬发翻页</div>
+            <div class="pop-desc">点击立刻翻页，双指捏合缩放始终可用</div>
           </div>
           <label class="switch">
             <input type="checkbox" id="aa-instanttap-chk" ${session.proPrefs.disableDoubleTapZoom ? 'checked' : ''} />
             <span class="switch-track"></span>
           </label>
         </div>
+        <div class="pop-row">
+          <div class="pop-copy">
+            <div class="pop-label">翻页自动隐藏工具栏</div>
+            <div class="pop-desc">翻页即沉浸，无需再点中央收起</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="aa-hidehud-chk" ${session.proPrefs.hideHudOnTurn ? 'checked' : ''} />
+            <span class="switch-track"></span>
+          </label>
+        </div>
       </div>
 
-      <div class="pop-row">
+      <!-- 4. 低频高级设置折叠抽屉（零删减能力，首屏极简降噪） -->
+      <details class="aa-advanced-details" id="aa-advanced-details" ${session.aaAdvancedOpen ? 'open' : ''}>
+        <summary class="aa-advanced-summary">
+          <span>更多画面、排版与操控选项</span>
+          <span class="pop-source-tag">${esc(activeLayer)}</span>
+        </summary>
+        <div class="aa-advanced-body">
+          <div class="pop-section">
+            <div class="pop-row pop-section-head">
+              <span class="pop-section-title">设置生效范围</span>
+              <span class="pop-source-tag">当前：${esc(activeLayer)}</span>
+            </div>
+            <div class="inherit-chain" aria-label="四级预设继承链">
+              <span class="inherit-step ${activeLayer === '内置预设' ? 'badge badge-accent' : ''}">内置预设</span>
+              <span class="inherit-arrow" aria-hidden="true">›</span>
+              <span class="inherit-step ${activeLayer === '用户默认' ? 'badge badge-accent' : ''}">用户默认</span>
+              <span class="inherit-arrow" aria-hidden="true">›</span>
+              <span class="inherit-step ${activeLayer === '来源覆盖' ? 'badge badge-accent' : ''}">来源覆盖</span>
+              <span class="inherit-arrow" aria-hidden="true">›</span>
+              <span class="inherit-step ${activeLayer === '作品覆盖' ? 'badge badge-accent' : ''}">作品覆盖</span>
+            </div>
+            <div class="pop-row pop-row-compact">
+              <div class="segmented pop-seg-full" id="aa-scope-seg">
+                ${session.bookId ? `<button type="button" class="segmented-item ${session.activeScope === 'book' ? 'active' : ''}" data-scope="book">仅本书</button>` : ''}
+                ${session.sourceId ? `<button type="button" class="segmented-item ${session.activeScope === 'source' ? 'active' : ''}" data-scope="source">此来源</button>` : ''}
+                <button type="button" class="segmented-item ${session.activeScope === 'user_default' ? 'active' : ''}" data-scope="user_default">全局默认</button>
+              </div>
+            </div>
+          </div>
+
+          ${!isWebtoon ? `
+            <div class="pop-section">
+              <div class="pop-section-title">双页与跨页</div>
+              <div class="pop-row">
+                <div class="pop-copy">
+                  <div class="pop-label">双页偏移校正</div>
+                  <div class="pop-desc">跨页错位时切换，自动保护横版大跨页</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="aa-offset-chk" ${p.spread_offset ? 'checked' : ''} />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+              <div class="pop-row">
+                <span class="pop-label">双页中缝效果</span>
+                <div class="segmented" id="aa-gutter-seg">
+                  <button type="button" class="segmented-item ${session.proPrefs.doublePageGutter === 'none' ? 'active' : ''}" data-gutter="none">无缝</button>
+                  <button type="button" class="segmented-item ${session.proPrefs.doublePageGutter === 'paper' ? 'active' : ''}" data-gutter="paper">书脊折痕</button>
+                  <button type="button" class="segmented-item ${session.proPrefs.doublePageGutter === 'gap' ? 'active' : ''}" data-gutter="gap">间距</button>
+                </div>
+              </div>
+              <div class="pop-row">
+                <div class="pop-copy">
+                  <div class="pop-label">竖屏宽跨页自动拆页</div>
+                  <div class="pop-desc">竖屏单页时自动分右/左两半读</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="aa-splitwide-chk" ${session.proPrefs.splitWideSpreads ? 'checked' : ''} />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+            </div>
+          ` : ''}
+
+          <div class="pop-section">
+            <div class="pop-section-title">光学精调</div>
+            <div class="pop-row">
+              <div class="pop-copy">
+                <div class="pop-label">动态页缘环境色</div>
+                <div class="pop-desc">采样页边融化留白，暗页更沉浸</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="aa-ambient-chk" ${session.proPrefs.ambientBg ? 'checked' : ''} />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+            <div class="pop-slider-field">
+              <div class="pop-row"><span class="pop-label">高清线稿锐化</span><span class="pop-value-num" id="aa-sharpen-val">${session.proPrefs.sharpen}%</span></div>
+              <input type="range" class="pop-slider" id="aa-sharpen" min="0" max="100" step="10" value="${session.proPrefs.sharpen}" />
+            </div>
+            <div class="pop-row">
+              <div class="pop-copy">
+                <div class="pop-label">深夜防刺眼压白</div>
+                <div class="pop-desc">柔和压低高光，不反色不毁画风</div>
+              </div>
+              <div class="segmented" id="aa-nightdim-seg">
+                <button type="button" class="segmented-item ${enh.nightDim === 'off' ? 'active' : ''}" data-night-dim="off">关闭</button>
+                <button type="button" class="segmented-item ${enh.nightDim === 'soft' ? 'active' : ''}" data-night-dim="soft">柔和</button>
+                <button type="button" class="segmented-item ${enh.nightDim === 'deep' ? 'active' : ''}" data-night-dim="deep">深度</button>
+              </div>
+            </div>
+            <div class="pop-slider-field">
+              <div class="pop-row"><span class="pop-label">对比度增强</span><span class="pop-value-num" id="aa-contrast-val">${enh.contrast}%</span></div>
+              <input type="range" class="pop-slider" id="aa-contrast" min="90" max="130" step="2" value="${enh.contrast}" />
+            </div>
+            <div class="pop-slider-field">
+              <div class="pop-row"><span class="pop-label">暖色护眼</span><span class="pop-value-num" id="aa-warmth-val">${enh.warmth}%</span></div>
+              <input type="range" class="pop-slider" id="aa-warmth" min="0" max="40" step="2" value="${enh.warmth}" />
+            </div>
+          </div>
+
+          <div class="pop-section">
+            <div class="pop-row pop-section-head">
+              <span class="pop-section-title">触控热区</span>
+              <button type="button" class="pop-enhance-reset" id="aa-shortcuts-btn" title="查看外接键盘与蓝牙翻页器快捷键 (?)">快捷键 ?</button>
+            </div>
+            <div class="segmented pop-seg-full" id="aa-tapzone-seg">
+              ${TAP_ZONE_PRESETS.map((preset) => `
+                <button type="button" class="segmented-item ${session.tapZonePreset === preset.id ? 'active' : ''}" data-tap-zone="${preset.id}">${esc(preset.label)}</button>
+              `).join('')}
+            </div>
+            <div class="pop-desc">
+              ${esc((TAP_ZONE_PRESETS.find((item) => item.id === session.tapZonePreset) || TAP_ZONE_PRESETS[0]).desc)}
+            </div>
+          </div>
+        </div>
+      </details>
+
+      <div class="pop-row pop-footer">
         <button type="button" class="btn btn-secondary btn-sm" id="aa-reset-btn">
           ${iconHtml('restore', 'icon-sm')}<span>恢复默认</span>
         </button>
@@ -2465,6 +2914,10 @@ function renderAaPopover(session, root) {
   `;
 
   const pop = host.querySelector('.reader-popover');
+  pop?.querySelectorAll('.pop-slider').forEach((el) => syncRangeFill(el));
+  pop?.querySelector('#aa-advanced-details')?.addEventListener('toggle', (e) => {
+    session.aaAdvancedOpen = Boolean(e.currentTarget?.open);
+  });
   pop?.addEventListener('click', (e) => e.stopPropagation());
   pop?.addEventListener('pointerdown', (e) => e.stopPropagation());
 
@@ -2497,7 +2950,7 @@ function renderAaPopover(session, root) {
     const badges = getEnhanceBadges(session.enhance);
     badgeEl.innerHTML = badges.length
       ? `<span class="badge badge-amber">${esc(badges.join(' · '))}</span>`
-      : '<span class="text-muted" style="font-size:11px;">原画未修饰</span>';
+      : '<span class="pop-status-quiet">原画未修饰</span>';
   };
 
   const commitEnhance = (patch, { rerenderPop = false } = {}) => {
@@ -2526,10 +2979,12 @@ function renderAaPopover(session, root) {
     if (!el) return;
     el.addEventListener('input', () => {
       const nextVal = Number(el.value);
+      syncRangeFill(el);
       if (valEl) valEl.textContent = `${nextVal}%`;
       commitEnhance({ [key]: nextVal }, { rerenderPop: false });
     });
     el.addEventListener('change', () => {
+      syncRangeFill(el);
       commitEnhance({ [key]: Number(el.value) }, { rerenderPop: true });
     });
   };
@@ -2568,6 +3023,7 @@ function renderAaPopover(session, root) {
   });
   pop?.querySelector('#aa-wt-width')?.addEventListener('input', (e) => {
     const val = Number(e.target.value);
+    syncRangeFill(e.target);
     const valEl = pop.querySelector('#aa-wt-width-val');
     if (valEl) valEl.textContent = `${val}%`;
     commitProPrefs({ webtoonWidth: val }, { rerenderStage: false, rerenderPop: false });
@@ -2582,6 +3038,7 @@ function renderAaPopover(session, root) {
   });
   pop?.querySelector('#aa-sharpen')?.addEventListener('input', (e) => {
     const val = Number(e.target.value);
+    syncRangeFill(e.target);
     const valEl = pop.querySelector('#aa-sharpen-val');
     if (valEl) valEl.textContent = `${val}%`;
     commitProPrefs({ sharpen: val }, { rerenderStage: false, rerenderPop: false });
@@ -2640,37 +3097,24 @@ function renderAaPopover(session, root) {
   });
 }
 
-function openThumbsDrawer(session, root) {
-  const visible = new Set(getVisiblePages(session));
-  const originPage = session.currentPage;
+function setToolsVisible(root, visible) {
+  const tools = root.querySelector('#reader-tools');
+  if (!tools) return;
+  tools.hidden = !visible;
+  root.querySelector('[data-rd="tools"]')?.setAttribute('aria-expanded', String(visible));
+}
 
-  openModal({
-    title: `页面缩略图（共 ${session.pages.length} 页）`,
-    sheet: true,
-    wide: true,
-    bodyHtml: `
-      <div class="thumb-grid">
-        ${session.pages.map((p, idx) => `
-          <button type="button" class="thumb-item ${visible.has(idx) ? 'active' : ''}" data-thumb-idx="${idx}">
-            <div class="thumb-img-wrap">
-              <img src="${esc(p.thumb_url || p.url)}" alt="第 ${idx + 1} 页" loading="lazy" />
-            </div>
-            <span class="thumb-num">${idx + 1}</span>
-          </button>
-        `).join('')}
-      </div>
-    `,
-    onMount: (panel, close) => {
-      const activeEl = panel.querySelector('.thumb-item.active');
-      activeEl?.scrollIntoView({ block: 'center', behavior: 'instant' });
-      panel.querySelectorAll('[data-thumb-idx]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const idx = Number(btn.dataset.thumbIdx);
-          close();
-          jumpToPage(session, root, idx, { recordJumpBackFrom: originPage });
-        });
-      });
-    },
+function openNavigation(session, root, tab) {
+  if (session.destroyed) return;
+  session.autoRead?.pause('navigation');
+  session.aaOpen = false;
+  renderAaPopover(session, root);
+  setToolsVisible(root, false);
+  openReaderNavigation(session, {
+    tab, visible: getVisiblePages(session),
+    jump: (page, from) => jumpToPage(session, root, page, { recordJumpBackFrom: from, fromNavigation: true }),
+    chapter: delta => switchChapter(session, delta),
+    saved: () => showBookmarkRibbon(session, root),
   });
 }
 
@@ -2694,9 +3138,16 @@ function showBookmarkRibbon(session, root) {
   }
 
   const ribbon = document.createElement('div');
-  ribbon.className = 'reader-bookmark-ribbon';
+  const frogSkin = typeof isMilkFrogSkin === 'function' && isMilkFrogSkin();
+  ribbon.className = frogSkin ? 'reader-bookmark-ribbon is-frog-ribbon' : 'reader-bookmark-ribbon';
   ribbon.setAttribute('aria-hidden', 'true');
-  ribbon.innerHTML = `<svg viewBox="0 0 22 34" width="22" height="34" aria-hidden="true">
+  ribbon.innerHTML = frogSkin ? `<svg viewBox="0 0 28 42" width="28" height="42" aria-hidden="true">
+    <path d="M1 0h26v40l-13-8.5L1 40V0z" fill="currentColor"/>
+    <circle cx="14" cy="18" r="8.2" fill="#FFCA41"/>
+    <circle cx="10.8" cy="15.8" r="2.2" fill="#80AF5F"/><circle cx="10.8" cy="15.8" r="1.2" fill="#101416"/>
+    <circle cx="17.2" cy="15.8" r="2.2" fill="#80AF5F"/><circle cx="17.2" cy="15.8" r="1.2" fill="#101416"/>
+    <path d="M11.6 19.6Q14 20.6 16.4 19.6" stroke="#191A18" stroke-width="1.2" stroke-linecap="round" fill="none"/>
+  </svg>` : `<svg viewBox="0 0 22 34" width="22" height="34" aria-hidden="true">
     <path d="M1 0h20v32l-10-7.5L1 32V0z" fill="currentColor"/>
   </svg>`;
   root.appendChild(ribbon);
@@ -2727,13 +3178,29 @@ function showCompletionCelebration(session, root) {
 
   const reduced = prefersReducedMotion();
   const nextCh = getNextChapter(session);
+  const frogSkin = typeof isMilkFrogSkin === 'function' && isMilkFrogSkin();
   const layer = document.createElement('div');
   layer.className = 'reader-complete-layer';
   layer.setAttribute('role', 'status');
   layer.setAttribute('aria-label', '本册已读完');
-  layer.innerHTML = `
-    <div class="reader-complete-glow" aria-hidden="true"></div>
-    <div class="reader-complete-stack">
+  const sealInner = frogSkin ? `
+      <div class="reader-complete-seal is-frog-seal" aria-hidden="true">
+        <svg class="frog-seal-ring" viewBox="0 0 120 120" width="118" height="118">
+          <defs>
+            <filter id="seal-rough" x="-20%" y="-20%" width="140%" height="140%">
+              <feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="2" result="noise"/>
+              <feDisplacementMap in="SourceGraphic" in2="noise" scale="2.6"/>
+            </filter>
+          </defs>
+          <g filter="url(#seal-rough)">
+            <circle cx="60" cy="60" r="54" fill="none" stroke="currentColor" stroke-width="4.2" opacity="0.9"/>
+            <circle cx="60" cy="60" r="46" fill="none" stroke="currentColor" stroke-width="1.4" opacity="0.48"/>
+          </g>
+        </svg>
+        <div class="frog-seal-face is-convulse" id="frog-seal-face">${typeof milkFrogMark === 'function' ? milkFrogMark('laughing') : ''}</div>
+        <span class="frog-seal-tag">读完</span>
+      </div>
+  ` : `
       <div class="reader-complete-seal" aria-hidden="true">
         <svg viewBox="0 0 120 120" width="104" height="104">
           <defs>
@@ -2751,12 +3218,18 @@ function showCompletionCelebration(session, root) {
                   fill="currentColor" font-family="serif" letter-spacing="4">完</text>
           </g>
         </svg>
+        <span class="reader-complete-seal-frog">${typeof milkFrogMark === 'function' ? milkFrogMark('celebrating') : ''}</span>
       </div>
+  `;
+  layer.innerHTML = `
+    <div class="reader-complete-glow" aria-hidden="true"></div>
+    <div class="reader-complete-stack">
+      ${sealInner}
       <div class="reader-complete-caption">${esc(session.chapterTitle || session.title || '本册')} · 读完啦</div>
       <div class="reader-complete-pills">
         ${nextCh ? `<button type="button" class="reader-complete-pill is-primary" data-celebrate="next"><span>下一卷</span>${iconHtml('chevron-right', 'icon-sm')}</button>` : ''}
         <button type="button" class="reader-complete-pill" data-celebrate="note"><span>写句读后感</span></button>
-        <button type="button" class="reader-complete-pill" data-celebrate="library"><span>回到书库</span></button>
+        <button type="button" class="reader-complete-pill" data-celebrate="library"><span>${session.migrationId ? '返回迁入书架' : '回到书库'}</span></button>
       </div>
     </div>
   `;
@@ -2764,19 +3237,32 @@ function showCompletionCelebration(session, root) {
 
   if (!reduced) {
     haptic('success');
-    // 敲章定影瞬间迸发暖金微粒（低频罕见时刻，符合频率定律）
     const seal = layer.querySelector('.reader-complete-seal');
+    const sealColors = frogSkin
+      ? ['#FFCA41', '#80AF5F', '#F76051', '#FFF0BE']
+      : ['#E8B94A', '#D9644A', '#F5D98B', '#C74B36'];
     setTimeout(() => {
       if (seal?.isConnected) {
         burstParticles(seal, {
-          count: 12,
-          colors: ['#E8B94A', '#D9644A', '#F5D98B', '#C74B36'],
-          spread: 44,
+          count: frogSkin ? 16 : 12,
+          colors: sealColors,
+          spread: 48,
           duration: 900,
           shape: 'dot',
         });
       }
-    }, 380);
+    }, 360);
+    // 奶蛙皮肤专属：狂笑 0.9s 后 0.05s 秒开战斗脸定格
+    if (frogSkin) {
+      setTimeout(() => {
+        const face = layer.querySelector('#frog-seal-face');
+        if (face?.isConnected && typeof milkFrogMark === 'function') {
+          face.classList.remove('is-convulse');
+          face.innerHTML = milkFrogMark('serious');
+          face.classList.add('is-battle-snap');
+        }
+      }, 920);
+    }
   }
 
   let dismissed = false;
@@ -2813,7 +3299,7 @@ function showCompletionCelebration(session, root) {
       if (act === 'next') {
         switchChapter(session, 1);
       } else if (act === 'library') {
-        closeReader().then(() => navigate('library'));
+        closeReader().then(() => session.migrationId ? openMigrationLibrary(session.actions) : navigate('library'));
       } else if (act === 'note') {
         // 详情页暂无独立读后感输入，先回到详情页承接后续笔记能力
         const bookId = session.bookId;
@@ -2826,134 +3312,21 @@ function showCompletionCelebration(session, root) {
   });
 }
 
-async function openBookmarksDrawer(session, root) {
-  if (session.online || !session.bookId) return;
-  let list = [];
-  try {
-    const res = await api.getBookmarks(session.bookId, { silent: true });
-    list = Array.isArray(res) ? res : (res?.bookmarks || []);
-  } catch {
-    list = [];
-  }
-
-  const originPage = session.currentPage;
-
-  const renderListHtml = () => {
-    if (!list.length) {
-      return `<div class="empty-state" style="padding:28px 12px;"><p class="empty-desc" style="margin:0;">暂无书签或摘录。可一键收藏当前第 ${session.currentPage + 1} 页并写下笔记。</p></div>`;
-    }
-    return list.map((bm) => `
-      <div class="bookmark-row" data-bm-id="${esc(bm.id)}">
-        <div class="bookmark-body" data-bm-jump="${Number(bm.page) || 0}">
-          <div class="bookmark-page">第 ${(Number(bm.page) || 0) + 1} 页 · <span class="text-muted" style="font-weight:400;font-size:12px;">${esc(formatRelativeTime(bm.created_at))}</span></div>
-          ${bm.excerpt ? `<div class="bookmark-note" style="font-style:italic;">“${esc(bm.excerpt)}”</div>` : ''}
-          ${bm.note ? `<div class="bookmark-note">${esc(bm.note)}</div>` : ''}
-        </div>
-        <button type="button" class="icon-btn" data-bm-del="${esc(bm.id)}" aria-label="删除书签" style="color:var(--red);">
-          ${iconHtml('trash', 'icon-sm')}
-        </button>
-      </div>
-    `).join('');
-  };
-
-  const tocEntries = Array.isArray(session.comicInfoToc) ? session.comicInfoToc : [];
-  const syncBookmarkTicks = () => {
-    session.bookmarkPages = list
-      .map((b) => Number(b.page ?? b.page_index))
-      .filter((n) => Number.isFinite(n) && n >= 0);
-    session.scrubberPreview?.updateTicks();
-  };
-
-  openModal({
-    title: '书签与摘录',
-    sheet: true,
-    bodyHtml: `
-      ${tocEntries.length ? `
-        <div style="padding:12px;border-radius:var(--r-md);background:var(--bg-secondary);margin-bottom:14px;">
-          <div style="font-size:12px;font-weight:700;color:var(--ink-2);margin-bottom:8px;">卷内目录（ComicInfo.xml）</div>
-          <div style="display:flex;flex-wrap:wrap;gap:6px;">
-            ${tocEntries.map((t) => `
-              <button type="button" class="btn btn-secondary btn-sm" data-bm-jump="${Number(t.page) || 0}">
-                <span>${esc(t.title)} · P${(Number(t.page) || 0) + 1}</span>
-              </button>
-            `).join('')}
-          </div>
-        </div>
-      ` : ''}
-      <div style="padding:12px;border-radius:var(--r-md);background:var(--bg-secondary);margin-bottom:14px;">
-        <div style="font-size:13px;font-weight:700;margin-bottom:8px;">收藏当前页（第 ${session.currentPage + 1} 页）</div>
-        <div class="field-group" style="margin-bottom:8px;">
-          <input id="bm-excerpt" class="input" type="text" placeholder="摘录台词（可选）" />
-        </div>
-        <div class="field-group" style="margin-bottom:10px;">
-          <input id="bm-note" class="input" type="text" placeholder="写点阅读笔记（可选）" />
-        </div>
-        <button type="button" class="btn btn-primary btn-sm" id="bm-add-btn">
-          ${iconHtml('bookmark-fill', 'icon-sm')}<span>添加到书签</span>
-        </button>
-      </div>
-      <div id="bm-list-host">${renderListHtml()}</div>
-    `,
-    onMount: (panel, close) => {
-      const bindRows = () => {
-        panel.querySelectorAll('[data-bm-jump]').forEach((el) => {
-          el.addEventListener('click', () => {
-            const target = Number(el.dataset.bmJump) || 0;
-            close();
-            jumpToPage(session, root, target, { recordJumpBackFrom: originPage });
-          });
-        });
-        panel.querySelectorAll('[data-bm-del]').forEach((btn) => {
-          btn.addEventListener('click', async () => {
-            const id = btn.dataset.bmDel;
-            await api.deleteBookmark(id);
-            list = list.filter((b) => String(b.id) !== String(id));
-            syncBookmarkTicks();
-            panel.querySelector('#bm-list-host').innerHTML = renderListHtml();
-            bindRows();
-            showToast('已删除书签', 'info');
-          });
-        });
-      };
-
-      bindRows();
-
-      panel.querySelector('#bm-add-btn')?.addEventListener('click', async () => {
-        const excerpt = panel.querySelector('#bm-excerpt').value.trim();
-        const note = panel.querySelector('#bm-note').value.trim();
-        const created = await api.addBookmark({
-          book_id: session.bookId,
-          page: session.currentPage,
-          note,
-          excerpt,
-        });
-        list.unshift(created?.bookmark || created || {
-          id: `local_${Date.now()}`,
-          book_id: session.bookId,
-          page: session.currentPage,
-          note,
-          excerpt,
-          created_at: Date.now(),
-        });
-        syncBookmarkTicks();
-        panel.querySelector('#bm-excerpt').value = '';
-        panel.querySelector('#bm-note').value = '';
-        panel.querySelector('#bm-list-host').innerHTML = renderListHtml();
-        bindRows();
-        haptic('success');
-        showToast('已收藏当前页书签', 'success');
-        showBookmarkRibbon(session, root);
-      });
-    },
-  });
-}
-
 function bindGlobalListeners(session, root) {
+  if (session.online) {
+    // 点击、键盘、滚轮和拖进度条均优先于先前发出的换源/切章请求。
+    const interrupt = () => cancelNavigation(session);
+    const events = ['pointerdown', 'keydown', 'wheel', 'input', 'pagehide'];
+    for (const type of events) window.addEventListener(type, interrupt, true);
+    session.cleanups.push(() => {
+      for (const type of events) window.removeEventListener(type, interrupt, true);
+    });
+  }
   const onKeyDown = (e) => {
     if (session.destroyed) return;
-    // 若模态框已打开，让模态框自己的 Escape 处理
+    // 若模态框已打开（排除正在退场消散中的 .is-closing），让模态框自己的 Escape 处理
     const modalRoot = document.getElementById('modal-root');
-    if (modalRoot && modalRoot.children.length > 0) return;
+    if (modalRoot && modalRoot.querySelector(':scope > :not(.is-closing)')) return;
 
     const tag = (e.target?.tagName || '').toLowerCase();
     if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target?.isContentEditable) {
@@ -2964,7 +3337,9 @@ function bindGlobalListeners(session, root) {
       isRtl: session.prefs.direction === 'rtl',
       online: session.online,
       onEscape: () => {
-        if (session.loupe?.isArmed()) {
+        if (root.querySelector('#reader-tools:not([hidden])')) {
+          setToolsVisible(root, false);
+        } else if (session.loupe?.isArmed()) {
           session.loupe.close();
         } else if (session.aaOpen) {
           session.aaOpen = false;
@@ -2977,9 +3352,9 @@ function bindGlobalListeners(session, root) {
       zoomBy: (delta) => zoomBy(session, root, delta),
       resetZoom: () => resetZoom(session, root, { animate: true }),
       toggleHud: () => setHudVisible(session, root, !session.hudVisible),
-      openThumbs: () => openThumbsDrawer(session, root),
+      openThumbs: () => openNavigation(session, root, 'pages'),
       cycleTranslate: () => session.translator?.cycleMode(),
-      openBookmarks: () => openBookmarksDrawer(session, root),
+      openBookmarks: () => openNavigation(session, root, 'bookmarks'),
     });
   };
 
@@ -2998,6 +3373,7 @@ function bindGlobalListeners(session, root) {
       if (!wChanged && !hChanged) return;
       lastWidth = window.innerWidth;
       lastHeight = window.innerHeight;
+      syncTopbarHeight(root);
 
       const stage = root.querySelector('#reader-stage');
       if (!stage) return;
@@ -3021,13 +3397,21 @@ function bindGlobalListeners(session, root) {
   };
 
   const onPageHide = () => {
+    session.pageHidden = true;
     session.autoRead?.pause('hidden');
     persistProgressNow(session);
+  };
+  const onPageShow = () => {
+    session.pageHidden = false;
+    if (session.migrationId) scheduleSaveProgress(session);
   };
 
   const onVisibilityChange = () => {
     if (document.visibilityState === 'hidden') {
       session.autoRead?.pause('hidden');
+      if (session.migrationId) persistProgressNow(session);
+    } else if (session.migrationId) {
+      scheduleSaveProgress(session);
     }
   };
 
@@ -3037,20 +3421,34 @@ function bindGlobalListeners(session, root) {
     }
   };
 
+  const onVolumePage = (e) => {
+    if (session.destroyed) return;
+    const modalRoot = document.getElementById('modal-root');
+    if (modalRoot && modalRoot.querySelector(':scope > :not(.is-closing)')) return;
+    if (document.querySelector('dialog.sumi-pop[open], .cmd-palette-overlay[role="dialog"]')) return;
+    handleReaderVolumePage(e, {
+      stepPage: (delta) => stepPage(session, root, delta),
+    });
+  };
+
   const stageEl = root.querySelector('#reader-stage');
   document.addEventListener('keydown', onKeyDown);
   document.addEventListener('visibilitychange', onVisibilityChange);
+  window.addEventListener('sumi-volume-page', onVolumePage);
   window.addEventListener('resize', onResize);
   window.addEventListener('orientationchange', onResize);
   window.addEventListener('pagehide', onPageHide);
+  window.addEventListener('pageshow', onPageShow);
   stageEl?.addEventListener('wheel', onWheel, { passive: true });
 
   session.cleanups.push(() => {
     document.removeEventListener('keydown', onKeyDown);
     document.removeEventListener('visibilitychange', onVisibilityChange);
+    window.removeEventListener('sumi-volume-page', onVolumePage);
     window.removeEventListener('resize', onResize);
     window.removeEventListener('orientationchange', onResize);
     window.removeEventListener('pagehide', onPageHide);
+    window.removeEventListener('pageshow', onPageShow);
     stageEl?.removeEventListener('wheel', onWheel);
   });
 }

@@ -1,7 +1,11 @@
 //! Top-level HTTP/SSE router and session token authentication middleware.
 
+mod batch_preview;
 pub mod downloads;
 pub mod library;
+pub mod online_works;
+mod origin_cover;
+mod origin_preferences;
 pub mod reader;
 pub mod sources;
 pub mod system;
@@ -96,6 +100,15 @@ async fn dispatch_api(
     let s: Vec<&str> = segs.iter().map(String::as_str).collect();
 
     match s.as_slice() {
+        ["api", "migration", "library", id, "cover"] if method == Method::GET => {
+            origin_cover::handle(state, id.to_string(), query.as_deref()).await
+        }
+        ["api", "migration", "source-preferences"] => {
+            origin_preferences::handle(state, method, req).await
+        }
+        ["api", "migration", rest @ ..] => {
+            crate::migration::handle(state, method, rest, req).await
+        }
         // -----------------------------------------------------------------
         // SSE event stream
         // -----------------------------------------------------------------
@@ -159,6 +172,32 @@ async fn dispatch_api(
         }
 
         // -----------------------------------------------------------------
+        // Online manga shelf, chapter read states & reading history
+        // -----------------------------------------------------------------
+        ["api", "online", "works"] if method == Method::GET => {
+            online_works::handle_list_online_works(state, query).await
+        }
+        ["api", "online", "works"] if method == Method::POST => {
+            online_works::handle_upsert_online_work(state, req).await
+        }
+        ["api", "online", "works"] if method == Method::DELETE => {
+            online_works::handle_delete_online_work(state, query).await
+        }
+        ["api", "online", "works", "state"] if method == Method::GET => {
+            online_works::handle_get_online_work_state(state, query).await
+        }
+        ["api", "online", "works", "progress"]
+            if method == Method::PUT || method == Method::POST =>
+        {
+            online_works::handle_save_online_progress(state, req).await
+        }
+        ["api", "online", "works", "chapters"]
+            if method == Method::PATCH || method == Method::PUT =>
+        {
+            online_works::handle_batch_mark_online_chapters(state, req).await
+        }
+
+        // -----------------------------------------------------------------
         // Reader: chapters, pages, binary page/cover stream, progress, prefs, bookmarks
         // -----------------------------------------------------------------
         ["api", "reader", "prefs"] => reader::handle_reader_prefs(state, &method, query, req).await,
@@ -192,12 +231,27 @@ async fn dispatch_api(
         // -----------------------------------------------------------------
         // Multi-ecosystem manga sources (specific static routes before `:id`)
         // -----------------------------------------------------------------
-        ["api", "sources"] if method == Method::GET => sources::handle_list_sources(state).await,
+        ["api", "sources"] if method == Method::GET => {
+            let batch = query.is_some_and(|query| {
+                crate::http_util::parse_query(Some(query)).get("batch_preview").is_some_and(|v| v == "1")
+            });
+            if batch {
+                sources::handle_list_sources_with_batch(state, true).await
+            } else {
+                sources::handle_list_sources(state).await
+            }
+        }
         ["api", "sources", "aidoku", "repos"] if method == Method::GET => {
             sources::handle_list_aidoku_repos(state).await
         }
         ["api", "sources", "aidoku", "repos"] if method == Method::POST => {
             sources::handle_add_aidoku_repo(state, req).await
+        }
+        ["api", "sources", "aidoku", "repos"] if method == Method::DELETE => {
+            sources::handle_delete_aidoku_repo(state, query).await
+        }
+        ["api", "sources", "aidoku", "repos", "entries"] if method == Method::GET => {
+            sources::handle_get_aidoku_repo_entries(state, query).await
         }
         ["api", "sources", "aidoku", "install"] if method == Method::POST => {
             sources::handle_install_aidoku(state, req).await
@@ -208,6 +262,12 @@ async fn dispatch_api(
         }
         ["api", "sources", "repos"] if method == Method::POST => {
             sources::handle_add_aidoku_repo(state, req).await
+        }
+        ["api", "sources", "repos"] if method == Method::DELETE => {
+            sources::handle_delete_aidoku_repo(state, query).await
+        }
+        ["api", "sources", "repos", "entries"] if method == Method::GET => {
+            sources::handle_get_aidoku_repo_entries(state, query).await
         }
         ["api", "sources", "install"] if method == Method::POST => {
             sources::handle_install_aidoku(state, req).await
@@ -253,6 +313,12 @@ async fn dispatch_api(
         ["api", "sources", "js", "repos"] if method == Method::POST => {
             sources::handle_add_js_repo(state, req).await
         }
+        ["api", "sources", "js", "repos"] if method == Method::DELETE => {
+            sources::handle_delete_js_repo(state, query).await
+        }
+        ["api", "sources", "js", "repos", "entries"] if method == Method::GET => {
+            sources::handle_get_js_repo_entries(state, query).await
+        }
         ["api", "sources", "js", "import"] if method == Method::POST => {
             sources::handle_import_js(state, req, query).await
         }
@@ -274,7 +340,10 @@ async fn dispatch_api(
             sources::handle_clear_network_cache(state, req).await
         }
         ["api", "sources", "network", "benchmark"] if method == Method::POST => {
-            sources::handle_benchmark_sources(state).await
+            sources::handle_benchmark_sources(state, req).await
+        }
+        ["api", "sources", "network", "auto-check"] if method == Method::PUT => {
+            sources::handle_auto_check(state, req).await
         }
         ["api", "sources", "proxy-image"] | ["api", "sources", "image"]
             if method == Method::GET =>
@@ -306,6 +375,9 @@ async fn dispatch_api(
         }
         ["api", "sources", id, "browse"] if method == Method::POST => {
             sources::handle_browse(state, id, req).await
+        }
+        ["api", "sources", id, "batch-preview"] if method == Method::POST => {
+            batch_preview::browse(state, id, req).await
         }
         ["api", "sources", id, "manga"] if method == Method::GET => {
             sources::handle_get_manga_details(state, id, query).await

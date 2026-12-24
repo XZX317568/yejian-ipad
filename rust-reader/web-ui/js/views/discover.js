@@ -5,9 +5,11 @@
    ========================================================================== */
 
 import { api } from '../api.js';
+import { buildDedupGroups, canTransfer, mergeRetry } from './discover-aggregation.js';
 import { bridge } from '../bridge.js';
 import { iconHtml } from '../icons.js';
-import { haptic } from '../motion.js';
+import { haptic, burstParticles, prefersReducedMotion } from '../motion.js';
+import { milkFrogMark, frogInteractiveArt, bindFrogInteractions } from '../mugi.js';
 import {
   store,
   openModal,
@@ -21,6 +23,20 @@ import {
   openNetworkCenterModal,
   quickPinSourcePriority,
 } from './discover-network.js';
+import {
+  makeOnlineWorkKey,
+  normalizeChaptersForReading,
+  resolveOnlineResumeTarget,
+  syncOnlineWorkInStore,
+  removeOnlineWorkFromStore,
+} from './online-shelf.js';
+import { installPublicComic } from './source-directory.js';
+import {
+  openManageSourcesDrawer,
+  ecosystemToManagerTab,
+} from './source-manager.js';
+
+export { openManageSourcesDrawer };
 
 const viewState = {
   ecosystem: 'all', // all | aidoku_wasm | suwayomi_mihon | js_extension
@@ -46,13 +62,6 @@ let currentDedupGroups = [];
 
 let isComposing = false;
 let searchTimer = null;
-
-function basenameFromPath(filePath) {
-  const clean = String(filePath || '').trim();
-  if (!clean) return '';
-  const parts = clean.split(/[\\/]/).filter(Boolean);
-  return parts[parts.length - 1] || clean;
-}
 
 const SAVED_SEARCHES_KEY = 'yejian_saved_searches_v1';
 
@@ -89,7 +98,7 @@ export async function refreshSourcesData() {
  */
 export async function openWebVerifyDialog(diag = {}, sourceId = '', onDone = null) {
   const url = diag.action_url || '';
-  if (bridge.isIosNative()) {
+  if (bridge.isIosNative?.() || bridge.isAndroidNative?.()) {
     const res = await bridge.openWebVerify(url, navigator.userAgent, sourceId);
     if (!res?.cancelled) {
       showToast('已完成网页验证并同步 Cookie', 'success');
@@ -101,7 +110,7 @@ export async function openWebVerifyDialog(diag = {}, sourceId = '', onDone = nul
   openModal({
     title: '站点网页验证 / Cookie 同步',
     bodyHtml: `
-      <div class="diag-card" style="margin-bottom:14px;">
+      <div class="diag-card discover-modal-diag">
         <div class="diag-copy">
           <div class="diag-title">${esc(diag.kind === 'auth' ? '该站点需要登录凭据' : '触发 Cloudflare / 人机验证')}</div>
           <p class="diag-msg">${esc(diag.message || '请先在浏览器新标签页打开目标站点完成验证，再将浏览器的 Cookie 字符串粘贴回传至页间。')}</p>
@@ -116,7 +125,7 @@ export async function openWebVerifyDialog(diag = {}, sourceId = '', onDone = nul
         <label class="field-label" for="verify-cookie-input">Cookie 字符串（如 cf_clearance=...; session=...）</label>
         <textarea id="verify-cookie-input" class="textarea" placeholder="从浏览器开发者工具复制 document.cookie 或 Request Header Cookie"></textarea>
       </div>
-      <div class="field-group" style="margin-bottom:0;">
+      <div class="field-group discover-field-last">
         <label class="field-label" for="verify-ua-input">User-Agent（可选，留空沿用当前浏览器）</label>
         <input id="verify-ua-input" class="input" type="text" value="${esc(navigator.userAgent)}" />
       </div>
@@ -154,10 +163,11 @@ export function openOnlineMangaModal(
   sourceId,
   mangaSummary,
   actions,
-  { backupCandidates = [], primaryMeta = null } = {},
+  { backupCandidates = [], primaryMeta = null, autoFailover = true } = {},
 ) {
   const candidates = [
     {
+      ...primaryMeta,
       source_id: sourceId,
       source_name: primaryMeta?.source_name || mangaSummary.source_name || sourceId,
       score: Number(primaryMeta?.score) || 0,
@@ -171,22 +181,26 @@ export function openOnlineMangaModal(
   openModal({
     title: mangaSummary.title || '在线漫画详情',
     wide: true,
-    bodyHtml: `<div id="online-manga-body"><div class="empty-state" style="padding:36px 16px;"><div class="spinner"></div><p class="empty-desc" style="margin:12px 0 0;">正在拉取作品详情与章节…</p></div></div>`,
+    bodyHtml: `<div id="online-manga-body"><div class="empty-state online-modal-loading"><div class="spinner"></div><p class="empty-desc online-modal-loading-desc">正在拉取作品详情与章节…</p></div></div>`,
     onMount: async (panel, close) => {
       const body = panel.querySelector('#online-manga-body');
       let activeIdx = 0;
+      let loadGeneration = 0;
+      let primary = candidates[0];
+      const attempted = new Set();
+      const chapterCounts = new Map();
 
       const renderCandidateSwitcher = () => {
         if (candidates.length <= 1) return '';
         return `
-          <div class="online-backup-bar" aria-label="同作品其他可用源">
-            <span class="text-muted" style="font-size:12px;flex-shrink:0;">同作品多源（按综合评分）：</span>
+          <div class="online-backup-bar" aria-label="手动切换适配器">
+            <span class="online-backup-label">同名结果 · 手动选择适配器</span>
             <div class="online-backup-chips">
               ${candidates.map((c, idx) => `
                 <button type="button"
                         class="chip ${idx === activeIdx ? 'active' : ''}"
                         data-switch-candidate="${idx}">
-                  <span>${esc(c.source_name || c.source_id)}${c.score ? ` · ${c.score}分` : ''}</span>
+                  <span>${esc([c.source_name || c.source_id, c.eco_short, c.lang, c.manga.title !== mangaSummary.title ? c.manga.title : ''].filter(Boolean).join(' · '))}${chapterCounts.has(idx) ? ` · ${chapterCounts.get(idx)} 章` : ''}</span>
                 </button>
               `).join('')}
             </div>
@@ -194,106 +208,100 @@ export function openOnlineMangaModal(
         `;
       };
 
-      const load = async (allowAutoFailover = true) => {
-        const cur = candidates[activeIdx] || candidates[0];
+      const load = async (allowAutoFailover = false) => {
+        const generation = ++loadGeneration;
+        const current = () => generation === loadGeneration && body.isConnected;
+        const cur = candidates[activeIdx];
         const curSourceId = cur.source_id;
         const curSummary = cur.manga;
+        attempted.add(curSourceId);
+        const nextBackup = () => {
+          if (!allowAutoFailover || store.networkConfig?.cf_solver?.auto_failover_on_cf === false) return -1;
+          return candidates.findIndex((c) => !attempted.has(c.source_id) && canTransfer(primary, c));
+        };
+        body.onclick = null;
+        body.innerHTML = `${renderCandidateSwitcher()}
+          <div class="empty-state online-modal-loading"><div class="spinner"></div>
+            <p class="empty-desc online-modal-loading-desc">${allowAutoFailover && activeIdx ? '正在尝试备选' : '正在加载'} ${esc(cur.source_name || curSourceId)}…</p>
+          </div>`;
         try {
-          const [detailRes, chaptersRes] = await Promise.all([
-            api.getSourceManga(curSourceId, curSummary.key, { silent: true }).catch(() => curSummary),
+          const [detail, chapterResult, stateResult] = await Promise.allSettled([
+            api.getSourceManga(curSourceId, curSummary.key, { silent: true }),
             api.getSourceChapters(curSourceId, curSummary.key, { silent: true }),
+            typeof api.getOnlineWorkState === 'function'
+              ? api.getOnlineWorkState(curSourceId, curSummary.key, { silent: true })
+              : Promise.resolve(null),
           ]);
-          const manga = detailRes?.manga || detailRes || curSummary;
-          const chapters = Array.isArray(chaptersRes?.chapters)
-            ? chaptersRes.chapters
-            : (Array.isArray(chaptersRes) ? chaptersRes : []);
+          if (!current()) return;
+          const info = detail.value?.manga || detail.value;
+          const detailError = !info?.title && (detail.reason || new Error('未获取到作品详情'));
+          const manga = detailError ? curSummary : info;
+          const automaticBackup = allowAutoFailover && activeIdx > 0;
+          if (automaticBackup && (detailError || !canTransfer(primary, cur, manga))) {
+            throw detailError || new Error('备选作品信息不符，请手动核对');
+          }
+          if (!activeIdx && !detailError) {
+            primary = { ...cur, manga: { ...curSummary, authors: manga.authors?.length ? manga.authors : curSummary.authors } };
+          }
+          if (detailError && nextBackup() >= 0) throw detailError;
+          if (chapterResult.status === 'rejected') throw chapterResult.reason;
+          const chaptersRes = chapterResult.value;
+          const rows = chaptersRes?.chapters ?? chaptersRes;
+          const chapters = Array.isArray(rows) ? rows.filter((ch) => String(ch?.key ?? '').trim()) : [];
+          chapterCounts.set(activeIdx, chapters.length);
+          if (!chapters.length && (automaticBackup || nextBackup() >= 0)) {
+            throw new Error('未返回可打开的章节');
+          }
+          if (automaticBackup) showToast(`已切换至「${cur.source_name || curSourceId}」，获取到 ${chapters.length} 章`, 'info', 2400);
           const cover = manga.cover_url ? api.proxyImageUrl(curSourceId, manga.cover_url) : '';
           const authors = Array.isArray(manga.authors) ? manga.authors.join(' / ') : (manga.author || '');
           const tags = Array.isArray(manga.tags) ? manga.tags : [];
+          const mangaKey = manga.key || curSummary.key;
+          const workState = stateResult.status === 'fulfilled' ? stateResult.value : null;
+          let inLibrary = Boolean(workState?.in_library);
+          let savedWork = workState?.work || null;
+          let chapterStates = { ...(workState?.chapters || {}) };
+          let reverseList = false;
 
-          body.innerHTML = `
-            ${renderCandidateSwitcher()}
-            <div class="detail-layout" style="grid-template-columns: 160px minmax(0,1fr); gap: 20px;">
-              <div>
-                <div class="book-cover">
-                  ${cover ? `<img src="${esc(cover)}" alt="${esc(manga.title)}" onerror="this.style.display='none';this.nextElementSibling.hidden=false;" />` : ''}
-                  <div class="book-cover-fallback" ${cover ? 'hidden' : ''}>${esc(manga.title)}</div>
-                </div>
-              </div>
-              <div style="min-width:0;">
-                <h3 style="margin:0 0 6px;font-size:20px;line-height:1.25;word-break:break-word;">${esc(manga.title)}</h3>
-                <div class="detail-author" style="margin-bottom:8px;">${esc(authors || '未知作者')} · ${esc(curSourceId)}</div>
-                <div class="detail-tags" style="margin-bottom:10px;">
-                  ${manga.status ? `<span class="badge badge-neutral">${esc(manga.status)}</span>` : ''}
-                  ${manga.viewer && manga.viewer !== 'unknown' ? `<span class="badge badge-accent">${esc(manga.viewer.toUpperCase())}</span>` : ''}
-                  ${tags.slice(0, 8).map((t) => `<span class="badge badge-neutral">${esc(t)}</span>`).join('')}
-                </div>
-                ${manga.description ? `<p class="detail-desc" style="margin-bottom:12px;max-height:110px;overflow-y:auto;">${esc(manga.description)}</p>` : ''}
-                <div class="page-actions">
-                  ${chapters.length ? `
-                    <button type="button" class="btn btn-primary btn-sm" id="online-read-first">
-                      ${iconHtml('book-open', 'icon-sm')}<span>在线阅读</span>
-                    </button>
-                    <button type="button" class="btn btn-secondary btn-sm" id="online-dl-all">
-                      ${iconHtml('download', 'icon-sm')}<span>下载前 5 话</span>
-                    </button>
-                  ` : ''}
-                </div>
-              </div>
-            </div>
-
-            <div class="detail-section-title" style="margin-top:20px;">
-              <span>章节列表（${chapters.length}）</span>
-            </div>
-            ${chapters.length === 0 ? `<p class="field-hint">该源暂未返回章节列表。</p>` : `
-              <div class="chapter-list">
-                ${chapters.map((ch, i) => {
-                  const label = ch.title || (ch.chapter_number != null ? `第 ${ch.chapter_number} 话` : `第 ${i + 1} 章`);
-                  return `
-                    <div class="chapter-row">
-                      <div class="chapter-main" data-online-read-idx="${i}">
-                        <div class="chapter-title" title="${esc(label)}">${esc(label)}</div>
-                        <div class="chapter-sub">
-                          ${ch.chapter_number != null ? `<span>#${ch.chapter_number}</span>` : ''}
-                          ${ch.scanlator ? `<span>${esc(ch.scanlator)}</span>` : ''}
-                          ${ch.date_uploaded ? `<span>${esc(formatRelativeTime(ch.date_uploaded))}</span>` : ''}
-                        </div>
-                      </div>
-                      <div class="chapter-btns">
-                        <button type="button" class="btn btn-secondary btn-sm" data-online-dl-idx="${i}">下载</button>
-                        <button type="button" class="btn btn-primary btn-sm" data-online-read-idx="${i}">直读</button>
-                      </div>
-                    </div>
-                  `;
-                }).join('')}
-              </div>
-            `}
-          `;
-
-          const startRead = (idx) => {
+          const startRead = (idx, explicitPage = null) => {
             const ch = chapters[idx];
             if (!ch) return;
+            const st = chapterStates[ch.key];
+            const autoPage = (st && !st.completed && !st.explicitly_unread)
+              ? Math.max(0, Number(st.current_page) || 0)
+              : 0;
+            const startPage = explicitPage !== null ? explicitPage : autoPage;
+            const pageFraction = savedWork?.last_chapter_key === ch.key && startPage === (savedWork?.last_page ?? -1)
+              ? (Number(savedWork?.last_page_fraction) || 0)
+              : 0;
+            const ordered = normalizeChaptersForReading(chapters, idx);
             close();
             actions.openReader({
               online: true,
               sourceId: curSourceId,
-              mangaKey: manga.key || curSummary.key,
+              mangaKey,
               chapterKey: ch.key,
               title: manga.title,
+              author: authors,
+              coverUrl: manga.cover_url || '',
               chapterTitle: ch.title || (ch.chapter_number != null ? `第 ${ch.chapter_number} 话` : ''),
               chapterNumber: ch.chapter_number ?? null,
-              workId: `${curSourceId}:${manga.key || curSummary.key}`,
-              chapters,
-              chapterIndex: idx,
+              chapterVolume: ch.volume_number ?? null,
+              workId: makeOnlineWorkKey(curSourceId, mangaKey),
+              chapters: ordered.chapters,
+              chapterIndex: ordered.chapterIndex,
+              startPage,
+              pageFraction,
               viewerHint: manga.viewer || '',
-              backupCandidates: candidates.filter((_, cIdx) => cIdx !== activeIdx),
+              knownChapterKeys: chapters.map((c) => c.key),
+              backupCandidates: candidates.filter((candidate) => canTransfer(cur, candidate, manga)),
             });
           };
 
           const enqueue = async (ch, priority = false) => {
             await api.enqueueDownload({
               source_id: curSourceId,
-              manga_key: manga.key || curSummary.key,
+              manga_key: mangaKey,
               manga_title: manga.title,
               chapter_key: ch.key,
               chapter_title: ch.title || (ch.chapter_number != null ? `第 ${ch.chapter_number} 话` : ch.key),
@@ -305,60 +313,254 @@ export function openOnlineMangaModal(
             showToast(`已加入下载队列：${ch.title || ch.key}`, 'success');
           };
 
-          body.querySelector('#online-read-first')?.addEventListener('click', () => startRead(chapters.length - 1));
-          body.querySelector('#online-dl-all')?.addEventListener('click', async (ev) => {
-            ev.currentTarget.disabled = true;
-            const subset = chapters.slice(0, 5);
-            for (const ch of subset) {
-              await api.enqueueDownload({
-                source_id: curSourceId,
-                manga_key: manga.key || curSummary.key,
-                manga_title: manga.title,
-                chapter_key: ch.key,
-                chapter_title: ch.title || ch.key,
-                chapter_number: ch.chapter_number ?? null,
-                volume_number: ch.volume_number ?? null,
-                priority_read: false,
-              }, { silent: true });
-            }
-            showToast(`已将 ${subset.length} 话加入下载队列`, 'success');
-          });
+          const renderLoadedDetail = () => {
+            const resumeTarget = resolveOnlineResumeTarget(chapters, savedWork, chapterStates);
+            const primaryLabel = resumeTarget?.mode === 'resume'
+              ? `继续阅读 · ${resumeTarget.chapter.title || (resumeTarget.chapter.chapter_number != null ? `第 ${resumeTarget.chapter.chapter_number} 话` : `第 ${resumeTarget.index + 1} 章`)}${resumeTarget.startPage > 0 ? ` P.${resumeTarget.startPage + 1}` : ''}`
+              : (resumeTarget?.mode === 'next'
+                ? `续看下一话 · ${resumeTarget.chapter.title || (resumeTarget.chapter.chapter_number != null ? `第 ${resumeTarget.chapter.chapter_number} 话` : '')}`
+                : '在线阅读');
+            const orderedChapters = reverseList
+              ? chapters.map((ch, idx) => ({ ch, idx })).reverse()
+              : chapters.map((ch, idx) => ({ ch, idx }));
 
-          body.onclick = async (ev) => {
-            const swBtn = ev.target.closest('[data-switch-candidate]');
-            if (swBtn) {
-              const nextIdx = Number(swBtn.getAttribute('data-switch-candidate'));
-              if (nextIdx !== activeIdx && candidates[nextIdx]) {
-                activeIdx = nextIdx;
-                body.innerHTML = `<div class="empty-state" style="padding:36px 16px;"><div class="spinner"></div><p class="empty-desc" style="margin:12px 0 0;">正在切换至 ${esc(candidates[activeIdx].source_name || candidates[activeIdx].source_id)}…</p></div>`;
-                load(false);
-              }
-              return;
-            }
-            const rBtn = ev.target.closest('[data-online-read-idx]');
-            if (rBtn) {
-              startRead(Number(rBtn.getAttribute('data-online-read-idx')));
-              return;
-            }
-            const dBtn = ev.target.closest('[data-online-dl-idx]');
-            if (dBtn) {
-              dBtn.disabled = true;
-              const idx = Number(dBtn.getAttribute('data-online-dl-idx'));
+            body.innerHTML = `
+              ${renderCandidateSwitcher()}
+              ${detailError ? '<p class="field-hint online-detail-fallback-hint">详情获取失败，当前显示搜索摘要。</p>' : ''}
+              <div class="detail-layout online-detail-layout">
+                <div class="online-detail-cover-col">
+                  <div class="book-cover online-detail-cover">
+                    ${cover ? `<img src="${esc(cover)}" alt="${esc(manga.title)}" onerror="this.style.display='none';this.nextElementSibling.hidden=false;" />` : ''}
+                    <div class="book-cover-fallback" ${cover ? 'hidden' : ''}>${esc(manga.title)}</div>
+                  </div>
+                </div>
+                <div class="online-detail-meta">
+                  <h3 class="online-detail-title">${esc(manga.title)}</h3>
+                  <div class="detail-author online-detail-author">${esc(authors || '未知作者')} · ${esc(cur.source_name || curSourceId)}</div>
+                  <div class="detail-tags online-detail-tags">
+                    ${manga.status ? `<span class="badge badge-neutral">${esc(manga.status)}</span>` : ''}
+                    ${manga.viewer && manga.viewer !== 'unknown' ? `<span class="badge badge-accent">${esc(manga.viewer.toUpperCase())}</span>` : ''}
+                    ${tags.slice(0, 8).map((t) => `<span class="badge badge-neutral">${esc(t)}</span>`).join('')}
+                  </div>
+                  ${manga.description ? `<p class="detail-desc online-detail-desc">${esc(manga.description)}</p>` : ''}
+                  <div class="page-actions online-detail-actions">
+                    ${chapters.length ? `
+                      <button type="button" class="btn btn-primary btn-sm online-read-cta" id="online-read-first">
+                        ${iconHtml('book-open', 'icon-sm')}<span>${esc(primaryLabel)}</span>
+                      </button>
+                    ` : ''}
+                    <button type="button"
+                            class="btn ${inLibrary ? 'btn-secondary is-in-shelf' : 'btn-secondary'} btn-sm"
+                            id="online-toggle-shelf"
+                            aria-pressed="${inLibrary ? 'true' : 'false'}">
+                      ${iconHtml(inLibrary ? 'heart-fill' : 'heart', 'icon-sm')}
+                      <span>${inLibrary ? '已在书架' : '加入书架'}</span>
+                    </button>
+                    ${chapters.length ? `
+                      <button type="button" class="btn btn-secondary btn-sm" id="online-dl-all">
+                        ${iconHtml('download', 'icon-sm')}<span>下载前 5 话</span>
+                      </button>
+                    ` : ''}
+                  </div>
+                </div>
+              </div>
+
+              <div class="detail-section-title online-chapter-head">
+                <span class="online-chapter-head-label">章节列表 <span class="online-chapter-count">${chapters.length}</span></span>
+                ${chapters.length > 1 ? `
+                  <button type="button" class="btn btn-ghost btn-sm online-sort-btn" id="online-sort-chapters">
+                    ${iconHtml('swap', 'icon-sm')}<span>${reverseList ? '已切换顺序' : '倒序 / 正序'}</span>
+                  </button>
+                ` : ''}
+              </div>
+              ${chapters.length === 0 ? `<p class="field-hint online-chapter-empty">该源暂未返回章节列表。</p>` : `
+                <div class="chapter-list online-chapter-list" role="list">
+                  ${orderedChapters.map(({ ch, idx: i }) => {
+                    const label = ch.title || (ch.chapter_number != null ? `第 ${ch.chapter_number} 话` : `第 ${i + 1} 章`);
+                    const st = chapterStates[ch.key];
+                    const isRead = Boolean(st?.completed && !st?.explicitly_unread);
+                    const inProg = Boolean(st && !isRead && !st.explicitly_unread && (st.current_page > 0 || st.updated_at > 0));
+                    const isLast = savedWork?.last_chapter_key === ch.key;
+                    const progLabel = isRead
+                      ? '已读'
+                      : (inProg
+                        ? (st.page_count > 0 ? `读至 ${st.current_page + 1}/${st.page_count} 页` : `读至第 ${st.current_page + 1} 页`)
+                        : '');
+                    return `
+                      <div class="chapter-row online-chapter-row ${isRead ? 'is-chapter-read' : 'is-chapter-unread'} ${isLast ? 'is-chapter-current' : ''}" role="listitem">
+                        <button type="button"
+                                class="chapter-main online-chapter-main"
+                                data-online-read-idx="${i}"
+                                aria-label="${inProg ? '续读' : '直读'} ${esc(label)}">
+                          <span class="chapter-title online-chapter-title" title="${esc(label)}">
+                            ${isRead
+                              ? '<span class="chapter-read-mark" aria-hidden="true">✓</span>'
+                              : '<span class="online-unread-dot" aria-hidden="true"></span>'}
+                            <span class="online-chapter-title-text">${esc(label)}</span>
+                          </span>
+                          <span class="chapter-sub online-chapter-sub">
+                            ${progLabel ? `<span class="chapter-state-tag ${isRead ? 'is-done' : 'is-reading'}">${esc(progLabel)}</span>` : ''}
+                            ${ch.chapter_number != null ? `<span>#${ch.chapter_number}</span>` : ''}
+                            ${ch.scanlator ? `<span>${esc(ch.scanlator)}</span>` : ''}
+                            ${ch.date_uploaded ? `<span>${esc(formatRelativeTime(ch.date_uploaded))}</span>` : ''}
+                          </span>
+                        </button>
+                        <div class="chapter-btns online-chapter-actions">
+                          <button type="button"
+                                  class="online-ch-icon-btn ${isRead ? 'is-read' : ''}"
+                                  data-online-toggle-read="${esc(ch.key)}"
+                                  data-is-read="${isRead ? '1' : '0'}"
+                                  aria-pressed="${isRead ? 'true' : 'false'}"
+                                  aria-label="${isRead ? '标为未读' : '标为已读'}"
+                                  title="${isRead ? '标为未读' : '标为已读'}">
+                            ${iconHtml(isRead ? 'check-circle' : 'check', 'icon-sm')}
+                          </button>
+                          <button type="button"
+                                  class="online-ch-icon-btn"
+                                  data-online-dl-idx="${i}"
+                                  aria-label="下载 ${esc(label)}"
+                                  title="加入离线下载">
+                            ${iconHtml('download', 'icon-sm')}
+                          </button>
+                        </div>
+                      </div>
+                    `;
+                  }).join('')}
+                </div>
+              `}
+            `;
+
+            body.querySelector('#online-read-first')?.addEventListener('click', () => {
+              if (resumeTarget) startRead(resumeTarget.index, resumeTarget.startPage);
+              else startRead(chapters.length - 1);
+            });
+
+            body.querySelector('#online-toggle-shelf')?.addEventListener('click', async (ev) => {
+              const btn = ev.currentTarget;
+              btn.disabled = true;
               try {
-                await enqueue(chapters[idx], false);
-              } finally {
-                dBtn.disabled = false;
+                if (!inLibrary) {
+                  const latest = chapters[0] || null;
+                  const res = await api.upsertOnlineWork({
+                    source_id: curSourceId,
+                    manga_key: mangaKey,
+                    title: manga.title,
+                    author: authors,
+                    cover_url: manga.cover_url || '',
+                    description: manga.description || '',
+                    tags: tags.slice(0, 16),
+                    viewer: manga.viewer || '',
+                    in_library: true,
+                    total_chapters: chapters.length,
+                    latest_chapter: latest ? (latest.title || (latest.chapter_number != null ? `第 ${latest.chapter_number} 话` : latest.key)) : null,
+                    latest_chapter_key: latest?.key || null,
+                    known_chapter_keys: chapters.map((c) => c.key),
+                  });
+                  inLibrary = true;
+                  savedWork = res?.work || savedWork;
+                  if (res?.work) {
+                    syncOnlineWorkInStore({ ...res.work, source_name: cur.source_name || curSourceId });
+                  }
+                  if (!prefersReducedMotion()) {
+                    burstParticles(btn, { count: 10, shape: 'dot', spread: 34, duration: 540 });
+                  }
+                  haptic('medium');
+                  showToast(`已将「${manga.title}」加入书架并开启追更`, 'success');
+                } else {
+                  await api.removeOnlineWork(curSourceId, mangaKey, { keepHistory: true });
+                  inLibrary = false;
+                  if (savedWork) savedWork = { ...savedWork, in_library: false };
+                  removeOnlineWorkFromStore(makeOnlineWorkKey(curSourceId, mangaKey), { keepHistory: true });
+                  haptic('light');
+                  showToast(`已将「${manga.title}」移出书架（已保留阅读记录）`, 'info');
+                }
+                renderLoadedDetail();
+                if (['home', 'library', 'updates'].includes(store.route)) {
+                  actions.refreshCurrentView?.();
+                }
+              } catch {
+                showToast('操作失败，请稍后重试', 'error');
+                btn.disabled = false;
               }
-            }
+            });
+
+            body.querySelector('#online-sort-chapters')?.addEventListener('click', () => {
+              reverseList = !reverseList;
+              haptic('light');
+              renderLoadedDetail();
+            });
+
+            body.querySelector('#online-dl-all')?.addEventListener('click', async (ev) => {
+              ev.currentTarget.disabled = true;
+              const subset = chapters.slice(0, 5);
+              for (const ch of subset) {
+                await api.enqueueDownload({
+                  source_id: curSourceId,
+                  manga_key: mangaKey,
+                  manga_title: manga.title,
+                  chapter_key: ch.key,
+                  chapter_title: ch.title || ch.key,
+                  chapter_number: ch.chapter_number ?? null,
+                  volume_number: ch.volume_number ?? null,
+                  priority_read: false,
+                }, { silent: true });
+              }
+              showToast(`已将 ${subset.length} 话加入下载队列`, 'success');
+            });
+
+            body.onclick = async (ev) => {
+              const toggleReadBtn = ev.target.closest('[data-online-toggle-read]');
+              if (toggleReadBtn) {
+                ev.stopPropagation();
+                const chKey = toggleReadBtn.getAttribute('data-online-toggle-read');
+                const currentlyRead = toggleReadBtn.getAttribute('data-is-read') === '1';
+                toggleReadBtn.disabled = true;
+                try {
+                  const res = await api.markOnlineChapters({
+                    source_id: curSourceId,
+                    manga_key: mangaKey,
+                    chapters: [{ chapter_key: chKey }],
+                    completed: !currentlyRead,
+                    explicitly_unread: currentlyRead,
+                    known_chapter_keys: chapters.map((c) => c.key),
+                  });
+                  if (res?.chapters) chapterStates = res.chapters;
+                  if (savedWork && typeof res?.unread_count === 'number') {
+                    savedWork = { ...savedWork, unread_count: res.unread_count };
+                    syncOnlineWorkInStore(savedWork);
+                  }
+                  haptic('light');
+                  renderLoadedDetail();
+                } catch {
+                  toggleReadBtn.disabled = false;
+                }
+                return;
+              }
+              const dBtn = ev.target.closest('[data-online-dl-idx]');
+              if (dBtn) {
+                ev.stopPropagation();
+                dBtn.disabled = true;
+                const idx = Number(dBtn.getAttribute('data-online-dl-idx'));
+                try {
+                  await enqueue(chapters[idx], false);
+                } finally {
+                  dBtn.disabled = false;
+                }
+                return;
+              }
+              const rBtn = ev.target.closest('[data-online-read-idx]');
+              if (rBtn) {
+                startRead(Number(rBtn.getAttribute('data-online-read-idx')));
+              }
+            };
           };
+
+          renderLoadedDetail();
         } catch (err) {
-          // 自动故障转移：首选源失效/撞盾时自动尝试下一个排名最高的备选源
-          const failoverEnabled = store.networkConfig?.cf_solver?.auto_failover_on_cf !== false;
-          if (allowAutoFailover && failoverEnabled && activeIdx + 1 < candidates.length) {
-            const failedName = cur.source_name || curSourceId;
-            activeIdx += 1;
-            const nextCand = candidates[activeIdx];
-            showToast(`「${failedName}」暂不可用，已自动切至次优源「${nextCand.source_name || nextCand.source_id}」`, 'info', 2400);
+          if (!current()) return;
+          const nextIdx = nextBackup();
+          if (nextIdx >= 0) {
+            activeIdx = nextIdx;
             return load(true);
           }
 
@@ -367,7 +569,7 @@ export function openOnlineMangaModal(
             ${renderCandidateSwitcher()}
             <div class="diag-card is-error">
               <div class="diag-copy">
-                <div class="diag-title">获取在线章节失败</div>
+                <div class="diag-title">获取作品详情或章节失败</div>
                 <p class="diag-msg">${esc(err.message)}</p>
               </div>
               <div class="page-actions">
@@ -380,23 +582,22 @@ export function openOnlineMangaModal(
           body.querySelector('#online-open-net-center')?.addEventListener('click', () => {
             openNetworkCenterModal({ initialTab: isCf ? 'cf' : 'routing' });
           });
-          body.onclick = (ev) => {
-            const swBtn = ev.target.closest('[data-switch-candidate]');
-            if (swBtn) {
-              const nextIdx = Number(swBtn.getAttribute('data-switch-candidate'));
-              if (candidates[nextIdx]) {
-                activeIdx = nextIdx;
-                load(false);
-              }
-            }
-          };
-          body.querySelector('#online-retry')?.addEventListener('click', load);
+          body.querySelector('#online-retry')?.addEventListener('click', () => load(false));
           body.querySelector('#online-cf-verify')?.addEventListener('click', () => {
-            openWebVerifyDialog({ kind: 'cloudflare', message: err.message, action_url: mangaSummary.url || '' }, sourceId, load);
+            openWebVerifyDialog({ kind: 'cloudflare', message: err.message, action_url: curSummary.url || '' }, curSourceId, () => load(false));
           });
         }
       };
-      await load();
+      // Keep this listener mounted during loading, errors and successful renders.
+      body.addEventListener('click', (event) => {
+        const button = event.target.closest('[data-switch-candidate]');
+        if (!button) return;
+        const index = Number(button.getAttribute('data-switch-candidate'));
+        if (!candidates[index]) return;
+        activeIdx = index;
+        load(false);
+      });
+      await load(autoFailover);
     },
   });
 }
@@ -588,7 +789,7 @@ export async function openMigrationModal({
   });
 }
 
-const MINIMAL_JS_SOURCE_TEMPLATE = `// Yejian / Venera 最小标准 JS 扩展源模板（QuickJS 沙盒可直接导入测试）
+const MINIMAL_JS_SOURCE_TEMPLATE = `// Sumi / Venera 最小标准 JS 扩展源模板（QuickJS 沙盒可直接导入测试）
 const source = {
   id: 'demo.minimal.js',
   name: '示例 JS 漫画源',
@@ -631,7 +832,7 @@ const source = {
       key,
       title: '示例作品',
       authors: ['示例作者'],
-      description: '这是一个可直接导入页间 QuickJS 沙盒测试的最小标准 JS 源骨架。',
+      description: '这是一个可直接导入 Sumi QuickJS 沙盒测试的最小标准 JS 源骨架。',
       status: 'ongoing',
       tags: ['示例'],
     };
@@ -696,7 +897,7 @@ function openOnboardingGuideModal(onUpdated) {
     wide: true,
     bodyHtml: `
       <div class="onboarding-guide">
-        <p class="onboarding-lead">页间原生支持三大漫画源生态，按需选择以下任意方式即可快速接入，之后搜一次就能找遍所有地方。</p>
+        <p class="onboarding-lead">Sumi 原生支持三大漫画源生态，按需选择以下任意方式即可快速接入，之后搜一次就能找遍所有地方。</p>
 
         <article class="onboarding-card">
           <div class="onboarding-card-head">
@@ -798,449 +999,6 @@ function openOnboardingGuideModal(onUpdated) {
 }
 
 /**
- * 生态源管理抽屉（Aidoku 仓库 / Suwayomi 服务器与 Mihon 扩展 / JS 源与 JS 仓库）
- */
-function openManageSourcesDrawer(onUpdated, options = {}) {
-  openModal({
-    title: '管理三大漫画源生态',
-    sheet: true,
-    bodyHtml: `<div id="eco-manage-body"></div>`,
-    onMount: (panel) => {
-      const body = panel.querySelector('#eco-manage-body');
-
-      const render = () => {
-        body.innerHTML = `
-          <!-- 生态 1：Aidoku (.aix) -->
-          <div class="eco-section">
-            <h3 class="eco-section-title">1. Aidoku (.aix) 仓库与扩展</h3>
-            <div class="field-group">
-              <label class="field-label" for="aidoku-repo-url">添加 Aidoku 社区仓库 URL</label>
-              <div style="display:flex;gap:8px;">
-                <input id="aidoku-repo-url" class="input" type="url" placeholder="https://.../index.min.json" />
-                <button type="button" class="btn btn-primary btn-sm" id="add-aidoku-repo">添加</button>
-              </div>
-            </div>
-            <div class="field-group">
-              <label class="field-label" for="aidoku-aix-url">直接通过 URL 或本地文件安装 .aix 包</label>
-              <div style="display:flex;gap:8px;">
-                <input id="aidoku-aix-url" class="input" type="url" placeholder="https://.../source.aix" />
-                <button type="button" class="btn btn-secondary btn-sm" id="install-aidoku-url">安装</button>
-                <button type="button" class="btn btn-secondary btn-sm" id="pick-aidoku-file">选文件</button>
-              </div>
-            </div>
-            <div id="aidoku-repo-entries"></div>
-            ${store.aidokuRepos.length ? store.aidokuRepos.map((r) => `
-              <div class="server-item">
-                <div class="server-item-info">
-                  <div class="server-item-name">${esc(r.name || r.url || r)}</div>
-                  <div class="server-item-sub">${esc(r.url || '')}</div>
-                </div>
-              </div>
-            `).join('') : '<p class="field-hint">尚未订阅 Aidoku 仓库。</p>'}
-          </div>
-
-          <!-- 生态 2：Mihon / Tachiyomi (Suwayomi) -->
-          <div class="eco-section">
-            <h3 class="eco-section-title">2. Mihon / Tachiyomi (Suwayomi) 服务器</h3>
-            <div class="field-group">
-              <label class="field-label" for="suw-name">实例名称</label>
-              <input id="suw-name" class="input" placeholder="例如：家里的台式机 Suwayomi" />
-            </div>
-            <div class="field-group">
-              <label class="field-label" for="suw-url">服务器地址</label>
-              <input id="suw-url" class="input" type="url" placeholder="http://192.168.1.10:4567" />
-            </div>
-            <div class="form-grid-2">
-              <div class="field-group">
-                <label class="field-label" for="suw-auth">认证方式</label>
-                <select id="suw-auth" class="select">
-                  <option value="none">无认证</option>
-                  <option value="basic">Basic Auth</option>
-                  <option value="bearer">Bearer Token</option>
-                </select>
-              </div>
-              <div class="field-group">
-                <label class="field-label" for="suw-secret">密码或 Token</label>
-                <input id="suw-secret" class="input" type="password" placeholder="可选" />
-              </div>
-            </div>
-            <div class="field-group">
-              <label class="field-label" for="suw-user">用户名（仅 Basic Auth）</label>
-              <input id="suw-user" class="input" placeholder="可选" />
-            </div>
-            <button type="button" class="btn btn-primary btn-sm" id="save-suw-btn">添加 / 同步 Suwayomi 服务器</button>
-
-            <div style="margin-top:12px;">
-              ${store.suwayomiServers.length ? store.suwayomiServers.map((srv) => `
-                <div class="server-item">
-                  <div class="server-item-info">
-                    <div class="server-item-name">${esc(srv.name || srv.id)}</div>
-                    <div class="server-item-sub">${esc(srv.base_url)}</div>
-                  </div>
-                  <button type="button" class="btn btn-secondary btn-sm" data-suw-test="${esc(srv.id)}">测通</button>
-                  <button type="button" class="btn btn-secondary btn-sm" data-suw-exts="${esc(srv.id)}">扩展</button>
-                  <button type="button" class="icon-btn" data-suw-del="${esc(srv.id)}" aria-label="删除服务器">${iconHtml('trash', 'icon-sm')}</button>
-                </div>
-              `).join('') : '<p class="field-hint">尚未配置 Suwayomi 服务器。</p>'}
-            </div>
-            <div id="suw-ext-list" style="margin-top:10px;"></div>
-          </div>
-
-          <!-- 生态 3：JS 扩展源 (QuickJS 沙盒) -->
-          <div class="eco-section">
-            <h3 class="eco-section-title">3. JS 扩展源（QuickJS 沙盒：Venera / Mangayomi / Paperback）</h3>
-            <div class="field-group">
-              <label class="field-label" for="js-repo-url">订阅 JS 扩展仓库 JSON URL</label>
-              <div style="display:flex;gap:8px;">
-                <input id="js-repo-url" class="input" type="url" placeholder="https://.../js-repo.json" />
-                <button type="button" class="btn btn-secondary btn-sm" id="add-js-repo">拉取</button>
-              </div>
-            </div>
-            <div id="js-repo-entries"></div>
-            <div class="field-group">
-              <label class="field-label" for="js-script-name">粘贴或导入本地 .js 源脚本</label>
-              <div style="display:flex;gap:8px;margin-bottom:8px;">
-                <input id="js-script-name" class="input" placeholder="文件名，例如 my_source.js" />
-                <button type="button" class="btn btn-secondary btn-sm" id="pick-js-file">选文件</button>
-              </div>
-              <textarea id="js-script-body" class="textarea" placeholder="在此粘贴 Yejian/Venera、Mangayomi 或 Paperback JS 源源码…"></textarea>
-            </div>
-            <button type="button" class="btn btn-primary btn-sm" id="import-js-btn">导入并启用 JS 源</button>
-          </div>
-
-          <!-- 生态 4：OPDS 1.2 / 2.0 自建漫画书库（Komga / Kavita / LANraragi） -->
-          <div class="eco-section">
-            <h3 class="eco-section-title">4. 自建漫画库（OPDS 1.2 / OPDS-PSE / OPDS 2.0 · Komga / Kavita / LANraragi）</h3>
-            <div class="form-grid-2" style="margin-bottom:8px;">
-              <input id="opds-name" class="input" placeholder="名称，如：家里 Komga 漫画库" />
-              <input id="opds-url" class="input" type="url" placeholder="http://192.168.x.x:25600/opds/v1.2/catalog" />
-            </div>
-            <div class="form-grid-2" style="margin-bottom:8px;">
-              <input id="opds-user" class="input" placeholder="用户名（可选）" />
-              <input id="opds-pass" class="input" type="password" placeholder="密码或留空（可选）" />
-            </div>
-            <div class="field-group" style="margin-bottom:8px;">
-              <input id="opds-apikey" class="input" type="password" placeholder="API Key / Bearer Token（Komga/LANraragi 可选）" />
-            </div>
-            <button type="button" class="btn btn-primary btn-sm" id="save-opds-btn">添加 OPDS / Komga 书库</button>
-
-            <div style="margin-top:12px;">
-              ${(store.opdsServers || []).length ? store.opdsServers.map((srv) => `
-                <div class="server-item">
-                  <div class="server-item-info">
-                    <div class="server-item-name">${esc(srv.name || srv.id)}</div>
-                    <div class="server-item-sub">${esc(srv.base_url)}</div>
-                  </div>
-                  <button type="button" class="btn btn-secondary btn-sm" data-opds-test="${esc(srv.id)}">测通</button>
-                  <button type="button" class="icon-btn" data-opds-del="${esc(srv.id)}" aria-label="删除 OPDS 书库">${iconHtml('trash', 'icon-sm')}</button>
-                </div>
-              `).join('') : '<p class="field-hint">尚未配置 OPDS / Komga / Kavita 自建书库。</p>'}
-            </div>
-          </div>
-        `;
-      };
-
-      render();
-
-      if (options?.focusId) {
-        requestAnimationFrame(() => {
-          const targetEl = body.querySelector(`#${options.focusId}`);
-          if (targetEl) {
-            targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            targetEl.focus({ preventScroll: true });
-          }
-        });
-      }
-
-      body.addEventListener('click', async (e) => {
-        if (e.target.closest('#add-aidoku-repo')) {
-          const url = body.querySelector('#aidoku-repo-url').value.trim();
-          if (!url) return showToast('请输入仓库地址', 'error');
-          const res = await api.addAidokuRepo(url);
-          await refreshSourcesData();
-          const idxSources = Array.isArray(res?.index?.sources) ? res.index.sources : [];
-          showToast(`已添加 Aidoku 仓库${idxSources.length ? `（发现 ${idxSources.length} 个源）` : ''}`, 'success');
-          render();
-          if (idxSources.length) {
-            const box = body.querySelector('#aidoku-repo-entries');
-            if (box) {
-              const baseUrl = url.replace(/\/[^/]*$/, '/');
-              box.innerHTML = idxSources.slice(0, 30).map((s) => {
-                const rawPkg = s.downloadURL || s.download_url || s.file || '';
-                const pkgUrl = /^https?:\/\//i.test(rawPkg) ? rawPkg : (rawPkg ? `${baseUrl}${rawPkg.replace(/^\/+/, '')}` : '');
-                return `
-                  <div class="ext-item">
-                    <div class="ext-item-info">
-                      <div class="ext-item-name">${esc(s.name || s.id)}</div>
-                      <div class="ext-item-sub">${esc(s.lang || '')} · v${esc(s.version ?? '')}</div>
-                    </div>
-                    ${pkgUrl ? `<button type="button" class="btn btn-secondary btn-sm" data-install-aidoku-url="${esc(pkgUrl)}">安装</button>` : ''}
-                  </div>
-                `;
-              }).join('');
-            }
-          }
-          onUpdated();
-          return;
-        }
-        const instAixItem = e.target.closest('[data-install-aidoku-url]');
-        if (instAixItem) {
-          const pkgUrl = instAixItem.getAttribute('data-install-aidoku-url');
-          instAixItem.disabled = true;
-          try {
-            await api.installAidokuSource({ url: pkgUrl });
-            await refreshSourcesData();
-            showToast('Aidoku 扩展源已安装', 'success');
-            instAixItem.textContent = '已安装';
-            onUpdated();
-          } catch {
-            instAixItem.disabled = false;
-          }
-          return;
-        }
-        const pickAidokuBtn = e.target.closest('#pick-aidoku-file');
-        if (pickAidokuBtn) {
-          const picked = await bridge.pickFiles('aix', { multiple: false });
-          if (picked?.kind === 'paths' && picked.paths?.[0]) {
-            const path = picked.paths[0];
-            pickAidokuBtn.disabled = true;
-            try {
-              await api.installAidokuSource({ path });
-              await refreshSourcesData();
-              showToast(`已安装本地 Aidoku 源：${basenameFromPath(path)}`, 'success');
-              render();
-              onUpdated();
-            } catch {
-              // 错误提示已由 api.js 统一展示
-            } finally {
-              pickAidokuBtn.disabled = false;
-            }
-            return;
-          }
-          const file = picked?.files?.[0];
-          if (!file) return;
-          pickAidokuBtn.disabled = true;
-          try {
-            await api.installAidokuSource(file);
-            await refreshSourcesData();
-            showToast(`已安装本地 Aidoku 源：${file.name}`, 'success');
-            render();
-            onUpdated();
-          } catch {
-            // 错误提示已由 api.js 统一展示
-          } finally {
-            pickAidokuBtn.disabled = false;
-          }
-          return;
-        }
-        if (e.target.closest('#install-aidoku-url')) {
-          const url = body.querySelector('#aidoku-aix-url').value.trim();
-          if (!url) return showToast('请输入 .aix 下载地址', 'error');
-          await api.installAidokuSource({ url });
-          await refreshSourcesData();
-          showToast('已安装 Aidoku 扩展源', 'success');
-          render();
-          onUpdated();
-          return;
-        }
-        if (e.target.closest('#save-suw-btn')) {
-          const name = body.querySelector('#suw-name').value.trim() || 'Suwayomi';
-          const base_url = body.querySelector('#suw-url').value.trim();
-          const auth_mode = body.querySelector('#suw-auth').value;
-          const secret = body.querySelector('#suw-secret').value;
-          const username = body.querySelector('#suw-user').value.trim();
-          if (!base_url) return showToast('请输入 Suwayomi 服务器地址', 'error');
-          await api.upsertSuwayomiServer({
-            id: `suw_${Date.now()}`,
-            name,
-            base_url,
-            auth_mode,
-            username: auth_mode === 'basic' ? username : null,
-            password: auth_mode === 'basic' ? secret : null,
-            token: auth_mode === 'bearer' ? secret : null,
-            sync: true,
-          });
-          await refreshSourcesData();
-          showToast('Suwayomi 服务器已保存并同步源', 'success');
-          render();
-          onUpdated();
-          return;
-        }
-        const testBtn = e.target.closest('[data-suw-test]');
-        if (testBtn) {
-          const id = testBtn.getAttribute('data-suw-test');
-          testBtn.disabled = true;
-          try {
-            const r = await api.testSuwayomiServer(id);
-            showToast(r?.message || 'Suwayomi 连通性正常', 'success');
-          } finally {
-            testBtn.disabled = false;
-          }
-          return;
-        }
-        const delBtn = e.target.closest('[data-suw-del]');
-        if (delBtn) {
-          const id = delBtn.getAttribute('data-suw-del');
-          await api.deleteSuwayomiServer(id);
-          await refreshSourcesData();
-          showToast('已移除 Suwayomi 服务器', 'info');
-          render();
-          onUpdated();
-          return;
-        }
-        const extsBtn = e.target.closest('[data-suw-exts]');
-        if (extsBtn) {
-          const id = extsBtn.getAttribute('data-suw-exts');
-          const listBox = body.querySelector('#suw-ext-list');
-          listBox.innerHTML = `<div style="display:flex;gap:8px;align-items:center;"><span class="spinner"></span><span>正在拉取远程 Mihon 扩展…</span></div>`;
-          try {
-            const res = await api.getSuwayomiExtensions(id);
-            const exts = Array.isArray(res?.extensions) ? res.extensions : (Array.isArray(res) ? res : []);
-            if (!exts.length) {
-              listBox.innerHTML = `<p class="field-hint">该服务器暂未返回可安装扩展。</p>`;
-              return;
-            }
-            listBox.innerHTML = exts.slice(0, 30).map((ext) => `
-              <div class="ext-item">
-                <div class="ext-item-info">
-                  <div class="ext-item-name">${esc(ext.name || ext.pkg_name)}</div>
-                  <div class="ext-item-sub">${esc(ext.lang || '')} · v${esc(ext.version_name || ext.version || '')}</div>
-                </div>
-                <button type="button" class="btn btn-secondary btn-sm"
-                        data-install-suw-srv="${esc(id)}"
-                        data-install-suw-pkg="${esc(ext.pkg_name || ext.pkgName || ext.name)}">
-                  ${ext.installed ? '已安装' : '安装'}
-                </button>
-              </div>
-            `).join('');
-          } catch (err) {
-            listBox.innerHTML = `<div class="diag-card is-error"><div class="diag-copy"><p class="diag-msg">${esc(err.message)}</p></div></div>`;
-          }
-          return;
-        }
-        const instSuw = e.target.closest('[data-install-suw-pkg]');
-        if (instSuw) {
-          const srvId = instSuw.getAttribute('data-install-suw-srv');
-          const pkg = instSuw.getAttribute('data-install-suw-pkg');
-          instSuw.disabled = true;
-          try {
-            await api.installSuwayomiExtension(srvId, { pkg_name: pkg });
-            await refreshSourcesData();
-            showToast(`已触发远程安装：${pkg}`, 'success');
-            instSuw.textContent = '已安装';
-            onUpdated();
-          } catch {
-            instSuw.disabled = false;
-          }
-          return;
-        }
-        if (e.target.closest('#add-js-repo')) {
-          const url = body.querySelector('#js-repo-url').value.trim();
-          if (!url) return showToast('请输入 JS 仓库地址', 'error');
-          const res = await api.addJsRepo(url);
-          const entries = Array.isArray(res?.entries) ? res.entries : (Array.isArray(res) ? res : []);
-          const box = body.querySelector('#js-repo-entries');
-          box.innerHTML = entries.map((en) => `
-            <div class="ext-item">
-              <div class="ext-item-info">
-                <div class="ext-item-name">${esc(en.name || en.id)}</div>
-                <div class="ext-item-sub">${esc(en.lang || '')} · ${esc(en.dialect || 'JS')}</div>
-              </div>
-              <button type="button" class="btn btn-secondary btn-sm" data-install-js-url="${esc(en.script_url || en.url)}">安装</button>
-            </div>
-          `).join('') || '<p class="field-hint">仓库已订阅。</p>';
-          showToast(`已拉取 ${entries.length} 个 JS 扩展源`, 'success');
-          return;
-        }
-        const instJsUrl = e.target.closest('[data-install-js-url]');
-        if (instJsUrl) {
-          const url = instJsUrl.getAttribute('data-install-js-url');
-          instJsUrl.disabled = true;
-          try {
-            await api.importJsSource({ url });
-            await refreshSourcesData();
-            showToast('JS 扩展源已安装', 'success');
-            instJsUrl.textContent = '已安装';
-            onUpdated();
-          } catch {
-            instJsUrl.disabled = false;
-          }
-          return;
-        }
-        const pickJsBtn = e.target.closest('#pick-js-file');
-        if (pickJsBtn) {
-          const picked = await bridge.pickFiles('js', { multiple: false });
-          if (picked?.kind === 'paths' && picked.paths?.[0]) {
-            const path = picked.paths[0];
-            pickJsBtn.disabled = true;
-            try {
-              await api.importJsSource({ path });
-              await refreshSourcesData();
-              showToast(`已导入 JS 源：${basenameFromPath(path)}`, 'success');
-              render();
-              onUpdated();
-            } catch {
-              // 错误提示已由 api.js 统一展示
-            } finally {
-              pickJsBtn.disabled = false;
-            }
-            return;
-          }
-          const file = picked?.files?.[0];
-          if (file) {
-            body.querySelector('#js-script-name').value = file.name;
-            body.querySelector('#js-script-body').value = await file.text();
-          }
-          return;
-        }
-        if (e.target.closest('#save-opds-btn')) {
-          const name = body.querySelector('#opds-name').value.trim() || 'OPDS 书库';
-          const base_url = body.querySelector('#opds-url').value.trim();
-          const username = body.querySelector('#opds-user').value.trim() || undefined;
-          const password = body.querySelector('#opds-pass').value.trim() || undefined;
-          const api_key = body.querySelector('#opds-apikey').value.trim() || undefined;
-          if (!base_url) return showToast('请输入 OPDS 目录地址', 'error');
-          await api.saveOpdsServer({ name, base_url, username, password, api_key });
-          await refreshSourcesData();
-          showToast('OPDS 自建书库已保存', 'success');
-          render();
-          onUpdated();
-          return;
-        }
-        const testOpds = e.target.closest('[data-opds-test]');
-        if (testOpds) {
-          const id = testOpds.getAttribute('data-opds-test');
-          const r = await api.testOpdsServer(id);
-          showToast(r?.catalog_title ? `连接成功：${r.catalog_title}（${r.entry_count ?? 0} 条目）` : 'OPDS 书库连通性正常', 'success');
-          return;
-        }
-        const delOpds = e.target.closest('[data-opds-del]');
-        if (delOpds) {
-          const id = delOpds.getAttribute('data-opds-del');
-          await api.deleteOpdsServer(id);
-          await refreshSourcesData();
-          showToast('已移除 OPDS 书库', 'info');
-          render();
-          onUpdated();
-          return;
-        }
-        if (e.target.closest('#import-js-btn')) {
-          const filename = body.querySelector('#js-script-name').value.trim() || 'custom_source.js';
-          const script = body.querySelector('#js-script-body').value.trim();
-          if (!script) return showToast('请粘贴或选择 JS 脚本内容', 'error');
-          await api.importJsSource({ script, filename });
-          await refreshSourcesData();
-          showToast(`已导入 JS 源：${filename}`, 'success');
-          body.querySelector('#js-script-body').value = '';
-          render();
-          onUpdated();
-        }
-      });
-    },
-  });
-}
-
-/**
  * 动态筛选抽屉（支持 text / select / multi_select / sort / toggle）
  */
 function openFiltersDrawer(specs, currentValues, onApply) {
@@ -1326,173 +1084,18 @@ function openFiltersDrawer(specs, currentValues, onApply) {
   });
 }
 
-function shortEcoLabel(eco) {
-  const key = String(eco || '').toLowerCase();
-  if (key.includes('aidoku')) return 'Aidoku';
-  if (key.includes('suwayomi') || key.includes('mihon')) return 'Mihon';
-  if (key.includes('js')) return 'JS';
-  return ecosystemLabel(eco) || '未知生态';
-}
-
-function normalizeDiscoverTitle(title) {
-  const raw = String(title || '').normalize('NFKC').trim().toLowerCase();
-  if (!raw) return '';
-  const stripped = raw
-    .replace(/\[[^\]]*\]|【[^】]*】|\([^)]*\)|（[^）]*）/g, (m) => (/\d/.test(m) ? m : ''))
-    .replace(/[\s\-_~·•.,:;!?'"/\\|+=@#$%^&*<>()（）【】[\]「」『』《》〈〉、。，：；！？]+/g, '');
-  return stripped || raw;
-}
-
-function buildDedupGroups(report) {
-  const results = Array.isArray(report?.results) ? report.results : [];
-  const sourceMetaMap = new Map();
-  for (const r of results) {
-    sourceMetaMap.set(r.source_id, {
-      source_id: r.source_id,
-      source_name: r.source_name || r.source_id,
-      ecosystem: r.ecosystem || '',
-    });
-  }
-
-  const groupMap = new Map();
-  const seenItemKeys = new Set();
-
-  const ensureGroup = (normKey, fallbackTitle) => {
-    let g = groupMap.get(normKey);
-    if (!g) {
-      g = {
-        key: normKey,
-        title: fallbackTitle || normKey,
-        cover_url: '',
-        cover_source_id: '',
-        items: [],
-        ecosystems: [],
-        sourceIds: new Set(),
-      };
-      groupMap.set(normKey, g);
-    }
-    return g;
-  };
-
-  const pushItem = (group, rawItem) => {
-    const sourceId = rawItem.source_id || rawItem.sourceId || '';
-    const manga = rawItem.manga || {
-      key: rawItem.manga_key || rawItem.key || '',
-      title: rawItem.title || group.title,
-      cover_url: rawItem.cover_url || '',
-      url: rawItem.url || '',
-      authors: rawItem.authors,
-      author: rawItem.author,
-      description: rawItem.description,
-      tags: rawItem.tags,
-      status: rawItem.status,
-      viewer: rawItem.viewer,
-    };
-    const dedupId = `${sourceId}::${manga.key || manga.title}`;
-    if (!sourceId || seenItemKeys.has(dedupId)) return;
-    seenItemKeys.add(dedupId);
-
-    const meta = sourceMetaMap.get(sourceId);
-    const sourceName = rawItem.source_name || rawItem.sourceName || meta?.source_name || sourceId;
-    const ecosystem = rawItem.ecosystem || meta?.ecosystem || '';
-    const coverUrl = manga.cover_url || rawItem.cover_url || '';
-
-    if (!group.cover_url && coverUrl) {
-      group.cover_url = coverUrl;
-      group.cover_source_id = sourceId;
-    }
-    if (!group.title && manga.title) {
-      group.title = manga.title;
-    }
-    group.sourceIds.add(sourceId);
-    const ecoShort = shortEcoLabel(ecosystem);
-    if (ecoShort && !group.ecosystems.includes(ecoShort)) {
-      group.ecosystems.push(ecoShort);
-    }
-    group.items.push({
-      source_id: sourceId,
-      source_name: sourceName,
-      ecosystem,
-      eco_short: ecoShort,
-      score: Number(rawItem?.score) || 0,
-      is_recommended: Boolean(rawItem?.is_recommended),
-      reasons: Array.isArray(rawItem?.reasons) ? rawItem.reasons : [],
-      health: rawItem?.health || 'healthy',
-      avg_latency_ms: rawItem?.avg_latency_ms ?? null,
-      route_used: rawItem?.route_used || '',
-      manga,
-    });
-  };
-
-  // 1. 优先消费后端返回的 dedup_groups（已由 Rust 引擎自动综合评分并最优置顶）
-  const backendGroups = Array.isArray(report?.dedup_groups) ? report.dedup_groups : [];
-  for (const bg of backendGroups) {
-    const rawItems = Array.isArray(bg.items)
-      ? bg.items
-      : (Array.isArray(bg.entries) ? bg.entries : (Array.isArray(bg.sources) ? bg.sources : []));
-    const canonicalTitle = bg.canonical_title || bg.title || rawItems[0]?.title || rawItems[0]?.manga?.title || '';
-    const normKey = bg.normalized_title || normalizeDiscoverTitle(canonicalTitle);
-    if (!normKey || !rawItems.length) continue;
-    const g = ensureGroup(normKey, canonicalTitle);
-    if (bg.best_source_id) g.best_source_id = bg.best_source_id;
-    if (bg.best_source_name) g.best_source_name = bg.best_source_name;
-    if (bg.best_score != null) g.best_score = Number(bg.best_score) || 0;
-    if (Array.isArray(bg.best_reasons)) g.best_reasons = bg.best_reasons;
-    if (bg.cover_url && !g.cover_url) {
-      g.cover_url = bg.cover_url;
-      g.cover_source_id = bg.cover_source_id || rawItems[0]?.source_id || '';
-    }
-    for (const item of rawItems) {
-      pushItem(g, item);
-    }
-  }
-
-  // 2. 前端本地兜底归一化聚合（补齐未在 dedup_groups 中的条目或当后端未返回 dedup_groups 时全量聚合）
-  for (const r of results) {
-    const entries = Array.isArray(r.entries) ? r.entries : [];
-    for (const m of entries) {
-      const normKey = normalizeDiscoverTitle(m.title);
-      if (!normKey) continue;
-      const g = ensureGroup(normKey, m.title);
-      pushItem(g, {
-        source_id: r.source_id,
-        source_name: r.source_name || r.source_id,
-        ecosystem: r.ecosystem || '',
-        manga: m,
-      });
-    }
-  }
-
-  const list = Array.from(groupMap.values())
-    .filter((g) => g.items.length > 0)
-    .map((g) => ({
-      ...g,
-      sourceCount: g.sourceIds.size,
-      isDuplicate: g.sourceIds.size > 1,
-    }));
-
-  // 跨源重复作品置顶，按可用源数量降序
-  list.sort((a, b) => {
-    if (a.isDuplicate !== b.isDuplicate) return a.isDuplicate ? -1 : 1;
-    if (b.sourceCount !== a.sourceCount) return b.sourceCount - a.sourceCount;
-    return b.items.length - a.items.length;
-  });
-
-  return list;
-}
-
 function renderGlobalSearchResults() {
   const report = viewState.searchReport;
   if (viewState.searching) {
-    return `<div class="empty-state"><div class="spinner"></div><p class="empty-desc" style="margin:12px 0 0;">正在各处搜索「${esc(viewState.query)}」…</p></div>`;
+    return `<div class="empty-state discover-empty"><div class="sumi-frog-loader">${milkFrogMark('searching')}</div><p class="empty-desc discover-loading-desc">正在各处搜索「${esc(viewState.query)}」…</p></div>`;
   }
   if (!report) return '';
   const groups = Array.isArray(report.results) ? report.results : [];
-  const dedupGroups = buildDedupGroups(report);
+  const dedupGroups = buildDedupGroups(report, store.sources);
   currentDedupGroups = dedupGroups;
 
   if (!groups.length && !dedupGroups.length) {
-    return `<div class="empty-state"><h2 class="empty-title">暂无搜索结果</h2><p class="empty-desc">请确认已启用至少一个漫画源，或更换搜索关键词。</p></div>`;
+    return `<div class="empty-state"><div class="sumi-empty-art">${frogInteractiveArt('searching', { size: 'quiet' })}</div><h2 class="empty-title">暂无搜索结果</h2><p class="empty-desc">请确认已启用至少一个漫画源，或更换搜索关键词。</p></div>`;
   }
 
   const dupGroupCount = dedupGroups.filter((g) => g.isDuplicate).length;
@@ -1506,10 +1109,10 @@ function renderGlobalSearchResults() {
         ${dupGroupCount > 0 ? `
           <span class="dedup-summary-badge" role="status">
             ${iconHtml('sparkles', 'icon-sm')}
-            <span>发现 ${dupGroupCount} 组跨源重复作品</span>
+            <span>发现 ${dupGroupCount} 组多适配器结果</span>
           </span>
         ` : ''}
-        <span class="badge badge-neutral">共 ${dedupGroups.length} 部作品 · ${totalEntryCount} 条源结果</span>
+        <span class="badge badge-neutral">共 ${dedupGroups.length} 组 · ${totalEntryCount} 条结果</span>
       </div>
       <div class="dedup-mode-switch" role="group" aria-label="搜索结果视图切换">
         <button type="button"
@@ -1536,11 +1139,12 @@ function renderGlobalSearchResults() {
           const cover = g.cover_url && g.cover_source_id
             ? api.proxyImageUrl(g.cover_source_id, g.cover_url)
             : '';
-          const bestItem = g.items[0] || null;
-          const bestScore = g.best_score || bestItem?.score || 0;
-          const bestReasons = (Array.isArray(g.best_reasons) && g.best_reasons.length)
-            ? g.best_reasons
-            : (bestItem?.reasons || []);
+          const bestItem = g.items[0];
+          const bestScore = bestItem.score;
+          const bestReasons = bestItem.reasons;
+          const readable = bestItem.probe_status === 'readable';
+          const label = readable ? '抽检可读' : bestItem.probe_status === 'failed' ? '抽检失败' : '阅读未验证';
+          const authors = g.items.find((i) => i.manga.authors?.length)?.manga.authors;
           return `
             <article class="dedup-card ${g.isDuplicate ? 'is-duplicate' : ''}" role="listitem">
               <div class="dedup-card-main" data-dedup-toggle="${gIdx}" role="button" tabindex="0" aria-expanded="${expanded}">
@@ -1553,18 +1157,17 @@ function renderGlobalSearchResults() {
                 <div class="dedup-card-body">
                   <h3 class="dedup-card-title" title="${esc(g.title)}">${esc(g.title)}</h3>
                   <div class="dedup-eco-badges">
-                    ${bestScore > 0 ? `<span class="badge badge-green">推荐 · ${esc(g.best_source_name || bestItem?.source_name || '')}</span>` : ''}
+                    <span class="badge ${readable ? 'badge-green' : 'badge-neutral'} dedup-badge-wrap">${label} · ${esc(bestItem.source_name)}</span>
                     ${g.ecosystems.map((eco) => `<span class="badge badge-neutral">${esc(eco)}</span>`).join('')}
-                    <span class="badge ${g.isDuplicate ? 'badge-accent' : 'badge-neutral'}">共 ${g.sourceCount} 个可用源</span>
+                    <span class="badge ${g.isDuplicate ? 'badge-accent' : 'badge-neutral'}">${g.siteCount == null ? '站点待确认' : `${g.siteCount} 个站点`} · ${g.sourceCount} 个适配器</span>
                   </div>
-                  ${(bestScore > 0 || bestReasons.length) ? `
+                  ${Array.isArray(authors) ? `<div class="dedup-source-row-title">${esc(authors.join(' / '))}</div>` : ''}
+                  ${bestScore != null ? `
                     <details class="dedup-why-details">
-                      <summary>为什么推荐它？</summary>
+                      <summary>${readable ? '推荐依据' : '排序依据'} · ${bestScore} 分</summary>
                       <div class="dedup-why-body">
-                        ${bestScore > 0 ? `<div class="dedup-why-row">综合评分 ${bestScore} 分</div>` : ''}
-                        ${bestItem?.avg_latency_ms != null ? `<div class="dedup-why-row">实测响应 ${esc(String(bestItem.avg_latency_ms))}ms</div>` : ''}
-                        ${bestReasons.length ? `<div class="dedup-why-row">${bestReasons.map((r) => esc(r)).join(' · ')}</div>` : ''}
-                        <div class="dedup-why-row text-muted">引擎会综合源健康度、实测延迟、近期成功率与封面完整度自动打分，推荐源不可用时自动切换次优源。</div>
+                        <div class="dedup-why-row">${bestReasons.map((r) => esc(r)).join(' · ')}</div>
+                        <div class="dedup-why-row text-muted">抽检反映适配器表现，本书章节以详情为准。</div>
                       </div>
                     </details>
                   ` : ''}
@@ -1572,11 +1175,11 @@ function renderGlobalSearchResults() {
                     <button type="button"
                             class="btn btn-primary btn-sm dedup-best-btn"
                             data-dedup-open-best="${gIdx}"
-                            title="直接打开综合评分第一的源，若该源不可用将自动切换次优源">
+                            title="优先打开排名第一的适配器">
                       <span>打开</span>
                     </button>
                     <span class="dedup-expand-hint">
-                      <span>${g.items.length > 1 ? (expanded ? '收起来源' : `全部 ${g.items.length} 源`) : '查看详情'}</span>
+                      <span>${g.items.length > 1 ? (expanded ? '收起来源' : `展开 ${g.items.length} 条`) : '查看详情'}</span>
                       ${iconHtml(g.items.length > 1 ? 'chevron-down' : 'chevron-right', 'icon-sm')}
                     </span>
                   </div>
@@ -1585,24 +1188,22 @@ function renderGlobalSearchResults() {
               ${expanded ? `
                 <div class="dedup-source-list">
                   ${g.items.map((item, iIdx) => `
-                    <div class="dedup-source-row">
-                      <div class="dedup-source-row-info">
+                    <div class="dedup-source-row is-stacked">
+                      <div class="dedup-source-row-info is-full">
                         <div class="dedup-source-row-name">
-                          ${item.is_recommended ? '<span class="badge badge-green">最优</span>' : ''}
+                          ${item.is_recommended && readable ? '<span class="badge badge-green">推荐</span>' : ''}
                           <span class="text-ellipsis">${esc(item.source_name)}</span>
                           <span class="badge badge-neutral">${esc(item.eco_short)}</span>
-                          ${item.score > 0 ? `<span class="badge badge-accent">${item.score}分</span>` : ''}
-                          ${item.avg_latency_ms != null ? `<span class="text-muted" style="font-size:11px;">${item.avg_latency_ms}ms</span>` : ''}
+                          ${item.score != null ? `<span class="badge badge-accent">${item.score}分</span>` : ''}
                         </div>
-                        ${item.reasons?.length ? `<div class="dedup-source-row-title">${esc(item.reasons.join(' · '))}</div>` : (item.manga?.title && item.manga.title !== g.title ? `
-                          <div class="dedup-source-row-title" title="${esc(item.manga.title)}">${esc(item.manga.title)}</div>
-                        ` : '')}
+                        <div class="dedup-source-row-title">${esc([item.manga.title, item.lang, item.source_id].filter(Boolean).join(' · '))}</div>
+                        <div class="dedup-source-row-title is-wrapped">${esc(item.reasons.join(' · '))}</div>
                       </div>
-                      <div style="display:flex;gap:6px;flex-shrink:0;">
+                      <div class="dedup-source-row-actions">
                         <button type="button"
                                 class="btn btn-ghost btn-sm"
                                 data-dedup-pin-source="${esc(item.source_id)}"
-                                title="将该源设为全局聚合首选置顶源">
+                                title="相同抽检状态下优先使用此适配器">
                           优先用它
                         </button>
                         <button type="button"
@@ -1728,46 +1329,53 @@ function renderSingleSourceBrowse(source) {
     v !== '' && v !== false && (!Array.isArray(v) || v.length > 0),
   ).length;
 
-  return `
+  const renderSourceBrowseHeader = (source, filterCount) => `
     <div class="source-browse-head">
-      <div style="display:flex;align-items:center;gap:10px;min-width:0;">
-        <button type="button" class="btn btn-secondary btn-sm" data-action="leave-source">
-          ${iconHtml('chevron-left', 'icon-sm')}<span>全部源</span>
+      <div class="source-browse-title-group">
+        <button type="button" class="source-back-btn" data-action="leave-source" aria-label="返回全部来源">
+          ${iconHtml('chevron-left', 'icon-sm')}
         </button>
-        <h2 style="margin:0;font-size:20px;" class="text-ellipsis">${esc(source.name)}</h2>
-        <span class="badge badge-neutral">${esc(ecosystemLabel(source.ecosystem))}</span>
+        <div class="source-browse-heading">
+          <h2 class="source-browse-title text-ellipsis">${esc(source.name)}</h2>
+          <span class="source-browse-eco">${esc(ecosystemLabel(source.ecosystem))}</span>
+        </div>
       </div>
-      <div class="page-actions">
+      <div class="source-browse-actions">
         ${viewState.filterSpecs.length || source.supports_filters ? `
-          <button type="button" class="btn btn-secondary btn-sm" data-action="open-filters">
+          <button type="button" class="discover-pill-btn ${filterCount ? 'is-active' : ''}" data-action="open-filters">
             ${iconHtml('sliders', 'icon-sm')}<span>筛选${filterCount ? ` (${filterCount})` : ''}</span>
           </button>
         ` : ''}
       </div>
     </div>
+  `;
 
-    <div class="source-browse-controls">
-      <label class="search-field">
+  return `
+    ${renderSourceBrowseHeader(source, filterCount)}
+
+    <div class="discover-search-shell is-source-search">
+      <label class="discover-search-field" aria-label="在 ${esc(source.name)} 内搜索">
         ${iconHtml('search', 'icon-sm')}
-        <input id="single-source-search" type="search" value="${esc(viewState.browseQuery)}" placeholder="在 ${esc(source.name)} 内搜索…" />
+        <input id="single-source-search" type="search" value="${esc(viewState.browseQuery)}" placeholder="在 ${esc(source.name)} 内搜索…" autocomplete="off" />
       </label>
-      <button type="button" class="btn btn-primary btn-sm" data-action="run-single-search">搜索</button>
+      <button type="button" class="discover-search-submit" data-action="run-single-search">搜索</button>
     </div>
 
     ${viewState.listings.length ? `
-      <div class="chip-row" style="margin-bottom:16px;">
+      <div class="discover-listing-bar" role="tablist" aria-label="源榜单">
         ${viewState.listings.map((l) => `
-          <button type="button" class="chip ${viewState.browseListingId === l.id ? 'active' : ''}" data-listing-id="${esc(l.id)}">
+          <button type="button" class="discover-listing-pill ${viewState.browseListingId === l.id ? 'active' : ''}"
+                  aria-pressed="${viewState.browseListingId === l.id}" data-listing-id="${esc(l.id)}">
             ${esc(l.name)}
           </button>
         `).join('')}
       </div>
     ` : ''}
 
-    ${viewState.browseLoading ? `<div class="empty-state"><div class="spinner"></div><p class="empty-desc" style="margin-top:12px;">正在加载目录…</p></div>` : ''}
+    ${viewState.browseLoading ? `<div class="empty-state discover-empty"><div class="sumi-frog-loader">${milkFrogMark('searching')}</div><p class="empty-desc discover-loading-desc">正在加载目录…</p></div>` : ''}
 
     ${viewState.browseError ? `
-      <div class="diag-card is-error" style="margin-bottom:16px;">
+      <div class="diag-card is-error discover-browse-diag">
         <div class="diag-copy">
           <div class="diag-title">加载失败</div>
           <p class="diag-msg">${esc(viewState.browseError.message || String(viewState.browseError))}</p>
@@ -1780,26 +1388,26 @@ function renderSingleSourceBrowse(source) {
     ` : ''}
 
     ${!viewState.browseLoading && entries.length ? `
-      <div class="book-grid">
+      <div class="discover-cover-grid">
         ${entries.map((m, idx) => {
           const cover = m.cover_url ? api.proxyImageUrl(source.id, m.cover_url) : '';
           return `
-            <article class="book-card" data-open-manga-source="${esc(source.id)}" data-open-manga-idx="${idx}">
+            <article class="discover-cover-card" data-open-manga-source="${esc(source.id)}" data-open-manga-idx="${idx}">
               <div class="book-cover">
                 ${cover ? `<img src="${esc(cover)}" alt="${esc(m.title)}" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.hidden=false;" />` : ''}
                 <div class="book-cover-fallback" ${cover ? 'hidden' : ''}>${esc(m.title)}</div>
               </div>
-              <div class="book-card-title">${esc(m.title)}</div>
+              <div class="discover-cover-title">${esc(m.title)}</div>
             </article>
           `;
         }).join('')}
       </div>
-      <div style="display:flex;justify-content:center;gap:12px;margin-top:24px;">
-        <button type="button" class="btn btn-secondary" data-browse-page="${Math.max(1, viewState.browsePage - 1)}" ${viewState.browsePage <= 1 ? 'disabled' : ''}>上一页</button>
-        <span class="badge badge-neutral" style="padding:8px 14px;">第 ${viewState.browsePage} 页</span>
-        <button type="button" class="btn btn-secondary" data-browse-page="${viewState.browsePage + 1}" ${hasNext ? '' : 'disabled'}>下一页</button>
+      <div class="discover-pager">
+        <button type="button" class="discover-pill-btn" data-browse-page="${Math.max(1, viewState.browsePage - 1)}" ${viewState.browsePage <= 1 ? 'disabled' : ''}>上一页</button>
+        <span class="discover-pager-indicator">第 ${viewState.browsePage} 页</span>
+        <button type="button" class="discover-pill-btn" data-browse-page="${viewState.browsePage + 1}" ${hasNext ? '' : 'disabled'}>下一页</button>
       </div>
-    ` : (!viewState.browseLoading && !viewState.browseError ? `<div class="empty-state"><p class="empty-desc" style="margin:0;">该榜单或关键词下暂无结果。</p></div>` : '')}
+    ` : (!viewState.browseLoading && !viewState.browseError ? `<div class="empty-state discover-empty"><div class="sumi-empty-art">${frogInteractiveArt('searching', { size: 'quiet' })}</div><p class="empty-desc discover-empty-note">该榜单或关键词下暂无结果。</p></div>` : '')}
   `;
 }
 
@@ -1818,49 +1426,73 @@ export async function renderDiscoverView(container, actions, { skipFetch = false
     viewState.ecosystem === 'all' ? true : s.ecosystem === viewState.ecosystem,
   );
 
+  const countOf = (eco) => store.sources.filter((s) => s.ecosystem === eco).length;
   const ecoTabs = [
-    ['all', `全部源 (${store.sources.length})`],
-    ['aidoku_wasm', `Aidoku (.aix)`],
-    ['suwayomi_mihon', `Mihon (Suwayomi)`],
-    ['js_extension', `JS 扩展源`],
-    ['opds_server', `OPDS / Komga`],
+    ['all', '全部', store.sources.length],
+    ['aidoku_wasm', 'Aidoku', countOf('aidoku_wasm')],
+    ['suwayomi_mihon', 'Mihon', countOf('suwayomi_mihon')],
+    ['js_extension', 'JS 源', countOf('js_extension')],
+    ['opds_server', 'OPDS', countOf('opds_server')],
   ];
   const savedSearches = loadSavedSearches();
 
+  const sourceHealthTone = (health) => {
+    switch (health) {
+      case 'healthy': return 'is-ok';
+      case 'challenge_required':
+      case 'auth_required':
+      case 'degraded': return 'is-warn';
+      case 'offline':
+      case 'broken': return 'is-err';
+      default: return 'is-idle';
+    }
+  };
+
+  const ecoShortLabel = (eco) => {
+    switch (eco) {
+      case 'aidoku_wasm': return 'Aidoku';
+      case 'suwayomi_mihon': return 'Mihon';
+      case 'js_extension': return 'JS';
+      case 'opds_server': return 'OPDS';
+      default: return eco || '本地';
+    }
+  };
+
   container.innerHTML = `
-    <section class="discover-view">
-      <header class="page-header">
+    <section class="discover-view sumi-discover">
+      <header class="sumi-heading-row page-header discover-header">
         <div class="page-title-group">
           <h1 class="page-title">探索</h1>
-          <p class="page-subtitle">搜一次，找遍所有地方</p>
         </div>
-        <div class="page-actions">
-          <button type="button" class="btn btn-secondary" data-action="open-network-center" title="网络连接与来源偏好设置">
-            ${iconHtml('server', 'icon-sm')}<span>网络与偏好</span>
+        <div class="sumi-actions discover-header-actions">
+          <button type="button" class="discover-icon-btn" data-action="open-network-center"
+                  title="网络与来源偏好" aria-label="网络与来源偏好">
+            ${iconHtml('sliders', 'icon-sm')}
           </button>
-          <button type="button" class="btn btn-secondary discover-guide-btn" data-action="open-onboarding-guide">
-            ${iconHtml('info', 'icon-sm')}<span>生态接入指南</span>
+          <button type="button" class="discover-icon-btn discover-guide-btn" data-action="open-onboarding-guide"
+                  title="生态接入指南" aria-label="生态接入指南">
+            ${iconHtml('info', 'icon-sm')}
           </button>
-          <button type="button" class="btn btn-primary" data-action="manage-sources">
-            ${iconHtml('plus', 'icon-sm')}<span>添加漫画来源</span>
+          <button type="button" class="discover-add-btn sumi-done" data-action="manage-sources" title="添加漫画来源">
+            ${iconHtml('plus', 'icon-sm')}<span>添加来源</span>
           </button>
         </div>
       </header>
 
       ${activeSource ? renderSingleSourceBrowse(activeSource) : `
-        <div class="discover-search-bar">
-          <label class="search-field" aria-label="搜索全部来源">
+        <div class="discover-search-shell">
+          <label class="discover-search-field" aria-label="搜索全部来源">
             ${iconHtml('search', 'icon-sm')}
             <input id="global-search-input" type="search" value="${esc(viewState.query)}"
-                   placeholder="搜索漫画名或作者…" autocomplete="off" />
+                   placeholder="搜漫画、作者，一次找遍所有来源…" autocomplete="off" />
             ${viewState.query ? `<button type="button" class="search-clear" data-action="clear-global-search" aria-label="清空">${iconHtml('close', 'icon-sm')}</button>` : ''}
           </label>
-          ${viewState.query ? `<button type="button" class="btn btn-secondary" data-action="save-search-query" title="收藏此搜索词以便一键复用">收藏搜索</button>` : ''}
-          <button type="button" class="btn btn-primary" data-action="run-global-search">搜遍全库</button>
+          ${viewState.query ? `<button type="button" class="discover-save-btn" data-action="save-search-query" title="收藏此搜索词以便一键复用" aria-label="收藏搜索">${iconHtml('bookmark', 'icon-sm')}</button>` : ''}
+          <button type="button" class="discover-search-submit" data-action="run-global-search">搜索</button>
         </div>
         ${savedSearches.length ? `
           <div class="saved-searches-row" aria-label="收藏搜索">
-            <span class="text-muted" style="font-size:12px;">收藏搜索：</span>
+            <span class="saved-searches-label">常用</span>
             ${savedSearches.map((sq) => `
               <span class="saved-search-chip" data-run-saved-search="${esc(sq)}">
                 <span>${esc(sq)}</span>
@@ -1870,58 +1502,87 @@ export async function renderDiscoverView(container, actions, { skipFetch = false
           </div>
         ` : ''}
 
-        <div class="chip-row eco-tabs" role="tablist" aria-label="生态筛选">
-          ${ecoTabs.map(([id, label]) => `
-            <button type="button" class="chip eco-tab ${viewState.ecosystem === id ? 'active' : ''}"
-                    aria-pressed="${viewState.ecosystem === id}" data-eco-tab="${id}">
-              ${esc(label)}
-            </button>
-          `).join('')}
+        <div class="eco-tabs-scroll">
+          <div class="eco-tabs" role="tablist" aria-label="生态筛选">
+            ${ecoTabs.map(([id, label, count]) => `
+              <button type="button" class="eco-tab ${viewState.ecosystem === id ? 'active' : ''}"
+                      aria-pressed="${viewState.ecosystem === id}" data-eco-tab="${id}">
+                <span>${esc(label)}</span>
+                ${count > 0 || id === 'all' ? `<span class="eco-tab-count">${count}</span>` : ''}
+              </button>
+            `).join('')}
+          </div>
         </div>
 
         ${viewState.query && (viewState.searching || viewState.searchReport)
           ? renderGlobalSearchResults()
-          : (filteredSources.length === 0 ? `
-            <div class="empty-state">
-              <div class="empty-icon">${iconHtml('compass', 'icon-lg')}</div>
-              <h2 class="empty-title">暂无已接入的漫画源</h2>
-              <p class="empty-desc">点击右上角「添加漫画来源」，可订阅 Aidoku 社区仓库、连接你的 Suwayomi 服务器获取全部 Mihon 扩展，或直接粘贴导入 JS 扩展源脚本。</p>
+          : (filteredSources.length === 0 ? (store.sources.length === 0 ? `
+            <div class="empty-state discover-empty">
+              <div class="sumi-empty-art">${frogInteractiveArt('searching', { size: 'quiet' })}</div>
+              <h2 class="empty-title">还没有添加漫画来源</h2>
+              <p class="empty-desc">可以先一键添加公开试读漫画马上翻看，也可以按需要接入 Aidoku、JS、Mihon 或自建书库。</p>
+              <div class="empty-actions">
+                <button type="button" class="btn btn-primary" data-action="quick-add-sample">
+                  ${iconHtml('sparkles', 'icon-sm')}<span>一键添加试读漫画</span>
+                </button>
+                <button type="button" class="btn btn-secondary" data-action="manage-sources">
+                  ${iconHtml('plus', 'icon-sm')}<span>添加漫画来源</span>
+                </button>
+              </div>
+              <button type="button" class="btn btn-ghost btn-sm discover-empty-guide" data-action="open-onboarding-guide">
+                <span>查看接入指南</span>
+              </button>
+            </div>
+          ` : `
+            <div class="empty-state discover-empty">
+              <div class="sumi-empty-art">${frogInteractiveArt('searching', { size: 'quiet' })}</div>
+              <h2 class="empty-title">该分类下还没有来源</h2>
+              <p class="empty-desc">点下方即可前往对应分类添加漫画来源，或切回「全部」浏览已有来源。</p>
               <div class="empty-actions">
                 <button type="button" class="btn btn-primary" data-action="manage-sources">
-                  ${iconHtml('plus', 'icon-sm')}<span>配置漫画源生态</span>
+                  ${iconHtml('plus', 'icon-sm')}<span>添加漫画来源</span>
+                </button>
+                <button type="button" class="btn btn-secondary" data-eco-tab="all">
+                  <span>查看全部来源</span>
                 </button>
               </div>
             </div>
-          ` : `
-            <div class="source-grid">
+          `) : `
+            <div class="discover-section-bar">
+              <h2 class="discover-section-title">已接入来源</h2>
+              <span class="discover-section-meta">${filteredSources.filter((s) => s.enabled !== false).length} / ${filteredSources.length} 已启用</span>
+            </div>
+            <div class="source-list" role="list">
               ${filteredSources.map((s) => {
                 const hb = healthBadge(s.health);
+                const enabled = s.enabled !== false;
+                const tone = sourceHealthTone(s.health);
+                const metaParts = [ecoShortLabel(s.ecosystem), s.lang || 'multi', `v${s.version || '1.0'}`];
                 return `
-                  <article class="source-card">
-                    <div class="source-card-top">
+                  <article class="source-row ${enabled ? '' : 'is-disabled'}" role="listitem">
+                    <button type="button" class="source-row-main" data-enter-source="${esc(s.id)}" ${enabled ? '' : 'disabled'}>
                       <div class="source-icon">
-                        ${s.icon_url ? `<img src="${esc(api.proxyImageUrl(s.id, s.icon_url))}" alt="" onerror="this.remove();" />` : esc((s.name || '?').slice(0, 1))}
+                        ${s.icon_url ? `<img src="${esc(api.proxyImageUrl(s.id, s.icon_url))}" alt="" onerror="this.remove();" />` : `<span>${esc((s.name || '?').slice(0, 1))}</span>`}
+                        <span class="source-health-dot ${tone}" title="${esc(hb.text)}" aria-label="${esc(hb.text)}"></span>
                       </div>
                       <div class="source-info">
-                        <div class="source-name">${esc(s.name)}</div>
-                        <div class="source-sub">
-                          <span class="badge badge-neutral">${esc(ecosystemLabel(s.ecosystem))}</span>
-                          <span>${esc(s.lang || 'multi')}</span>
-                          <span>v${esc(s.version || '1.0')}</span>
-                          <span class="badge ${hb.cls}">${esc(hb.text)}</span>
+                        <div class="source-name-line">
+                          <span class="source-name">${esc(s.name)}</span>
+                          ${tone === 'is-warn' || tone === 'is-err' ? `<span class="source-status-pill ${tone}">${esc(hb.text)}</span>` : ''}
                         </div>
+                        <div class="source-meta-line">${esc(metaParts.join(' · '))}</div>
+                        ${s.last_error ? `<div class="source-error-line">${esc(s.last_error)}</div>` : ''}
                       </div>
-                      <label class="switch" title="启用/禁用该源">
-                        <input type="checkbox" data-toggle-source="${esc(s.id)}" ${s.enabled !== false ? 'checked' : ''} />
+                      <span class="source-chevron" aria-hidden="true">${iconHtml('chevron-right', 'icon-sm')}</span>
+                    </button>
+                    <div class="source-row-controls">
+                      <label class="switch source-switch" title="启用/禁用该源">
+                        <input type="checkbox" data-toggle-source="${esc(s.id)}" ${enabled ? 'checked' : ''} />
                         <span class="switch-track"></span>
                       </label>
-                    </div>
-                    ${s.last_error ? `<div class="field-hint" style="color:var(--amber);">${esc(s.last_error)}</div>` : ''}
-                    <div class="source-card-actions">
-                      <button type="button" class="btn btn-primary btn-sm" data-enter-source="${esc(s.id)}" ${s.enabled === false ? 'disabled' : ''}>
-                        <span>浏览目录</span>
+                      <button type="button" class="source-remove-btn" data-remove-source="${esc(s.id)}" title="移除漫画源" aria-label="移除 ${esc(s.name)}">
+                        ${iconHtml('trash', 'icon-sm')}
                       </button>
-                      <button type="button" class="btn btn-ghost btn-sm" data-remove-source="${esc(s.id)}">移除</button>
                     </div>
                   </article>
                 `;
@@ -1957,11 +1618,8 @@ export async function renderDiscoverView(container, actions, { skipFetch = false
       const report = await api.globalSearch({ generation: gen, query: q, source_ids: targetIds }, { silent: true });
       if (gen !== viewState.generation) return; // 丢弃过期代际响应
       if (onlySourceIds && viewState.searchReport?.results && report?.results) {
-        const updatedMap = new Map(report.results.map((r) => [r.source_id, r]));
-        viewState.searchReport = {
-          ...viewState.searchReport,
-          results: viewState.searchReport.results.map((r) => updatedMap.get(r.source_id) || r),
-        };
+        viewState.expandedDedupKeys.clear();
+        viewState.searchReport = mergeRetry(viewState.searchReport, report);
       } else {
         viewState.searchReport = report;
       }
@@ -2093,7 +1751,7 @@ export async function renderDiscoverView(container, actions, { skipFetch = false
       const sid = pinSrcBtn.getAttribute('data-dedup-pin-source');
       const pinVal = Number(pinSrcBtn.getAttribute('data-pin-val') || '30') || 30;
       await quickPinSourcePriority(sid, pinVal);
-      showToast(pinVal > 0 ? '已设为聚合首选源，下次搜索自动优先推荐' : '已降低该源的推荐权重', 'success', 1800);
+      showToast(pinVal > 0 ? '已设为首选，下次搜索在相同抽检状态下优先' : '已降低该源的推荐权重', 'success', 1800);
       return;
     }
 
@@ -2108,11 +1766,13 @@ export async function renderDiscoverView(container, actions, { skipFetch = false
         openOnlineMangaModal(item.source_id, item.manga, actions, {
           primaryMeta: item,
           backupCandidates: backups,
+          autoFailover: false,
         });
       }
       return;
     }
 
+    if (e.target.closest('.dedup-why-details')) return;
     const dedupToggle = e.target.closest('[data-dedup-toggle]');
     if (dedupToggle) {
       const gIdx = Number(dedupToggle.getAttribute('data-dedup-toggle'));
@@ -2244,8 +1904,24 @@ export async function renderDiscoverView(container, actions, { skipFetch = false
     }
     if (act === 'open-onboarding-guide') {
       openOnboardingGuideModal(() => renderDiscoverView(container, actions, { skipFetch: true }));
+    } else if (act === 'quick-add-sample') {
+      actBtn.disabled = true;
+      try {
+        const name = await installPublicComic('peppercarrot', api);
+        await refreshSourcesData();
+        viewState.ecosystem = 'all';
+        haptic('medium');
+        showToast(`已添加试读漫画 ${name}，点进去就能马上看`, 'success');
+        renderDiscoverView(container, actions, { skipFetch: true });
+      } catch (err) {
+        actBtn.disabled = false;
+        showToast(err?.message || '添加试读漫画失败，请打开添加来源重试', 'error');
+      }
     } else if (act === 'manage-sources') {
-      openManageSourcesDrawer(() => renderDiscoverView(container, actions, { skipFetch: true }));
+      openManageSourcesDrawer(
+        () => renderDiscoverView(container, actions, { skipFetch: true }),
+        { initialTab: ecosystemToManagerTab(viewState.ecosystem) },
+      );
     } else if (act === 'run-global-search') {
       executeGlobalSearch(container.querySelector('#global-search-input')?.value || '');
     } else if (act === 'clear-global-search') {
@@ -2274,4 +1950,8 @@ export async function renderDiscoverView(container, actions, { skipFetch = false
       );
     }
   };
+
+  try {
+    bindFrogInteractions(container, { onHaptic: (style) => haptic(style) });
+  } catch { /* ignore */ }
 }

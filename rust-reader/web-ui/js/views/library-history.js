@@ -8,12 +8,17 @@
 
 import { api } from '../api.js';
 import { iconHtml } from '../icons.js';
+import { frogInteractiveArt } from '../mugi.js';
 import {
   store,
   esc,
   bookProgressPercent,
   formatRelativeTime,
 } from '../state.js';
+import {
+  onlineWorkToShelfBook,
+  isOnlineShelfBook,
+} from './online-shelf.js';
 
 const VAULT_IDS_STORAGE_KEY = 'yejian_vault_ids_v1';
 const DAY_MS = 86_400_000;
@@ -64,28 +69,37 @@ function parseTimestampMs(value) {
  * 确保书库数据已加载（当用户直接进入追更页切换阅读历史时兜底拉取）
  */
 export async function ensureHistoryBooksLoaded() {
-  if (Array.isArray(store.books) && store.books.length > 0) {
-    return store.books;
+  const tasks = [];
+  const hasLocal = (Array.isArray(store.books) && store.books.length > 0)
+    || (Array.isArray(store.library) && store.library.length > 0);
+  if (!hasLocal) {
+    tasks.push(
+      api.getLibrary({ sort: 'recent' }, { silent: true })
+        .then((res) => { if (Array.isArray(res?.books)) store.books = res.books; })
+        .catch(() => {}),
+    );
   }
-  if (Array.isArray(store.library) && store.library.length > 0) {
-    return store.library;
+  if (typeof api.listOnlineWorks === 'function') {
+    tasks.push(
+      api.listOnlineWorks({ history: true }, { silent: true })
+        .then((res) => { if (Array.isArray(res?.works)) store.onlineHistory = res.works; })
+        .catch(() => {}),
+    );
   }
-  try {
-    const res = await api.getLibrary({ sort: 'recent' }, { silent: true });
-    if (Array.isArray(res?.books)) {
-      store.books = res.books;
-    }
-  } catch {
-    // 容错：网络异常时保持现有缓存
-  }
+  if (tasks.length) await Promise.allSettled(tasks);
   return Array.isArray(store.books) ? store.books : [];
 }
 
 function getSourceBooks(booksInput) {
-  if (Array.isArray(booksInput)) return booksInput;
-  if (Array.isArray(store.books) && store.books.length > 0) return store.books;
-  if (Array.isArray(store.library)) return store.library;
-  return [];
+  let local = [];
+  if (Array.isArray(booksInput)) local = booksInput;
+  else if (Array.isArray(store.books) && store.books.length > 0) local = store.books;
+  else if (Array.isArray(store.library)) local = store.library;
+
+  const onlineList = (Array.isArray(store.onlineHistory) ? store.onlineHistory : [])
+    .map((w) => onlineWorkToShelfBook(w, api))
+    .filter(Boolean);
+  return onlineList.length ? [...local, ...onlineList] : local;
 }
 
 function hasReadingActivity(book) {
@@ -161,6 +175,22 @@ function formatProgressMeta(book, lastReadMs) {
   const pct = bookProgressPercent(book);
   const parts = [];
 
+  if (isOnlineShelfBook(book)) {
+    if (book.last_chapter_title) parts.push(book.last_chapter_title);
+    if (total > 1) {
+      const pageNum = Math.min(total, Math.max(1, curIdx + 1));
+      parts.push(`第 ${pageNum}/${total} 页`);
+    } else if (curIdx > 0) {
+      parts.push(`第 ${curIdx + 1} 页`);
+    }
+    if (book.source_name) parts.push(book.source_name);
+    if (lastReadMs > 0) {
+      const rel = formatRelativeTime(lastReadMs);
+      if (rel) parts.push(rel);
+    }
+    return parts.join(' · ') || '在线阅读';
+  }
+
   if (book.completed || pct >= 100) {
     parts.push('已读完');
   } else if (total > 0) {
@@ -185,37 +215,46 @@ function renderHistoryRow(entry) {
   const { book, lastReadMs } = entry;
   const bookId = String(book.id || '');
   const title = book.title || '未命名作品';
-  const cover = book.cover_url
-    ? api.coverUrl(book.id, book.cover_url)
-    : (book.id ? api.coverUrl(book.id) : '');
-  const pct = bookProgressPercent(book);
+  const online = isOnlineShelfBook(book);
+  const cover = online
+    ? (book.cover_url || '')
+    : (book.cover_url ? api.coverUrl(book.id, book.cover_url) : (book.id ? api.coverUrl(book.id) : ''));
+  const pct = online ? (Number(book.progress_percent) || 0) : bookProgressPercent(book);
   const metaText = formatProgressMeta(book, lastReadMs);
+  const clampedPct = Math.max(0, Math.min(100, pct));
+  const isDone = Boolean(book.completed) || clampedPct >= 100;
+  const openAttrs = online
+    ? `data-open-remote-source="${esc(book.source_id || '')}" data-open-remote-key="${esc(book.manga_key || '')}" data-open-remote-title="${esc(title)}"`
+    : `data-open-book="${esc(bookId)}"`;
 
   return `
-    <article class="history-row" role="listitem" data-history-book="${esc(bookId)}">
-      <div class="history-cover" data-open-book="${esc(bookId)}" role="button" tabindex="0" aria-label="查看 ${esc(title)} 详情">
+    <article class="history-row ${isDone ? 'is-done' : ''}" role="listitem" data-history-book="${esc(bookId)}">
+      <div class="history-cover" ${openAttrs} role="button" tabindex="0" aria-label="查看 ${esc(title)} 详情">
         <div class="book-cover">
           ${cover ? `<img src="${esc(cover)}" alt="${esc(title)}" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.hidden=false;" />` : ''}
           <div class="book-cover-fallback" ${cover ? 'hidden' : ''}>${esc(title)}</div>
         </div>
       </div>
-      <div class="history-info" data-open-book="${esc(bookId)}">
-        <div class="history-title">${esc(title)}</div>
+      <div class="history-info" ${openAttrs} role="button" tabindex="0">
+        <div class="history-title-row">
+          <span class="history-title">${esc(title)}</span>
+          ${online ? '<span class="badge badge-neutral history-online-badge">在线</span>' : ''}
+        </div>
         <div class="history-meta">${esc(metaText)}</div>
         <div class="history-progress-wrap" aria-hidden="true">
           <div class="history-progress-track">
-            <div class="history-progress-fill" style="width:${Math.max(0, Math.min(100, pct))}%"></div>
+            <div class="history-progress-fill ${isDone ? 'is-done' : ''}" style="width:${clampedPct}%"></div>
           </div>
         </div>
       </div>
       <div class="history-actions">
         <button type="button"
-                class="btn btn-primary btn-sm history-resume-btn"
-                data-action="history-resume"
+                class="history-resume-btn"
+                data-action="${online ? 'history-resume-online' : 'history-resume'}"
                 data-book-id="${esc(bookId)}"
+                ${online ? `data-work-key="${esc(book.work_key || '')}"` : ''}
                 aria-label="继续阅读 ${esc(title)}">
-          ${iconHtml('book-open', 'icon-sm')}
-          <span>继续阅读</span>
+          <span>续读</span>
         </button>
       </div>
     </article>
@@ -231,7 +270,7 @@ export function renderReadingHistoryHtml(booksInput) {
   if (groups.length === 0) {
     return `
       <div class="empty-state history-empty-state">
-        <div class="empty-icon">${iconHtml('book-open', 'icon-lg')}</div>
+        <div class="sumi-empty-art">${frogInteractiveArt('welcoming', { size: 'quiet' })}</div>
         <h2 class="empty-title">暂无阅读历史</h2>
         <p class="empty-desc">在书库中打开并阅读漫画后，你的阅读进度会按时间段自动整理在这里，方便随时接续上次的页面。</p>
         <div class="empty-actions">
