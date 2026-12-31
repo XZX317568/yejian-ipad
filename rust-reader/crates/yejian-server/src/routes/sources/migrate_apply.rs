@@ -107,8 +107,12 @@ fn first_pages(
          LEFT JOIN online_works w ON w.work_key=s.work_key AND w.last_chapter_key=s.chapter_key
          LEFT JOIN chapter_anchors a ON a.work_key=s.work_key AND a.chapter_key=s.chapter_key
              AND a.page=s.current_page AND a.page_count=s.page_count
+         LEFT JOIN chapter_positions p ON p.work_key=s.work_key AND p.chapter_key=s.chapter_key
+             AND p.page=s.current_page AND p.page_count=s.page_count AND p.state_updated_at=s.updated_at
          WHERE s.work_key=?1 AND s.current_page=0 AND s.completed=0 AND s.explicitly_unread=0
-           AND ((w.last_page=0 AND w.last_page_fraction>0) OR length(trim(a.visual_anchor))>0)",
+           AND (p.page_fraction>0 OR
+             (p.page_fraction IS NULL AND w.last_page=s.current_page AND w.last_page_count=s.page_count AND w.last_page_fraction>0)
+             OR length(trim(a.visual_anchor))>0)",
     )?;
     let keys = stmt
         .query_map([work], |row| row.get::<_, String>(0))?

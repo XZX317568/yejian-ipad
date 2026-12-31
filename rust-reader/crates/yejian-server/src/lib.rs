@@ -12,6 +12,7 @@ mod migration;
 mod offline;
 pub mod online_shelf;
 mod page_anchors;
+mod chapter_positions;
 mod portable;
 mod vault;
 pub mod prefs;

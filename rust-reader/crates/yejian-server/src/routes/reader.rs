@@ -387,7 +387,7 @@ pub async fn handle_save_progress(
         ) {
             if let Some(link) = links.into_iter().find(|l| l.book_id == book_id) {
                 let work_key = format!("{}::{}", link.metadata.source_id, link.metadata.manga_id);
-                let _ = state.extra_db.upsert_chapter_read_state(&ChapterReadState {
+                let _ = state.extra_db.upsert_chapter_position(&ChapterReadState {
                     work_key,
                     chapter_key: link.metadata.chapter_id,
                     current_page: book.current_page,
@@ -395,7 +395,7 @@ pub async fn handle_save_progress(
                     completed: extra.completed,
                     explicitly_unread: extra.explicitly_unread,
                     updated_at: now_millis(),
-                });
+                }, book.page_fraction);
             }
         }
     }

@@ -413,3 +413,22 @@ fn rechecks_first_page_after_preview_and_ignores_stale_anchors() {
     assert!(!applied.complete && !applied.old_follow_removed);
     assert!(db.get_followed_work(FROM).unwrap().is_some());
 }
+
+#[test]
+fn non_recent_first_page_fraction_still_requires_confirmation_without_an_anchor() {
+    let (_dir, db) = fixture();
+    first_chapter(&db, 0.375, None);
+    db.record_online_progress(serde_json::from_value(json!({
+        "source_id":"js:a","manga_key":"one","chapter_key":"a2",
+        "page":2,"page_count":6,"page_fraction":0.625,"completed":false
+    })).unwrap()).unwrap();
+    let old = [at_start(1), MigrationChapterInput { current_page:2, completed:false, ..chapter(2) }];
+    let new = [target(1), target(2)];
+    let before = preview(&db, &request(), &old, &new).unwrap();
+    assert_eq!(before.items[0].preserve_read_state, "in_progress");
+    let result = apply(&db, &request(), &old, &new).unwrap();
+    assert_eq!(result.preview, before);
+    assert!(!result.complete && !result.old_follow_removed);
+    assert_eq!(db.chapters_with_anchors(FROM).unwrap()["a1"]["page_fraction"], 0.375);
+    assert!(db.list_chapter_read_states(TO).unwrap().is_empty());
+}

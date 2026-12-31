@@ -3,6 +3,7 @@
 import { withChapterAliases as withAliases, localEditions, offlineChapters, chapterCaption } from './folio-offline.js';
 import { linkedReaderOptions } from './folio-links.js';
 import { groupRows } from './reading-group.js';
+import { savedChapterPosition } from './reader-failover.js';
 import { sse } from '../sse.js';
 
 export async function openDownloaded({ api, hidden, owner, item, actions, signal }) {
@@ -34,10 +35,8 @@ export async function openDownloaded({ api, hidden, owner, item, actions, signal
     (saved && (saved.work_key !== workKey || saved.chapter_key !== key))) {
     throw Error('无法核对这话的阅读位置，未更改进度。');
   }
-  const last = work?.last_chapter_key === key ? work : null;
-  const resume = !saved?.explicitly_unread && !saved?.completed;
-  const page = resume ? saved?.current_page ?? last?.last_page ?? 0 : 0;
-  const count = resume ? saved?.page_count || last?.last_page_count || 0 : 0;
+  const position = savedChapterPosition(state, source, manga, key, true);
+  const { page, count } = position;
   // The reader validates the current binding and page manifest again just
   // before mounting. Never pass cached image URLs across the hand-off.
   if (page >= ch.pageCount || count > ch.pageCount) {
@@ -53,8 +52,8 @@ export async function openDownloaded({ api, hidden, owner, item, actions, signal
     sourceId:source,mangaKey:manga,workId:workKey,title:edition.title,author:work?.author || owner.author,
     chapterKey:key, chapterTitle:ch.title, chapterNumber:ch.chapter_number,
     chapterVolume:ch.volume_number, chapters, chapterIndex:index,knownChapterKeys:[],
-    startPage:page,expectedPageCount:count,visualAnchor:resume ? saved?.visual_anchor : null,
-    pageFraction:resume && page === last?.last_page ? last.last_page_fraction || 0 : 0,
+    startPage:page,expectedPageCount:count,visualAnchor:position.visualAnchor ?? null,
+    pageFraction:position.fraction,
     viewerHint:edition.viewer || '',
   });
 }

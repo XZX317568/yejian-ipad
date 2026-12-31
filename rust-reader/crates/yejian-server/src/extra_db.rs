@@ -322,6 +322,7 @@ impl ExtraDb {
 
         crate::online_shelf::init_online_works_schema(&conn)?;
         crate::editions::init(&conn)?;
+        crate::chapter_positions::init(&conn)?;
 
         // Any download that was mid-flight when the process previously exited returns to queued.
         let _ = conn.execute(
@@ -896,6 +897,10 @@ impl ExtraDb {
 
     pub fn upsert_chapter_read_state(&self, st: &ChapterReadState) -> Result<()> {
         let conn = self.lock()?;
+        Self::write_chapter_state(&conn, st)
+    }
+
+    pub(crate) fn write_chapter_state(conn: &Connection, st: &ChapterReadState) -> Result<()> {
         conn.execute(
             "INSERT INTO chapter_read_states(
                  work_key, chapter_key, current_page, page_count, completed, explicitly_unread, updated_at

@@ -576,11 +576,18 @@ impl ExtraDb {
         if source_id.is_empty() || manga_key.is_empty() || chapter_key.is_empty() {
             bail!("source_id, manga_key and chapter_key must not be empty");
         }
+        if !input.page_fraction.is_finite() {
+            bail!("invalid page fraction");
+        }
         let work_key = make_work_key(&source_id, &manga_key);
         let now = now_millis();
 
         let mut guard = self.lock_conn()?;
         let conn = guard.transaction()?;
+        let existing = read_online_work_conn(&conn, &work_key)?;
+        if existing.as_ref().is_some_and(|w| w.source_id != source_id || w.manga_key != manga_key) {
+            bail!("mismatched progress identity");
+        }
         let prev_ch: Option<ChapterReadState> = conn
             .query_row(
                 "SELECT work_key, chapter_key, current_page, page_count, completed, explicitly_unread, updated_at
@@ -605,7 +612,10 @@ impl ExtraDb {
         } else {
             prev_ch.as_ref().map(|c| c.page_count).unwrap_or(0)
         };
-        let clamped_page = if page_count > 0 {
+        let explicitly_unread = input.explicitly_unread.unwrap_or(false);
+        let clamped_page = if explicitly_unread {
+            0
+        } else if page_count > 0 {
             input.page.min(page_count.saturating_sub(1))
         } else {
             input.page
@@ -613,7 +623,6 @@ impl ExtraDb {
 
         // Strict E04 rule: half-read pages NEVER mark a chapter completed.
         // Only explicit `completed: true` or reaching the genuine last page does.
-        let explicitly_unread = input.explicitly_unread.unwrap_or(false);
         let completed = if explicitly_unread {
             false
         } else {
@@ -630,6 +639,12 @@ impl ExtraDb {
             completed,
             explicitly_unread,
             updated_at: now,
+        };
+        // A clamped page cannot carry the offset/descriptor of the requested page.
+        let page_fraction = if explicitly_unread || clamped_page != input.page {
+            0.0
+        } else {
+            input.page_fraction.clamp(0.0, 1.0)
         };
 
         conn.execute(
@@ -653,7 +668,6 @@ impl ExtraDb {
             ],
         )?;
 
-        let existing = read_online_work_conn(&conn, &work_key)?;
         let prev_known = read_followed_known_keys_conn(&conn, &work_key)?;
         let (total_chapters, unread_count) = progress_counts::counts(
             &conn, &work_key, existing.as_ref(), &prev_known,
@@ -720,7 +734,7 @@ impl ExtraDb {
                 .or_else(|| existing.as_ref().and_then(|e| e.last_chapter_number)),
             last_page: clamped_page,
             last_page_count: page_count,
-            last_page_fraction: input.page_fraction.clamp(0.0, 1.0),
+            last_page_fraction: page_fraction,
             last_read_at: Some(now),
             added_at: existing.as_ref().map(|e| e.added_at).unwrap_or(0),
             updated_at: now,
@@ -733,7 +747,9 @@ impl ExtraDb {
             params![work_key, unread_count as i64],
         )?;
 
-        crate::page_anchors::write(&conn, &ch_state, input.visual_anchor.as_deref())?;
+        let descriptor = if clamped_page == input.page { input.visual_anchor.as_deref() } else { None };
+        crate::page_anchors::write(&conn, &ch_state, descriptor)?;
+        crate::chapter_positions::write(&conn, &ch_state, page_fraction)?;
         conn.commit()?;
         Ok((rec, ch_state))
     }

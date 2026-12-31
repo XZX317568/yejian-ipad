@@ -52,6 +52,8 @@ test('异组进度更新时仍续读本组最近半读；明确标未读则不�
   assert.deepEqual([a.chapterKey,a.startPage,a.pageFraction,a.visualAnchor],['20',1,0,'night']);
   state.work.last_chapter_key='20';
   state.work.last_page=1;
+  assert.equal(local(state).pageFraction,0); // Same page but different known count is not a position match.
+  state.work.last_page_count=3;
   assert.equal(local(state).pageFraction,0.75);
   state.chapters['10']=entry('10',{completed:true});
   state.chapters['30'].completed=true;

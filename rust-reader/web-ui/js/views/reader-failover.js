@@ -104,6 +104,16 @@ export async function chapterPosition(api, source, manga, chapter, signal, { off
   return savedChapterPosition(state, source, manga, chapter, offlineOnly);
 }
 
+// Identity is checked by the caller. A chapter's own zero must win over the
+// recent-work hint; unknown old fractions may use only the same page/count.
+export function savedChapterFraction(row, last, page, count) {
+  const valid = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
+  if (row?.page_fraction != null) return valid(row.page_fraction) ? row.page_fraction : 0;
+  if (!last || last.last_page !== page ||
+      (count > 0 && last.last_page_count > 0 && last.last_page_count !== count)) return 0;
+  return valid(last.last_page_fraction) ? last.last_page_fraction : 0;
+}
+
 export function savedChapterPosition(state, source, manga, chapter, offlineOnly = false) {
   const first = { page: 0, count: 0, fraction: 0 };
   const key = source.trim() + '::' + manga.trim();
@@ -128,7 +138,7 @@ export function savedChapterPosition(state, source, manga, chapter, offlineOnly 
   if (offlineOnly && (!Number.isSafeInteger(page) || page < 0 || !Number.isSafeInteger(count) || count < 0)) {
     throw new Error('离线章节进度异常，已保留原位置');
   }
-  const fraction = last?.last_page === page ? Number(last.last_page_fraction) || 0 : 0;
+  const fraction = savedChapterFraction(row, last, page, count);
   return { page, count, fraction, visualAnchor: row?.visual_anchor };
 }
 

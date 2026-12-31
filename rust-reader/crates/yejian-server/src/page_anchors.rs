@@ -40,10 +40,14 @@ impl ExtraDb {
     pub(crate) fn chapters_with_anchors(&self, work_key: &str) -> Result<Value> {
         let conn = self.lock_conn()?;
         let mut stmt=conn.prepare(
-            "SELECT s.chapter_key,s.current_page,s.page_count,s.completed,s.explicitly_unread,s.updated_at,a.visual_anchor
+            "SELECT s.chapter_key,s.current_page,s.page_count,s.completed,s.explicitly_unread,s.updated_at,a.visual_anchor,p.page_fraction
             FROM chapter_read_states s LEFT JOIN chapter_anchors a
               ON a.work_key=s.work_key AND a.chapter_key=s.chapter_key
                 AND a.page=s.current_page AND a.page_count=s.page_count AND s.explicitly_unread=0
+            LEFT JOIN chapter_positions p
+              ON p.work_key=s.work_key AND p.chapter_key=s.chapter_key
+                AND p.page=s.current_page AND p.page_count=s.page_count
+                AND p.state_updated_at=s.updated_at AND s.explicitly_unread=0
             WHERE s.work_key=?1")?;
         let mut rows = stmt.query([work_key])?;
         let mut result = json!({});
@@ -55,6 +59,9 @@ impl ExtraDb {
                 "updated_at":row.get::<_,i64>(5)?});
             if let Some(anchor) = row.get::<_, Option<String>>(6)? {
                 state["visual_anchor"] = json!(anchor);
+            }
+            if let Some(fraction) = row.get::<_, Option<f64>>(7)? {
+                state["page_fraction"] = json!(fraction);
             }
             result[&key] = state;
         }

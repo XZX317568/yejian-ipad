@@ -11,6 +11,7 @@ import { linkedReaderOptions, rememberEditions } from './folio-links.js';
 import { bindCatalog, editionPicker, mountDetailStyle, workHtml } from './folio-discover-detail.js';
 import { createCatalog, createChapterQueue, taskIndex } from './folio-chapter-catalog.js';
 import { catalogTasks, watchCatalog } from './folio-downloaded.js';
+import { savedChapterPosition } from './reader-failover.js';
 import { getVaultBookIds } from './library-vault.js';
 import { api } from '../api.js';
 import { buildDedupGroups, canTransfer, mergeRetry } from './discover-aggregation.js';
@@ -359,13 +360,11 @@ export function openOnlineMangaModal(
               if (!current()) return;
             }
             const st = chapterStates[ch.key];
-            const autoPage = (st && !st.completed && !st.explicitly_unread)
-              ? Math.max(0, Number(st.current_page) || 0)
-              : 0;
+            const position = savedChapterPosition({ ...workState, work: savedWork, chapters: chapterStates },
+              curSourceId, mangaKey, ch.key);
+            const autoPage = position.page;
             const startPage = explicitPage !== null ? explicitPage : autoPage;
-            const pageFraction = savedWork?.last_chapter_key === ch.key && startPage === (savedWork?.last_page ?? -1)
-              ? (Number(savedWork?.last_page_fraction) || 0)
-              : 0;
+            const pageFraction = startPage === position.page ? position.fraction : 0;
             const route = groupRows(chapters, catalog?.group);
             const routeIdx = route.indexOf(ch);
             if (routeIdx < 0 && !remote) return;

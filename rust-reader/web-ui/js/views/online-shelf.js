@@ -9,6 +9,7 @@ import { api } from '../api.js';
 import { linkedReaderOptions } from './folio-links.js';
 import { offlineChapters, localEditions } from './folio-offline.js';
 import { groupRows, groupWork } from './reading-group.js';
+import { savedChapterFraction } from './reader-failover.js';
 import { getVaultBookIds } from './library-vault.js';
 import { iconHtml } from '../icons.js';
 import { store, openModal, showToast, esc } from '../state.js';
@@ -114,7 +115,8 @@ export function resolveOnlineResumeTarget(chapters, work, chapterStates = {}) {
             index: nextIdx,
             chapter: nextCh,
             startPage: nextPage,
-            pageFraction: 0,
+            pageFraction: nextSt && !nextSt.completed && !nextSt.explicitly_unread
+              ? savedChapterFraction(nextSt, null, nextPage, nextSt.page_count || 0) : 0,
             mode: 'next',
           };
         }
@@ -127,7 +129,8 @@ export function resolveOnlineResumeTarget(chapters, work, chapterStates = {}) {
         };
       }
       const savedPage = st?.explicitly_unread ? 0 : Math.max(0, Number(st?.current_page ?? work?.last_page) || 0);
-      const savedFrac = st?.explicitly_unread ? 0 : Number(work?.last_page_fraction) || 0;
+      const savedFrac = st?.explicitly_unread ? 0
+        : savedChapterFraction(st, work, savedPage, st?.page_count || work?.last_page_count || 0);
       return {
         index: idx,
         chapter: chapters[idx],
