@@ -155,3 +155,23 @@
 - [实站对照](../../reports/mooring-comparison.md#L11)：Comic Action 同书，Aidoku ja.comicaction v2 旧版在 1/12 页时中断，重开原话和排队项均报缺 URL。恢复逻辑按原作品重新取得唯一章节键；该扩展和 Mihon ja.comicaction 1.6.3（106003，经 Suwayomi v2.4.2373）分别接续至 12/12、16/16，另一条手动暂停项仍暂停。停用测试来源或停止隔离测试服务器后，重开书架能从上篇第 2 页继续读到下篇末页。仅同站、桌面 Rust + Chrome，不计双端或竞品实测。
 - [可计数的协议夹具](../../reports/mooring-flow.log#L7)重取损坏、地址变化和缺失页；[合成 .aix](../../reports/mooring-native.log#L6)更换临时引用后仍复用原输入不变的完整页。不能用实站文件时间推断逐页取图次数。通用冷取页表 502 不在队列修复范围。
 - [独立反例与复判](../../reports/mooring-independent.md#L11)：首次响应缺 PNG 像素数据仍被签收、缩表后仍报上次进度，两项均复现后修复。最终版[反例断源实读](../../reports/mooring-probe-fixed.log#L9)六页正确；[四份实站归档本机回放](../../reports/mooring-captured.log#L6)共 56 页通过新增解码检查，未重跑整套实站。尚缺真机内存、耗时和系统回收场景。
+
+### 2027-01-01 · 常用书架 → 精确续读 · 分版本独立证据归档
+
+- 主验收仍为「常用书架 · 明确记住组合筛选」，不是把测试隔离当产品阶段。[正式报告](../../reports/sequence-independent.md#L5)与[六维看板](14-product-gaps.md)区分本次新观测、前轮原始证据和写手数据；本单没有改生产源码或测试。
+- 早期常用候选：首次独立 `independent-shelf-audit/REPORT.md:7–17,64–93,101–127` 证明五作品混合架冷启重选2→0，真实Rust与浏览器进程同源重开、正确第3页续读；无桥换地址不恢复，换端口依赖模拟窄桥。初判exit2，P2-LATE-01原控件迟到未更新、P2-FONT-02大字说明仍15px，K1原生缺口保留。现存依据见[报告改前/改后](../../reports/sequence-independent.md#L112)，不是本次重跑。
+- `abbd41b`：写手 `repair/HANDOFF.md:20–40,66–72` 修订通知与相对字号；独立 `independent-revised-audit/REPORT.md:89–109` 使用模块前就绪模拟桥复判迟到手选/失败/隐私、动态计数与真实阅读返回，两主题200%说明30px、行高48px。默认320宽/根15实际14.0625px代价仍在；原生未验。同期独立 `REPORT.md:41–88` 否决实图恢复：两话无锚点偏231.397/385.029px、HUD错位，同页确认归零；判读exit2。详见[实图历史](../../reports/sequence-independent.md#L102)及[书架范围](../../reports/sequence-independent.md#L120)。
+- `9a6312a`：生产写手 `strip-restore/HANDOFF.md:58–106`、browser.jsonl和既存实拍是现存可核材料；独立复判会话的最终回复确认首开/换Rust PID再开为−0.227/+0.414 CSS px、原图与HUD3/5、同页确认保留、改页归零、取消不写。原独立树/报告/实拍已回收，仅保留已核对的[会话摘录](../../reports/sequence-independent.md#L108)，内部会话定位不随公开副本提供，不伪造报告路径；该次exit2，仍不签完整产品通过。
+- 停线 `P2-END-01`：独立发现＋一轮修订共两次可追溯工作窗，修订内三次测试非零并非三项目周期。`short-tail/HANDOFF.md:13–20,35–51` 原版末图已完整可见仍HUD4/5、completed=false，退出换PID仍未完成；最后候选56/57，本地图片未挂出，五文件WIP `1e62e68` 不在当前候选祖先链。本单未执行其代码、复跑或修理。`P2-TAKE-01` 实现者采集＋独立复判两窗，独立三次无实际移动后停；旧话隔离不抵真实接管。退路/用户许可与有效输入恢复条件见[停线记录](../../reports/sequence-independent.md#L126)，本次归档不加轮次。
+
+### 2027-01-01 · 2b5b8f2 · 方向隔离的本次新观测
+
+- 起步干净新树精确为 `2b5b8f245fbc8ca44b6e4c0643789abb7dbf893e`，相对9a6312a仅 `rust-reader/scripts/chapter-resume/` 六个新增资产，产品代码不变；相对abbd41b正常Rust workspace/crates/src/依赖/锁差异为空。只读复用该版独立审计二进制，UI来自本树；没有构建、下载、浏览器或设备测试。[候选与命令](../../reports/sequence-independent.md#L13)。
+- 本树新入口有锚点both **exit0**：同一Rust PID/独立空库，分页 `S::M-ltr` 和条漫 `S::M-webtoon` 各七位置，条漫第3页上/下篇0.375/0.625，每方向严格两次锚点定位，未读归零、迟到旧解码4→4写入。逐个核对46次真实HTTP身份；释放后独立只读SQLite仍有2作品/6章节，分页下篇0、条漫下篇0.625，第一方向快照和时间戳不被覆盖。[本次位置与交叉核验](../../reports/sequence-independent.md#L32)。
+- 原 `abbd41b` 严格有锚点both **exit1**、13个已输出位置吻合后四次锚点读入失败保留；同候选上游完整无锚点日志只读核对exit0、14位置、0/0锚点，证据足够未复跑。前者不是被清库签绿，后者不计本次新运行。[原失败与对照](../../reports/sequence-independent.md#L94)。
+- 本次DOM/像素/页表是合成VM，导航/位置/保存来自当前生产模块，HTTP/SQLite来自真实Rust；helper禁用HUD/手势视觉，不证明实图、原生或短尾。自有PID与回环listener已释放，合成库留存。六项仍未验证同条件竞品，不宣称超越。[适用范围](../../reports/sequence-independent.md#L84)。
+
+### 2027-01-01 · 历史本机引用的可移交边界
+
+- 干净源码未带十份旧本机报告，原 `node tools/product-check.mjs` 开工exit1、缺tandem-comparison.md#L13。按授权历史出处只读核对原产品与上游的十份原文一致，不复制全文、日志/图/包，不改检查器或历史标准。[正式历史事实索引H01–H10](../../reports/sequence-independent.md#L134)保留版本、原文件/行号、失败和限制；14指向真实已跟踪事实行，门禁可在提交中移交。
+- 10前面更早的历史档案保持原文，未作全量迁移；其中原本机报告链接仍需原历史环境，不能把它们当作此源码提交新增的文件。H01–H10及本阶段报告是本次允许移交的精确范围，结构通过不等于产品验收通过。

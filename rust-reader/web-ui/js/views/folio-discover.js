@@ -188,7 +188,7 @@ export async function renderFolioDiscover(container, deps) {
         <button data-toggle="${i}" aria-pressed="${s.enabled !== false}">${s.enabled === false ? '启用' : '停用'}</button>
         <button data-remove="${i}">移除</button></div></div>`).join('')}
     </section>
-    ${single ? `<div class="fd-line"><h2>${esc(sourceLabel(single, sources.indexOf(single)))}</h2>
+    ${single ? `<div class="fd-line"><h2>${esc(sourceLabel(single, sources.indexOf(single)))} · ${esc(language(single))}</h2>
       ${single.id.startsWith('aidoku:') ? '<button type="button" data-fd="reading-options" hidden>阅读偏好</button>' : ''}
       </div>` : ''}
     <form role="search" class="fd-search">
@@ -206,7 +206,8 @@ export async function renderFolioDiscover(container, deps) {
     ${single ? '' : serverDoors(servers)}
     ${single ? '' : sources.length ? `<section class="fd-directory">
       <h2>按来源浏览</h2><div>${sources.map((s, i) => `<button data-source="${i}">
-      <span>${esc(sourceLabel(s, i))}</span><small>${esc(ecosystemLabel(s.ecosystem))} ›</small></button>`).join('')}</div></section>`
+      <span>${esc(sourceLabel(s, i))}<small class="fd-source-meta">${esc(language(s))} · ${esc(ecosystemLabel(s.ecosystem))}</small></span>
+      <span aria-hidden="true">›</span></button>`).join('')}</div></section>`
       : deps.reconnect?.id ? '' : `<section class="discover-empty">
         <h2>${unavailable ? '无法读取来源' : installed.length ? '还没有启用的来源' : '从第一部漫画开始'}</h2>
         <p>${installed.length ? '在源设置中启用已有来源，或添加新的漫画来源。' : '试读简体中文版《小辣椒与萝卜头》，或接入常用漫画源。'}</p>
@@ -369,9 +370,9 @@ export async function renderFolioDiscover(container, deps) {
 
   // Keep one successful page mounted while a text search is in flight.
   // A change of filters/listing cannot revive results from the previous scope.
-  function browseNotice(message, options = '') {
+  function browseNotice(message, options = '', findQuery) {
     if (catalog) {
-      options += action('find-page', `回到第 ${catalog.page} 页查找`);
+      options += `<button type="button" data-fd="find-page"${findQuery === undefined ? '' : ` data-find-query="${esc(findQuery)}"`}>回到第 ${catalog.page} 页查找</button>`;
       show(catalog.items, message, options);
       get('.fd-books').hidden = true;
     } else show([], message, options);
@@ -392,6 +393,10 @@ export async function renderFolioDiscover(container, deps) {
       const items = (data.entries || []).map(manga => ({ title: manga.title,
         candidates: [{ source_id: single.id, source_name: sourceLabel(single), manga }] }));
       const prompt = paused && count ? '文字搜索时已暂停筛选 · ' : '';
+      if (term && !items.length) {
+        browseNotice(prompt + '来源搜索没有找到作品。', '', term);
+        return;
+      }
       catalog = { items, prompt, page, term, filters, listing, hasNext: data.has_next_page };
       showCatalog();
       if (!items.length) catalog = null;
@@ -459,9 +464,11 @@ export async function renderFolioDiscover(container, deps) {
       case 'find-page': {
         if (!catalog) return;
         const input = get('input');
-        const initial = (get('.fd-books').hidden || input.value.trim() !== term) ? input.value.trim() : '';
+        const initial = b.dataset.findQuery ?? ((get('.fd-books').hidden || input.value.trim() !== term) ? input.value.trim() : '');
         begin();
         page = catalog.page;
+        filters = catalog.filters;
+        listing = catalog.listing;
         input.value = term = catalog.term;
         drawTools();
         showCatalog();

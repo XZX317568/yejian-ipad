@@ -125,10 +125,11 @@ test('只有主动点选同服收藏才发送当前可见词；空结果不冒�
   assert.match(nodes['[role=status]'].textContent,/没有匹配的收藏/);
 });
 
-test('成功但匹配为空的来源响应不会伪造故障，也不复用上页', async t => {
+test('成功空搜明确零命中，旧页只在主动查找后可见，不伪造故障', async t => {
   const { search, nodes } = await setup(t, () => ({entries:[]}));
   await search('不存在');
-  assert.equal(nodes['.fd-options'].innerHTML,'');
-  assert.match(nodes['.fd-status'].textContent,/没有符合/);
-  assert.equal(nodes['.fd-books'].innerHTML,'');
+  assert.match(nodes['.fd-options'].innerHTML,/回到第 1 页查找/);
+  assert.match(nodes['.fd-status'].textContent,/来源搜索没有找到作品/);
+  assert.doesNotMatch(nodes['.fd-status'].textContent,/失败|不支持/);
+  assert.equal(nodes['.fd-books'].hidden,true);
 });
