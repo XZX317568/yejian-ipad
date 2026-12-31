@@ -1,0 +1,6 @@
+/logs/
+/*.log
+/*-source.txt
+/spec-index.txt
+/kettu-bots-skill.txt
+/*.patch
