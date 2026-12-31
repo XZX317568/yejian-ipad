@@ -42,4 +42,4 @@
 
 ## 本阶段候选
 
-常用书架：主验收见 [14](14-product-gaps.md)，设备本地窄桥和取消/暂看语义见 [11](11-decisions-and-retractions.md)。本单提供候选及针对性证据，独立证伪后才做最终看板复盘；保留上一阶段报告与 10 的索引。
+源发现到三话：主验收见 [14](14-product-gaps.md)，选语言与成功空搜主动回页的目标契约见 [06](06-sources-and-translation.md#单源目录--本页查找) 和 [11](11-decisions-and-retractions.md#源发现到三话--2027-01-01-目标契约)。写手仅做共享 UI 与轻量 Node，真实三话与视觉待独立签收。上阶段常用书架的[独立复判与复盘](../../reports/sequence-independent.md#L5)、2b5b8f2方向隔离及[10](10-current-state-and-gaps.md)版本索引保留；双端原生未签、短尾和真实接管保持停线，不以结构通过宣布产品全通过。

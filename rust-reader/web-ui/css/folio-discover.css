@@ -144,7 +144,7 @@
   border-radius: 0;
   border-bottom: 1px solid var(--border-hairline);
 }
-.fd-directory small { flex-shrink: 0; }
+.fd-directory .fd-source-meta { display: block; font-size: var(--ui-label); }
 .fd-books { grid-template-columns: repeat(auto-fill, minmax(min(42%, 146px), 1fr)); gap: 22px 16px; }
 .fd .fd-book { position: relative; display: flex; flex-direction: column; align-items: stretch; text-align: start; padding: 0; color: var(--ink); min-width: 0; }
 .fd-book strong, .fd-book small { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
