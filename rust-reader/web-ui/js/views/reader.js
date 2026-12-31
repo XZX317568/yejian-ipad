@@ -22,6 +22,7 @@ import {
 } from './reader-failover.js';
 import { confirmReplacement, previewPage } from './reader-source-preview.js';
 import { visualAnchor, locateAnchor } from './reader-visual-anchor.js';
+import { createWebtoonRestore, confirmedResumeFraction } from './reader-webtoon-restore.js';
 import { decodePage, pageUrl } from './reader-page-match.js';
 import { bridge } from '../bridge.js';
 import { sse } from '../sse.js';
@@ -323,6 +324,8 @@ function formatPageRange(visiblePages, total) {
 function disposeSessionRuntime(session) {
   if (!session || session.destroyed) return;
   session.destroyed = true;
+  session.webtoonRestore?.release();
+  session.webtoonCleanup?.();
   session.onlineImages?.clear();
   cancelNavigation(session);
   if (session.saveTimer) { clearTimeout(session.saveTimer); session.saveTimer = null; }
@@ -506,7 +509,6 @@ export async function openReader(opts = {}, actions = {}) {
     mountedStripPages: new Set(),
     scrollRaf: 0,
     resizeTimer: null,
-    isRestoringAnchor: false,
 
     // 只保留画布内的图片实例，同一页重挂载后必须重新确认。
     onlineImages: new Map(),
@@ -655,8 +657,10 @@ export async function openReader(opts = {}, actions = {}) {
             await opts.verifyServer(signal);
             if (stale()) return;
           }
+          session.pageFraction = confirmedResumeFraction({
+            page: session.currentPage, fraction: session.pageFraction, count: opts.expectedPageCount,
+          }, chosen, pagesRes);
           session.currentPage = chosen;
-          session.pageFraction = 0;
         }
         if (!seamless && !session.download) session.navigation = null;
       }
@@ -969,6 +973,8 @@ export async function closeReader({ silent = false } = {}) {
     persistProgressNow(session);
   }
   activeSession = null;
+  session.webtoonRestore?.release();
+  session.webtoonCleanup?.();
   session.destroyed = true;
   session.onlineImages.clear();
   cancelNavigation(session);
@@ -2039,6 +2045,10 @@ function renderStage(session, root, { restoreAnchor = false } = {}) {
   const stage = root.querySelector('#reader-stage');
   if (!stage) return;
 
+  session.webtoonRestore?.release();
+  session.webtoonCleanup?.();
+  if (session.scrollRaf) { cancelAnimationFrame(session.scrollRaf); session.scrollRaf = 0; }
+
   // 先回收旧画布图片内存
   stage.querySelectorAll('img').forEach((img) => { img.src = ''; });
   session.mountedStripPages.clear();
@@ -2335,8 +2345,11 @@ function renderWebtoonStage(session, root, stage, { restoreAnchor = false } = {}
   }
 
   const syncScrollState = () => {
-    if (session.destroyed || session.isRestoringAnchor || session.prefs.direction !== 'webtoon') return;
-    const anchorY = stage.scrollTop + stage.clientHeight * 0.25;
+    if (session.destroyed || session.prefs.direction !== 'webtoon') return;
+    if (session.webtoonRestore?.handlesScroll()) return;
+    // The page at the viewport top owns the saved fraction and HUD. Looking
+    // a quarter-screen ahead can label page 4 while still showing page 3.
+    const anchorY = stage.scrollTop;
     const slots = stage.querySelectorAll('.strip-page-slot');
     let foundIdx = session.currentPage;
     let foundFrac = 0;
@@ -2345,7 +2358,7 @@ function renderWebtoonStage(session, root, stage, { restoreAnchor = false } = {}
       const slot = slots[i];
       const top = slot.offsetTop;
       const height = Math.max(1, slot.offsetHeight);
-      if (anchorY >= top && anchorY <= top + height) {
+      if (anchorY >= top && anchorY < top + height) {
         foundIdx = i;
         foundFrac = clamp((stage.scrollTop - top) / height, 0, 0.99);
         break;
@@ -2385,11 +2398,29 @@ function renderWebtoonStage(session, root, stage, { restoreAnchor = false } = {}
     });
   };
 
-  updateWebtoonWindow(session, stage);
-
+  const release = () => session.webtoonRestore?.release();
+  const drag = event => { if (event.buttons) release(); };
+  const key = event => {
+    if (event.target?.closest?.('input, textarea, select, [contenteditable="true"]')) return;
+    if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) release();
+  };
+  stage.addEventListener('wheel', release, { passive: true });
+  stage.addEventListener('touchmove', release, { passive: true });
+  stage.addEventListener('pointermove', drag, { passive: true });
+  document.addEventListener('keydown', key);
+  const observer = typeof ResizeObserver === 'function'
+    ? new ResizeObserver(() => session.webtoonRestore?.sync()) : null;
+  stage.querySelectorAll('.strip-page-slot').forEach(slot => observer?.observe(slot));
+  session.webtoonCleanup = () => {
+    observer?.disconnect();
+    stage.removeEventListener('wheel', release);
+    stage.removeEventListener('touchmove', release);
+    stage.removeEventListener('pointermove', drag);
+    document.removeEventListener('keydown', key);
+  };
   if (restoreAnchor) {
     scrollWebtoonToAnchor(session, stage, session.currentPage, session.pageFraction);
-  }
+  } else updateWebtoonWindow(session, stage);
   updateHud(session);
   session.translator?.ensurePagesTranslated([session.currentPage]);
 }
@@ -2397,13 +2428,25 @@ function renderWebtoonStage(session, root, stage, { restoreAnchor = false } = {}
 function scrollWebtoonToAnchor(session, stage, pageIdx, fraction = 0) {
   const slot = stage.querySelector(`.strip-page-slot[data-strip-idx="${pageIdx}"]`);
   if (!slot) return;
-  session.isRestoringAnchor = true;
-  const targetTop = slot.offsetTop + clamp(fraction, 0, 0.99) * slot.offsetHeight;
-  stage.scrollTop = Math.max(0, Math.round(targetTop));
-  updateWebtoonWindow(session, stage);
-  requestAnimationFrame(() => {
-    session.isRestoringAnchor = false;
+  session.webtoonRestore?.release();
+  const restore = createWebtoonRestore({
+    stage, fraction: clamp(fraction, 0, 0.99),
+    isCurrent: () => !session.destroyed && activeSession === session
+      && session.prefs.direction === 'webtoon' && session.webtoonRestore === restore,
+    geometry: () => {
+      if (stage.querySelector(`.strip-page-slot[data-strip-idx="${pageIdx}"]`) !== slot) return null;
+      const img = slot.querySelector('.reader-page-img');
+      if (img?.naturalWidth > 0 && typeof img.getBoundingClientRect === 'function') {
+        const image = img.getBoundingClientRect(), viewport = stage.getBoundingClientRect();
+        if (image.height > 0) return { top: image.top - viewport.top + stage.scrollTop, height: image.height };
+      }
+      return { top: slot.offsetTop, height: slot.offsetHeight };
+    },
   });
+  session.webtoonRestore = restore;
+  restore.sync();
+  updateWebtoonWindow(session, stage);
+  restore.sync();
 }
 
 function updateWebtoonWindow(session, stage) {
@@ -2466,6 +2509,7 @@ function updateWebtoonWindow(session, stage) {
       if (frame && session.translator) {
         session.translator.renderOverlayInto(frame, idx);
       }
+      session.webtoonRestore?.sync();
     };
     if (img.complete && img.naturalWidth > 0) onLoad();
     else img.addEventListener('load', onLoad, { once: true });
@@ -2655,6 +2699,7 @@ function stepPage(session, root, delta, { fromAutoRead = false, fromHudButton = 
   const stage = root.querySelector('#reader-stage');
   if (session.prefs.direction === 'webtoon') {
     if (!stage) return false;
+    session.webtoonRestore?.release();
     stage.scrollBy({ top: delta * Math.round(stage.clientHeight * 0.82), behavior: 'smooth' });
     return true;
   }
@@ -3887,11 +3932,12 @@ function bindGlobalListeners(session, root) {
   let lastHeight = window.innerHeight;
   const onResize = () => {
     if (session.destroyed) return;
-    const anchorPage = session.currentPage;
-    const anchorFraction = session.pageFraction;
     if (session.resizeTimer) clearTimeout(session.resizeTimer);
     session.resizeTimer = setTimeout(() => {
       if (session.destroyed) return;
+      // Read at consumption time: a user may scroll/jump during the resize.
+      const anchorPage = session.currentPage;
+      const anchorFraction = session.pageFraction;
       const wChanged = Math.abs(window.innerWidth - lastWidth) > 20;
       const hChanged = Math.abs(window.innerHeight - lastHeight) > 20;
       if (!wChanged && !hChanged) return;

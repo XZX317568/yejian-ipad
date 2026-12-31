@@ -14,6 +14,7 @@ import { canSeekEdition } from '../js/views/reader-rescue.js';
 import { canPack } from '../js/views/reader-pack.js';
 import { pageIssue } from '../js/views/reader-image-issue.js';
 import * as offline from '../js/views/reader-offline.js';
+import { createWebtoonRestore, confirmedResumeFraction } from '../js/views/reader-webtoon-restore.js';
 
 const script = readFileSync(new URL('../js/views/reader.js', import.meta.url), 'utf8')
   .replace(/^import [^;]+;/gm, '').replace(/^export /gm, '');
@@ -23,7 +24,7 @@ const noop = () => {};
 const node = () => Object.assign(new EventTarget(), { style: {}, classList: { add: noop, remove: noop } });
 
 // 执行真实 openReader、两种画布的挂载/卸载、重试和保存。只模拟 DOM、时钟和外部服务。
-function fixture(prefs = { spread: 'single' }, journal = new Map()) {
+function fixture(prefs = { spread: 'single' }, journal = new Map(), geometry = false) {
   const images = new Map(), timers = new Map(), writes = [], requests = [], preloads = [];
   const window = node(), document = node(), changeSource = node();
   const store = { books: [], appSettings: {}, incognito: false };
@@ -44,8 +45,8 @@ function fixture(prefs = { spread: 'single' }, journal = new Map()) {
       };
       const img = Object.assign(node(), {
         dataset: { imgPage: index }, src, isConnected: true, closest: () => frame, frame,
-        load(decode) {
-          Object.assign(img, { naturalWidth: 400, naturalHeight: 800, complete: true, decode });
+        load(decode, width = 400, height = 800) {
+          Object.assign(img, { naturalWidth: width, naturalHeight: height, complete: true, decode });
           img.dispatchEvent(new Event('load'));
         },
         fail() { img.naturalWidth = 0; img.dispatchEvent(new Event('error')); },
@@ -67,6 +68,17 @@ function fixture(prefs = { spread: 'single' }, journal = new Map()) {
       querySelector: sel => sel === '.page-media-frame' ? images.get(+index).frame : images.get(+index),
       querySelectorAll: () => [images.get(+index)],
     }));
+    if (geometry) {
+      const heights = [...html.matchAll(/data-strip-idx="\d+" style="min-height:([\d.]+)px/g)].map(m => Number(m[1]));
+      slots.forEach((slot, i) => {
+        slot.style.minHeight = `${heights[i]}px`;
+        Object.defineProperties(slot, {
+          offsetHeight: { get: () => Math.max(parseFloat(slot.style.minHeight) || 0,
+            images.get(i)?.naturalWidth ? stage.clientWidth * images.get(i).naturalHeight / images.get(i).naturalWidth : 0) },
+          offsetTop: { get: () => 12 + slots.slice(0, i).reduce((sum, s) => sum + s.offsetHeight + 8, 0) },
+        });
+      });
+    }
     mount(html);
   } });
   stage.querySelectorAll = sel => sel === '.strip-page-slot' ? slots : [...images.values()];
@@ -102,7 +114,8 @@ function fixture(prefs = { spread: 'single' }, journal = new Map()) {
     for (const [fn, delay] of [...timers]) if (delay === ms && timers.delete(fn)) fn();
   }
   const ui = vm.createContext({
-    ...migration, ...failover, ...prefetch, ...offline, URLSearchParams, findLocalPages, getVaultBookIds: () => new Set(),
+    ...migration, ...failover, ...prefetch, ...offline, createWebtoonRestore, confirmedResumeFraction,
+    URLSearchParams, findLocalPages, getVaultBookIds: () => new Set(),
     canSeekEdition, canPack, pageIssue, pageIssuePanel: (_, button) => button,
     pageUrl, visualAnchor, locateAnchor, openModal: noop, stageMigrationProgress: outbox.stage, waitForMigration: outbox.flush,
     AbortController, queueMicrotask, api, store, document, window,
@@ -146,7 +159,7 @@ function fixture(prefs = { spread: 'single' }, journal = new Map()) {
     await outbox.flush('work');
     return writes.map(([id, { chapter: c, source_id, manga_key }]) => [id, source_id, manga_key, c.key, c.page, c.read]);
   }
-  return { ui, api, store, session, open, images, run, writes, requests, preloads, jump, hide, show, window, scroll, saved, changeSource, root, outbox, journal };
+  return { ui, api, store, session, open, images, run, writes, requests, preloads, jump, hide, show, window, scroll, saved, changeSource, root, outbox, journal, stage };
 }
 
 test('短话双页要等末页解码才跨章预取；已载首图挂载后再确认进度', async () => {
@@ -197,8 +210,8 @@ test('后台打断切章后，迟到的进度请求不能安装下一话或额�
   await f.ui.closeReader();
 });
 
-function onlineReader(direction = 'ltr', prefs = {}) {
-  const f = fixture({ direction, spread: 'single' });
+function onlineReader(direction = 'ltr', prefs = {}, geometry = false) {
+  const f = fixture({ direction, spread: 'single' }, new Map(), geometry);
   f.window.navigator = { connection: new EventTarget() };
   f.api.getLibrary = async () => ({ books: [] });
   f.ui.loadProPrefs = () => ({ prefetchNext: true, ...prefs });
@@ -208,6 +221,106 @@ function onlineReader(direction = 'ltr', prefs = {}) {
   f.turn = () => f.ui.switchChapter(f.session(), 1);
   return f;
 }
+
+test('条漫占位换高与前页迟到：原第3页37.5%/62.5%不回写估高进度，退出再开仍稳', async () => {
+  for (const fraction of [0.375, 0.625, 0]) {
+    for (const order of [[2, 0, 1], [0, 1, 2]]) {
+      const f = onlineReader('webtoon', {}, true);
+      const input = { onlinePages: pages(5), startPage: 2, pageFraction: fraction };
+      await f.openOnline(input);
+      f.run(16);
+      for (const i of order) {
+        f.images.get(i).load(undefined, 800, 2344);
+        await tick();
+        f.stage.onscroll(); f.run(16); f.run(750);
+        assert.equal(f.session().currentPage, 2);
+        assert.equal(f.session().pageFraction, fraction);
+      }
+      const slot = f.stage.querySelector('.strip-page-slot[data-strip-idx="2"]');
+      assert(Math.abs(f.stage.scrollTop - (slot.offsetTop + fraction * slot.offsetHeight)) <= 1);
+      assert(f.writes.every(p => p.page === 2 && p.page_fraction === fraction));
+      await f.ui.closeReader();
+      const saved = f.writes.at(-1);
+      await f.openOnline({ ...input, startPage: saved.page, pageFraction: saved.page_fraction });
+      for (const i of order) { f.images.get(i).load(undefined, 800, 2344); await tick(); }
+      const reopened = f.stage.querySelector('.strip-page-slot[data-strip-idx="2"]');
+      assert(Math.abs(f.stage.scrollTop - (reopened.offsetTop + fraction * reopened.offsetHeight)) <= 1);
+      await f.ui.closeReader();
+    }
+  }
+});
+
+test('原页显式确认保留比例，换页/页数变化/不可信页索引不用原比例；取消无写入', async () => {
+  for (const kind of ['same', 'different', 'count', 'index', 'cancel']) {
+    const f = onlineReader('webtoon', {}, true);
+    const original = Array.from({ length: kind === 'count' ? 6 : 5 }, (_, i) => ({ index: i, url: `image-${i}` }));
+    if (kind === 'index') original[2].index = 9;
+    f.ui.locateAnchor = async () => ({ confident: false });
+    f.ui.previewPage = async () => kind === 'cancel' ? null : kind === 'different' ? 3 : 2;
+    await f.openOnline({ onlinePages: original, expectedPageCount: 5, startPage: 2,
+      pageFraction: 0.625, visualAnchor: { synthetic: true } });
+    if (kind === 'cancel') { assert.deepEqual(f.writes, []); assert.equal(f.session(), null); continue; }
+    assert.equal(f.session().currentPage, kind === 'different' ? 3 : 2);
+    assert.equal(f.session().pageFraction, kind === 'same' ? 0.625 : 0);
+    await f.ui.closeReader();
+  }
+});
+
+test('条漫用户先滚走或跳出虚拟窗口：迟到解码不拉回；后续滚动和保存属于新输入', async () => {
+  for (const input of ['wheel', 'touchmove', 'pointermove', 'step', 'jump']) {
+    const f = onlineReader('webtoon', {}, true);
+    await f.openOnline({ onlinePages: pages(12), startPage: 2, pageFraction: 0.625 });
+    const old = f.images.get(2);
+    if (input === 'jump') f.jump(9);
+    else if (input === 'step') {
+      f.stage.scrollBy = ({ top }) => { f.stage.scrollTop += top; };
+      f.ui.stepPage(f.session(), f.root, 1);
+    } else {
+      const event = new Event(input);
+      if (input === 'pointermove') Object.defineProperty(event, 'buttons', { value: 1 });
+      f.stage.dispatchEvent(event);
+      f.stage.scrollTop = 800;
+    }
+    f.stage.onscroll(); f.run(16);
+    const newPage = f.session().currentPage, newFraction = f.session().pageFraction;
+    old.load(undefined, 800, 2344); await tick();
+    assert.equal(f.session().currentPage, newPage);
+    assert.equal(f.session().pageFraction, newFraction);
+    if (input !== 'jump') {
+      f.stage.scrollTop = 100; f.stage.onscroll(); f.run(16);
+      assert.equal(f.session().currentPage, 0);
+    } else {
+      assert.deepEqual([...f.session().mountedStripPages], [6, 7, 8, 9, 10, 11]);
+      f.images.get(9).load(undefined, 800, 2344); await tick();
+      assert.equal(f.session().currentPage, 9);
+      assert.equal(f.session().pageFraction, 0);
+    }
+    await f.ui.closeReader();
+  }
+});
+
+test('旧解码、退出和重建回调不动新画布；坏图重试保留原恢复意图', async () => {
+  const f = onlineReader('webtoon', {}, true);
+  const input = { onlinePages: pages(5), startPage: 2, pageFraction: 0.375 };
+  await f.openOnline(input);
+  const old = f.images.get(2), pending = Promise.withResolvers();
+  old.load(() => pending.promise, 800, 2344);
+  f.ui.renderStage(f.session(), f.root, { restoreAnchor: true });
+  const current = f.images.get(2);
+  pending.resolve(); await tick();
+  assert.equal(f.session().onlineImages.get(2).ready, false);
+  current.fail(); f.run(450);
+  current.load(undefined, 800, 2344); await tick(); f.run(750);
+  assert.equal(f.writes.at(-1).page_fraction, 0.375);
+  await f.ui.closeReader();
+  await f.openOnline({ ...input, chapterKey: 'next', startPage: 1, pageFraction: 0.625 });
+  const before = f.stage.scrollTop;
+  old.load(undefined, 800, 2344); await tick();
+  assert.equal(f.stage.scrollTop, before);
+  assert.equal(f.session().chapterKey, 'next');
+  assert.equal(f.session().currentPage, 1);
+  await f.ui.closeReader();
+});
 
 test('追更预览确认才核对最终选择；失效时不安装、不写入，正常确认仍尊重选中页', async () => {
   for (const changed of [true,false]) {
