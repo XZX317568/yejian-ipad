@@ -73,7 +73,7 @@ test('首页不继承筛选，排除私密与移除项；未读与完读不占�
   assert.equal(store.routeParams.bookId, 'visible');
 });
 
-test('在线续读走章节状态与页内锚点，详情复用来源及原始封面', async t => {
+test('首页续读不把作品第 2 页的比例借给章节第 5 页，详情保留来源与封面', async t => {
   const { data, render, click, calls, container } = fixture(t);
   data.works = [{ source_id: 's', manga_key: 'm', title: '连载', in_library: true,
     last_chapter_key: 'c', last_read_at: 20, last_page: 2, last_page_count: 20,
@@ -85,13 +85,42 @@ test('在线续读走章节状态与页内锚点，详情复用来源及原始�
   await click('hero-read', 'online::s::m');
   assert.equal(calls[0][0], 'openReader');
   assert.equal(calls[0][1].chapterKey, 'c');
+  assert.equal(calls[0][1].sourceId, 's');
+  assert.equal(calls[0][1].mangaKey, 'm');
   assert.equal(calls[0][1].startPage, 5);
-  assert.equal(calls[0][1].pageFraction, .25);
+  assert.equal(calls[0][1].pageFraction, 0);
+  assert.equal(calls[0][1].expectedPageCount, 20);
   await click('hero-detail', 'online::s::m');
   assert.equal(calls[1][0], 'openOnlineMangaModal');
   assert.equal(calls[1][1], 's');
   assert.equal(calls[1][2].cover_url, '/api/cover/m');
 });
+
+for (const [label, row, fraction] of [
+  ['同话同页同页数的旧记录恢复作品比例', { current_page: 2, page_count: 20 }, .25],
+  ['章节自身比例优先于同页作品旧值', { current_page: 2, page_count: 20, page_fraction: .625 }, .625],
+  ['章节自身零比例也是有效落点', { current_page: 2, page_count: 20, page_fraction: 0 }, 0],
+]) {
+  test(`首页 openReader：${label}`, async t => {
+    const { data, render, click, calls } = fixture(t);
+    data.works = [{ source_id: 's', manga_key: 'm', title: '连载', in_library: true,
+      last_chapter_key: 'c', last_read_at: 20, last_page: 2, last_page_count: 20,
+      last_page_fraction: .25 }];
+    t.mock.method(api, 'getSourceChapters', async () => ({ chapters: [{ key: 'c' }] }));
+    t.mock.method(api, 'getOnlineWorkState', async () => ({ chapters: { c: row } }));
+    await render();
+    await click('hero-read', 'online::s::m');
+    assert.equal(calls.length, 1);
+    const [action, options] = calls[0];
+    assert.equal(action, 'openReader');
+    assert.equal(options.sourceId, 's');
+    assert.equal(options.mangaKey, 'm');
+    assert.equal(options.chapterKey, 'c');
+    assert.equal(options.startPage, 2);
+    assert.equal(options.expectedPageCount, 20);
+    assert.equal(options.pageFraction, fraction);
+  });
+}
 
 test('迁入书架独立可见，失败可重试，不把读取失败报成空书架', async t => {
   const { data, render, click, calls, container } = fixture(t);
