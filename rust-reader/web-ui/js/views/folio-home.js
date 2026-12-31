@@ -8,6 +8,7 @@ import { store, navigate, esc, showToast } from '../state.js';
 import { loadLibraryShelves, watchLibraryRefresh } from './library-data.js';
 import { getVaultBookIds } from './library-vault.js';
 import { isBookReading, isBookCompleted, shelfPercent } from './library-resume.js?sumi=3';
+import { shelfHabit } from './shelf-habit.js';
 import { shelfView, selectBooks, shelfTools, syncShelfTools } from './folio-shelf-filter.js';
 import { isOnlineShelfBook, mergeUnifiedShelfBooks, resumeOnlineWork } from './online-shelf.js';
 import { openMigrationLibrary, openMigrationWork, progressText, resumeMigrationWork } from './migration.js';
@@ -214,15 +215,15 @@ function homeMarkup(books, view, selection, { migrated, migrationFailed, localFa
       </div>
     </section>` : ''}
     ${localFailed ? '' : positionNotice(books, positionsUnavailable, positionSyncIssue)}
-    ${books.length ? shelfTools(view, selection.counts) : ''}
-    <div class="folio-results">${books.length ? resultsMarkup(selection) : ''}</div>
+    ${books.length || shelfHabit.state.saved ? shelfTools(view, selection.counts, shelfHabit.state) : ''}
+    <div class="folio-results">${books.length || shelfHabit.state.saved ? resultsMarkup(selection) : ''}</div>
     ${migrated?.total ? migrationShelf(migrated, migrationFailed) : ''}
   </div>`;
 }
 
 function resultsMarkup({ recent, rest, remaining, total, offline }) {
   const [lead, ...next] = recent;
-  if (!total) return '<div class="folio-row"><p role="status">没有符合条件的藏书</p><button type="button" data-action="reset">清除筛选</button></div>';
+  if (!total) return '<div class="folio-row"><p role="status">没有符合条件的藏书</p><button type="button" data-action="reset">查看全部</button></div>';
   return `
     ${lead ? `<section class="folio-current" aria-label="${lead.reconnect ? '阅读记录' : '继续阅读'}">
       ${volume(lead, true, offline)}
@@ -299,6 +300,8 @@ async function renderFolioHome(container, actions, { skipFetch, isCurrent, view 
   if (!container.querySelector('.folio-home')) {
     container.innerHTML = '<div class="shelf-loading" role="status">正在整理书架…</div>';
   }
+  await shelfHabit.restore(view);
+  if (!current()) return;
   const shelves = await loadLibraryShelves({ skipFetch, includeMigration: true, isCurrent: current });
   if (!current()) return;
   let tasks = [], installed;
@@ -349,17 +352,25 @@ async function renderFolioHome(container, actions, { skipFetch, isCurrent, view 
 
   function update(limit = 24) {
     view.limit = limit;
-    view.query = search.value;
+    view.query = search?.value || '';
     const selection = selectBooks(shelf, view);
-    syncShelfTools(root, view, selection.counts);
+    syncShelfTools(root, view, selection.counts, shelfHabit.state);
     root.querySelector('.folio-results').innerHTML = resultsMarkup(selection);
     prepareCovers();
   }
   if (search) search.oninput = () => {
     pending?.abort();
+    shelfHabit.edited();
     update();
   };
 
+  // The active render owns feedback; a late receipt updates the new controls,
+  // not a detached root left behind by a library/SSE refresh.
+  shelfHabit.observe(() => {
+    if (current() && root.isConnected !== false) {
+      update(view.limit);
+    }
+  });
   let pending;
   root.onclick = async event => {
     const btn = event.target.closest('[data-action]');
@@ -383,13 +394,24 @@ async function renderFolioHome(container, actions, { skipFetch, isCurrent, view 
           }
           return;
         }
+        case 'habit-save': case 'habit-cancel': {
+          const operation = shelfHabit.write(view, action === 'habit-cancel');
+          await operation;
+          return;
+        }
+        case 'habit-use':
+          shelfHabit.use(view);
+          if (search) search.value = '';
+          return update();
         case 'filter':
+          shelfHabit.edited();
           if (btn.dataset.filter === 'offline') view.offline = !view.offline;
           else view.filter = btn.dataset.filter;
           return update();
         case 'more': return update(view.limit + 24);
         case 'reset':
-          Object.assign(view, shelfView());
+          shelfHabit.edited();
+          Object.assign(view, shelfView(), {habitReady:true});
           search.value = '';
           search.focus();
           return update();

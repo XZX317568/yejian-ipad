@@ -5,6 +5,7 @@
    ========================================================================== */
 
 import { api } from './api.js';
+import { parseShelfHabit, shelfHabitValue, sameShelfHabit } from './shelf-habit-value.js';
 
 const pendingCalls = new Map();
 let callCounter = 0;
@@ -144,7 +145,7 @@ function hasValidCookies(cookies) {
   return false;
 }
 
-function postNative(action, params = {}, expectReply = false) {
+function postNative(action, params = {}, expectReply = false, timeoutMs = 120000) {
   ensureNativeCallback();
   const handler = getNativeHandler();
   if (!handler) return Promise.resolve(null);
@@ -161,7 +162,7 @@ function postNative(action, params = {}, expectReply = false) {
     const timer = setTimeout(() => {
       pendingCalls.delete(id);
       reject(new Error('原生桥接响应超时'));
-    }, 120000);
+    }, timeoutMs);
     pendingCalls.set(id, {
       resolve: (val) => { clearTimeout(timer); resolve(val); },
       reject: (err) => { clearTimeout(timer); reject(err); },
@@ -210,10 +211,62 @@ function browserPickFiles({ accept = '.cbz,.cbr,.cbt,.zip', multiple = true } = 
   });
 }
 
+const HABIT_KEY = 'reader.shelfHabit';
+let habitBackend;
+async function habitStorage() {
+  if (habitBackend) return habitBackend;
+  const native = getAndroidNativeBridge();
+  if (typeof native?.getShelfHabit === 'function' && typeof native?.setShelfHabit === 'function') {
+    return habitBackend = {
+      scope:'设备本地',
+      read:() => callAndroidAsync(id => native.getShelfHabit(id), 3000),
+      write:value => callAndroidAsync(id => native.setShelfHabit(value == null ? '' : JSON.stringify(value), id), 3000),
+    };
+  }
+  if (isIosNative()) {
+    try {
+      const initial = await postNative('getShelfHabit', {}, true, 3000);
+      let first = true;
+      return habitBackend = {scope:'设备本地',
+        read:async () => { if (first) { first = false; return initial; } return postNative('getShelfHabit', {}, true, 3000); },
+        write:value => postNative('setShelfHabit', {value}, true, 3000),
+      };
+    } catch (error) {
+      // Only a known old-shell capability rejection permits same-origin storage.
+      if (!String(error.message).includes('不支持的原生操作')) throw error;
+    }
+  }
+  return habitBackend = {scope:'仅当前浏览器或旧壳地址',
+    read:async () => ({value:parseShelfHabit(localStorage.getItem(HABIT_KEY))}),
+    write:async value => {
+      if (value == null) localStorage.removeItem(HABIT_KEY);
+      else localStorage.setItem(HABIT_KEY, JSON.stringify(value));
+      return {saved:true, value:parseShelfHabit(localStorage.getItem(HABIT_KEY))};
+    },
+  };
+}
+
 export const bridge = {
   isIosNative,
   isAndroidNative,
   hasNativeAppIcon,
+
+  async getShelfHabit() {
+    const backend = await habitStorage();
+    const result = await backend.read();
+    if (!result || result.ok === false || !Object.hasOwn(result,'value')) throw new Error('无法读取常用筛选');
+    return {value:parseShelfHabit(result.value), scope:backend.scope};
+  },
+
+  async setShelfHabit(input) {
+    const value = input == null ? null : shelfHabitValue(input);
+    const backend = await habitStorage();
+    const result = await backend.write(value);
+    if (result?.saved !== true || !Object.hasOwn(result,'value')) throw new Error('未能保存常用筛选');
+    const actual = parseShelfHabit(result.value);
+    if (value ? !sameShelfHabit(value,actual) : actual !== null) throw new Error('常用筛选未获存储确认');
+    return {saved:true,value:actual,scope:backend.scope};
+  },
 
   async getUiSystem() {
     const native = getAndroidNativeBridge();

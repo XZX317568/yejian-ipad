@@ -15,6 +15,7 @@ import { initAppIcon } from './app-icons.js';
 import { initializeVault } from './views/library-vault.js';
 import { watchMigrationProgress } from './views/migration-progress.js';
 import { renderFolioHome } from './views/folio-home.js';
+import { shelfHabit } from './views/shelf-habit.js';
 import { shelfView } from './views/folio-shelf-filter.js';
 import { prepareHomeShelf } from './views/library-resume.js?sumi=3';
 import { detachLibraryHeader } from './views/library-controls.js?sumi=3';
@@ -736,13 +737,11 @@ function bindShellEvents() {
     } else if (topic === 'update-count') {
       renderNavigation();
     } else if (topic === 'incognito') {
+      shelfHabit.privacyChanged();
       homeView = shelfView();
       if (store.route !== 'home') return;
-      if (store.incognito) {
-        document.querySelectorAll('.position-notice, .position-status').forEach(node => node.remove());
-      } else if (!isReaderOpen()) {
-        renderActiveView();
-      }
+      if (store.incognito) document.querySelectorAll('.position-notice, .position-status').forEach(node => node.remove());
+      if (!isReaderOpen()) renderActiveView();
     } else if (topic === 'theme') {
       renderNavigation();
       pulseHeaderFrog('wink');

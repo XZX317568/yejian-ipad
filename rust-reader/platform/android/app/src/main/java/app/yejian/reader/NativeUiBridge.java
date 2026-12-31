@@ -109,6 +109,60 @@ final class NativeUiBridge {
         });
     }
 
+    private static final String SHELF_HABIT_KEY = "reader.shelfHabit";
+
+    private static JSONObject shelfHabitValue(String raw) throws JSONException {
+        if (raw == null || raw.isEmpty()) return null;
+        if (raw.length() > 100) throw new JSONException("无效常用筛选");
+        JSONObject value = new JSONObject(raw);
+        Object filter = value.get("filter"), offline = value.get("offline");
+        if (value.length() != 2 || !(filter instanceof String) || !(offline instanceof Boolean)
+                || !("all".equals(filter) || "reading".equals(filter)
+                || "unread".equals(filter) || "done".equals(filter))) {
+            throw new JSONException("无效常用筛选");
+        }
+        return new JSONObject().put("filter", filter).put("offline", offline);
+    }
+
+    @JavascriptInterface
+    public void getShelfHabit(String callbackId) {
+        shelfHabitCall(null, false, callbackId);
+    }
+
+    @JavascriptInterface
+    public void setShelfHabit(String raw, String callbackId) {
+        shelfHabitCall(raw, true, callbackId);
+    }
+
+    private void shelfHabitCall(String raw, boolean write, String callbackId) {
+        activity.runOnUiThread(() -> {
+            if (activity.isClosedOrDestroyed() || !activity.isOnHomeOrigin() || io.isShutdown()) {
+                dispatchCallback(callbackId, false, new JSONObject());
+                return;
+            }
+            io.execute(() -> {
+                try {
+                    android.content.SharedPreferences prefs = activity.getPreferences(android.content.Context.MODE_PRIVATE);
+                    if (write) {
+                        JSONObject value = shelfHabitValue(raw);
+                        android.content.SharedPreferences.Editor editor = prefs.edit();
+                        if (value == null) editor.remove(SHELF_HABIT_KEY);
+                        else editor.putString(SHELF_HABIT_KEY, value.toString());
+                        if (!editor.commit()) throw new IOException("常用筛选未落盘");
+                    }
+                    JSONObject actual = shelfHabitValue(prefs.getString(SHELF_HABIT_KEY, ""));
+                    JSONObject payload = new JSONObject().put("value", actual == null ? JSONObject.NULL : actual);
+                    if (write) payload.put("saved", true);
+                    dispatchCallback(callbackId, true, payload);
+                } catch (JSONException | IOException | RuntimeException error) {
+                    JSONObject payload = new JSONObject();
+                    putQuietly(payload, "error", "常用筛选存储失败，请重试");
+                    dispatchCallback(callbackId, false, payload);
+                }
+            });
+        });
+    }
+
     @JavascriptInterface
     public void setStatusBarHidden(boolean hidden) {
         activity.runOnUiThread(() -> {

@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 import UIKit
 import UniformTypeIdentifiers
 import WebKit
@@ -86,6 +87,40 @@ final class NativeBridge: NSObject, WKScriptMessageHandler, UIDocumentPickerDele
                 let saved = UserDefaults.standard.string(forKey: key) ?? ""
                 sendCallback(callId: callbackId, ok: true, payload: ["value": saved])
             }
+        case "getShelfHabit", "setShelfHabit":
+            guard let callbackId else { return }
+            let origin = message.frameInfo.securityOrigin
+            guard message.frameInfo.isMainFrame, let server = serverInfoProvider(),
+                  origin.protocol == server.entryURL.scheme, origin.host == server.entryURL.host,
+                  origin.port == Int(server.port) else {
+                sendCallback(callId: callbackId, ok: false, payload: ["error": "请在页间书架中操作"])
+                return
+            }
+            let key = "reader.shelfHabit"
+            let prefs = UserDefaults.standard
+            if action == "setShelfHabit" {
+                if params["value"] is NSNull {
+                    prefs.removeObject(forKey: key)
+                } else {
+                    guard let value = validShelfHabit(params["value"]) else {
+                        sendCallback(callId: callbackId, ok: false, payload: ["error": "无效的常用筛选"])
+                        return
+                    }
+                    prefs.set(value, forKey: key)
+                }
+                guard prefs.synchronize() else {
+                    sendCallback(callId: callbackId, ok: false, payload: ["error": "常用筛选未落盘，请重试"])
+                    return
+                }
+            }
+            let raw = prefs.object(forKey: key)
+            guard raw == nil || validShelfHabit(raw) != nil else {
+                sendCallback(callId: callbackId, ok: false, payload: ["error": "无效的常用筛选"])
+                return
+            }
+            var payload: [String: Any] = ["value": validShelfHabit(raw) as Any? ?? NSNull()]
+            if action == "setShelfHabit" { payload["saved"] = true }
+            sendCallback(callId: callbackId, ok: true, payload: payload)
         case "pickFiles":
             handlePickFiles(params: params, callbackId: callbackId)
         case "shareFile":
@@ -119,6 +154,15 @@ final class NativeBridge: NSObject, WKScriptMessageHandler, UIDocumentPickerDele
                 )
             }
         }
+    }
+
+    private func validShelfHabit(_ raw: Any?) -> [String: Any]? {
+        guard let value = raw as? [String: Any], value.count == 2,
+              let filter = value["filter"] as? String,
+              ["all", "reading", "unread", "done"].contains(filter),
+              let offline = value["offline"] as? NSNumber,
+              CFGetTypeID(offline) == CFBooleanGetTypeID() else { return nil }
+        return ["filter": filter, "offline": offline.boolValue]
     }
 
     // MARK: - App icon (UIKit owns the per-install choice, including across server restarts)

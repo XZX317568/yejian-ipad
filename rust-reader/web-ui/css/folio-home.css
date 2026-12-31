@@ -389,3 +389,13 @@
 .folio-grid > .folio-volume:only-child:has(.folio-offline) .folio-detail { padding-block: 2px 6px; }
 .folio-grid > .folio-volume:only-child .folio-offline > div { max-height: min(42vh, 20rem); }
 .folio-offline button[aria-current] small { color: var(--accent-text); }
+
+/* A quiet inline choice, not a settings panel. */
+.folio-habit { flex: 1 0 100%; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+.folio-habit-copy, .folio-habit-status { font-size: var(--ui-label); color: var(--ink-2); overflow-wrap: anywhere; }
+.folio-habit-actions { display: flex; flex-wrap: wrap; gap: 4px 8px; min-width: 0; }
+.folio-habit-actions button { min-width: 44px; min-height: var(--ui-hit); padding: 8px 12px; font-size: var(--ui-label); white-space: normal; overflow-wrap: anywhere; }
+.folio-habit-actions button:not(:disabled) { color: var(--accent-text); background: var(--ui-muted); }
+.folio-habit-actions button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.folio-habit-status, .folio-habit-scope { flex-basis: 100%; }
+.folio-habit-scope { font-size: var(--ui-note); color: var(--ink-2); overflow-wrap: anywhere; }

@@ -39,3 +39,7 @@
 
 <code>app/</code> 的 Flutter 产品和界面代码继续冻结。<code>app/rust/sync_host</code> 是当前 Rust 工程已有的传输层路径依赖，本规格允许只读复用，不在旧 app 目录内改它。
 
+
+## 本阶段候选
+
+常用书架：主验收见 [14](14-product-gaps.md)，设备本地窄桥和取消/暂看语义见 [11](11-decisions-and-retractions.md)。本单提供候选及针对性证据，独立证伪后才做最终看板复盘；保留上一阶段报告与 10 的索引。
