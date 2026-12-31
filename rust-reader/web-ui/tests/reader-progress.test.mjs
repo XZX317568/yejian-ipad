@@ -71,6 +71,7 @@ function fixture(prefs = { spread: 'single' }, journal = new Map(), geometry = f
     if (geometry) {
       const heights = [...html.matchAll(/data-strip-idx="\d+" style="min-height:([\d.]+)px/g)].map(m => Number(m[1]));
       slots.forEach((slot, i) => {
+        slot.dataset = { stripIdx: String(i) };
         slot.style.minHeight = `${heights[i]}px`;
         Object.defineProperties(slot, {
           offsetHeight: { get: () => Math.max(parseFloat(slot.style.minHeight) || 0,
@@ -319,6 +320,22 @@ test('旧解码、退出和重建回调不动新画布；坏图重试保留原�
   assert.equal(f.stage.scrollTop, before);
   assert.equal(f.session().chapterKey, 'next');
   assert.equal(f.session().currentPage, 1);
+  await f.ui.closeReader();
+});
+
+test('条漫窗口重建消费最新跳页而非延迟前旧锚点，缓存尺寸也能重算', async () => {
+  const f = onlineReader('webtoon', {}, true);
+  Object.assign(f.window, { innerWidth: 400, innerHeight: 600 });
+  await f.openOnline({ onlinePages: pages(5), startPage: 2, pageFraction: 0.625 });
+  for (let i = 0; i < 5; i++) { f.images.get(i).load(undefined, 800, 2344); await tick(); }
+  f.stage.clientWidth = 300; f.window.innerWidth = 300;
+  f.window.dispatchEvent(new Event('resize'));
+  f.jump(3); f.run(120);
+  assert.equal(f.session().currentPage, 3);
+  assert.equal(f.session().pageFraction, 0);
+  const slot = f.stage.querySelector('.strip-page-slot[data-strip-idx="3"]');
+  assert.equal(slot.offsetHeight, 879);
+  assert.equal(f.stage.scrollTop, slot.offsetTop);
   await f.ui.closeReader();
 });
 
