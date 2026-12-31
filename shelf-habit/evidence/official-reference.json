@@ -1,0 +1,31 @@
+[
+  {
+    "url": "https://aidoku.app/release-notes/v0.8/",
+    "status": 200,
+    "snippets": [
+      "\t\t\t\t\t\t\t\t\tList mode, additional filter options, persistent filters, and improved multi-select."
+    ]
+  },
+  {
+    "url": "https://raw.githubusercontent.com/mihonapp/mihon/v0.21.3/domain/src/main/java/tachiyomi/domain/library/service/LibraryPreferences.kt",
+    "status": 200,
+    "snippets": [
+      {
+        "line": 76,
+        "text": "    val filterDownloaded: Preference<TriState> = preferenceStore.getEnum("
+      },
+      {
+        "line": 81,
+        "text": "    val filterUnread: Preference<TriState> = preferenceStore.getEnum(\"pref_filter_library_unread_v2\", TriState.DISABLED)"
+      },
+      {
+        "line": 83,
+        "text": "    val filterStarted: Preference<TriState> = preferenceStore.getEnum("
+      },
+      {
+        "line": 93,
+        "text": "    val filterCompleted: Preference<TriState> = preferenceStore.getEnum("
+      }
+    ]
+  }
+]

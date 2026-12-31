@@ -1,0 +1,62 @@
+output {"run":"\\runtime\\android-r8oiLt","report":"\\evidence\\android-ktY7fq","kind":"android"}
+backend {"ui":"base","pid":11568,"port":"55760"}
+seed {"works":3,"localVolumes":3,"aliasSameArchive":true}
+backend {"ui":"base","pid":22356,"port":"62902"}
+before-cold {"query":"","filters":["all"],"titles":["海上来信","海灯纪事","海岸漫游"],"counts":["3","2","1","0"],"filterClicks":2}
+backend {"ui":"candidate","pid":32052,"port":"54889"}
+saved {"query":"海","filters":["offline","reading"],"titles":["海灯纪事"],"counts":["2","1","1","0"],"habit":"常用：在读 · 只看离线 已是常用 使用常用 暂看全部 不再记住 已记住；重开使用这组筛选","payload":{"filter":"reading","offline":true}}
+reader-return {"page":3,"query":"海","filters":["offline","reading"],"titles":["海灯纪事"],"counts":["2","1","1","0"],"habit":"常用：在读 · 只看离线 已是常用 使用常用 暂看全部 不再记住 已记住；重开使用这组筛选"}
+backend {"ui":"candidate","pid":29520,"port":"61706"}
+candidate-cold {"query":"","filters":["offline","reading"],"titles":["海岸漫游","海灯纪事"],"counts":["2","2","0","0"],"habit":"常用：在读 · 只看离线 已是常用 暂看全部 不再记住","filterClicks":0,"freshlyMatchingLocal":true,"portChanged":true}
+one-step-all {"clicks":1,"savedUnchanged":true}
+detail-return {"scopeKept":true}
+backend {"ui":"candidate","pid":7964,"port":"49219"}
+empty-cold {"query":"","filters":["done","offline"],"titles":[],"counts":["2","2","0","0"],"habit":"常用：已读 · 只看离线 已是常用 暂看全部 不再记住"}
+backend {"ui":"candidate","pid":27916,"port":"49161"}
+cancel-cold {"query":"","filters":["all"],"titles":["海灯纪事","海岸漫游","海上来信"],"counts":["3","3","0","0"],"habit":"把这组筛选留到下次 记作常用","payload":null}
+narrow-apple {"overflow":0,"buttons":[{"text":"只看离线","w":284,"h":44,"overflow":0},{"text":"全部2","w":140,"h":49,"overflow":0},{"text":"在读2","w":140,"h":49,"overflow":0},{"text":"未读0","w":140,"h":49,"overflow":0},{"text":"已读0","w":140,"h":49,"overflow":0},{"text":"暂看全部","w":136,"h":57,"overflow":0},{"text":"不再记住","w":136,"h":57,"overflow":0}]}
+node:internal/modules/run_main:107
+    triggerUncaughtException(
+    ^
+
+locator.click: Timeout 10000ms exceeded.
+Call log:
+  - waiting for locator('.folio-habit [data-action="habit-save"]')
+    - locator resolved to <button disabled type="button" data-action="habit-save">已是常用</button>
+  - attempting click action
+    2 × waiting for element to be visible, enabled and stable
+      - element is not enabled
+    - retrying click action
+    - waiting 20ms
+    2 × waiting for element to be visible, enabled and stable
+      - element is not enabled
+    - retrying click action
+      - waiting 100ms
+    19 × waiting for element to be visible, enabled and stable
+       - element is not enabled
+     - retrying click action
+       - waiting 500ms
+
+    at action (D:\Documents\aidoku-worktrees\kettu-session-341844-b22cd86a\shelf-habit\accept.mjs:37:76)
+    at D:\Documents\aidoku-worktrees\kettu-session-341844-b22cd86a\shelf-habit\accept.mjs:178:13 {
+  log: [
+    `  - waiting for locator('.folio-habit [data-action="habit-save"]')`,
+    '    - locator resolved to <button disabled type="button" data-action="habit-save">已是常用</button>',
+    '  - attempting click action',
+    '    2 × waiting for element to be visible, enabled and stable',
+    '      - element is not enabled',
+    '    - retrying click action',
+    '    - waiting 20ms',
+    '    2 × waiting for element to be visible, enabled and stable',
+    '      - element is not enabled',
+    '    - retrying click action',
+    '      - waiting 100ms',
+    '    19 × waiting for element to be visible, enabled and stable',
+    '       - element is not enabled',
+    '     - retrying click action',
+    '       - waiting 500ms'
+  ],
+  name: 'TimeoutError'
+}
+
+Node.js v24.16.0

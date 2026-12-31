@@ -1,0 +1,24 @@
+output {"run":"\\runtime\\android-SddENN","report":"\\evidence\\android-QbzmdL","kind":"android"}
+backend {"ui":"base","pid":32908,"port":"56053"}
+seed {"works":3,"localVolumes":3,"aliasSameArchive":true}
+backend {"ui":"base","pid":7564,"port":"50905"}
+before-cold {"query":"","filters":["all"],"titles":["海上来信","海灯纪事","海岸漫游"],"counts":["3","2","1","0"],"filterClicks":2}
+backend {"ui":"candidate","pid":23384,"port":"51073"}
+saved {"query":"海","filters":["offline","reading"],"titles":["海灯纪事"],"counts":["2","1","1","0"],"habit":"常用：在读 · 只看离线 已是常用 使用常用 暂看全部 不再记住 已记住；重开使用这组筛选","payload":{"filter":"reading","offline":true}}
+reader-return {"page":3,"query":"海","filters":["offline","reading"],"titles":["海灯纪事"],"counts":["2","1","1","0"],"habit":"常用：在读 · 只看离线 已是常用 使用常用 暂看全部 不再记住 已记住；重开使用这组筛选"}
+backend {"ui":"candidate","pid":12540,"port":"49927"}
+candidate-same-shelf-cold {"query":"","filters":["offline","reading"],"titles":["海灯纪事"],"counts":["2","1","1","0"],"habit":"常用：在读 · 只看离线 已是常用 暂看全部 不再记住","filterClicks":0,"portChanged":true}
+backend {"ui":"candidate","pid":19804,"port":"60900"}
+candidate-cold {"query":"","filters":["offline","reading"],"titles":["海岸漫游","海灯纪事"],"counts":["2","2","0","0"],"habit":"常用：在读 · 只看离线 已是常用 暂看全部 不再记住","filterClicks":0,"freshlyMatchingLocal":true,"portChanged":true}
+one-step-all {"clicks":1,"savedUnchanged":true}
+detail-return {"scopeKept":true}
+backend {"ui":"candidate","pid":27712,"port":"58532"}
+empty-cold {"query":"","filters":["done","offline"],"titles":[],"counts":["2","2","0","0"],"habit":"常用：已读 · 只看离线 已是常用 暂看全部 不再记住"}
+backend {"ui":"candidate","pid":21868,"port":"62654"}
+cancel-cold {"query":"","filters":["all"],"titles":["海灯纪事","海岸漫游","海上来信"],"counts":["3","3","0","0"],"habit":"把这组筛选留到下次 记作常用","payload":null}
+narrow-apple {"overflow":0,"buttons":[{"text":"只看离线","w":284,"h":44,"overflow":0},{"text":"全部2","w":140,"h":49,"overflow":0},{"text":"在读2","w":140,"h":49,"overflow":0},{"text":"未读0","w":140,"h":49,"overflow":0},{"text":"已读0","w":140,"h":49,"overflow":0},{"text":"暂看全部","w":136,"h":57,"overflow":0},{"text":"不再记住","w":136,"h":57,"overflow":0}]}
+narrow-google {"overflow":0,"buttons":[{"text":"只看离线","w":284,"h":48,"overflow":0},{"text":"全部2","w":140,"h":49,"overflow":0},{"text":"在读2","w":140,"h":49,"overflow":0},{"text":"未读0","w":140,"h":49,"overflow":0},{"text":"已读0","w":140,"h":49,"overflow":0},{"text":"暂看全部","w":136,"h":57,"overflow":0},{"text":"不再记住","w":136,"h":57,"overflow":0}]}
+private-cold {"noRestore":true,"noWrites":true}
+offline {"upstreamAfterDisconnect":0,"sourceReadRequests":0}
+finish {"kind":"android","report":"\\evidence\\android-QbzmdL","writes":6}
+exit=0 duration_seconds=14.5411263

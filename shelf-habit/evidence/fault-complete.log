@@ -1,0 +1,9 @@
+output {"run":"\\runtime\\android-V8FDX2","report":"\\evidence\\android-oFWVfK","kind":"android"}
+backend {"ui":"candidate","pid":6716,"port":"59704"}
+seed {"works":3,"localVolumes":3,"aliasSameArchive":true}
+write-failed-ui {"query":"","filters":["done","offline"],"titles":[],"counts":["2","1","1","0"],"habit":"常用：在读 · 只看离线；当前临时查看 更新常用 使用常用 暂看全部 不再记住 未能记住，当前筛选仅本次有效；请重试"}
+cancel-failed-ui {"query":"","filters":["done","offline"],"titles":[],"counts":["2","1","1","0"],"habit":"常用：在读 · 只看离线；当前临时查看 更新常用 使用常用 暂看全部 不再记住 取消失败，原常用保留；请重试"}
+late-receipt-new-render {"query":"","filters":["done","offline"],"titles":[],"counts":["2","1","1","0"],"habit":"常用：已读 · 只看离线 已是常用 暂看全部 不再记住 已记住；重开使用这组筛选"}
+late-read-new-render {"query":"","filters":["done","offline"],"titles":[],"counts":["2","1","1","0"],"habit":"常用：已读 · 只看离线 已是常用 暂看全部 不再记住"}
+fault-finish {"falseSuccess":false,"originalSavedPreserved":true}
+exit=0 duration_seconds=7.9492576

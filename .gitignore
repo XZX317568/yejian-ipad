@@ -25,3 +25,9 @@ preview/design-20261123/review-notes.json
 preview/design-20261123/app-review-notes.json
 **/Dtmpcheck.json
 .alma-snapshots
+shelf-habit/base/
+shelf-habit/candidate/
+shelf-habit/runtime/
+session-evidence/
+!shelf-habit/evidence/*.log
+!shelf-habit/evidence/*.json

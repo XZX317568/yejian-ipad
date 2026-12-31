@@ -1,0 +1,788 @@
+diff --git a/docs/spec/00-index.md b/docs/spec/00-index.md
+index d33ab23..8ece7fc 100644
+--- a/docs/spec/00-index.md
++++ b/docs/spec/00-index.md
+@@ -39,3 +39,7 @@
+ 
+ <code>app/</code> 的 Flutter 产品和界面代码继续冻结。<code>app/rust/sync_host</code> 是当前 Rust 工程已有的传输层路径依赖，本规格允许只读复用，不在旧 app 目录内改它。
+ 
++
++## 本阶段候选
++
++常用书架：主验收见 [14](14-product-gaps.md)，设备本地窄桥和取消/暂看语义见 [11](11-decisions-and-retractions.md)。本单提供候选及针对性证据，独立证伪后才做最终看板复盘；保留上一阶段报告与 10 的索引。
+diff --git a/docs/spec/11-decisions-and-retractions.md b/docs/spec/11-decisions-and-retractions.md
+index 569249f..3e7e4a9 100644
+--- a/docs/spec/11-decisions-and-retractions.md
++++ b/docs/spec/11-decisions-and-retractions.md
+@@ -104,3 +104,12 @@
+ - 2026-12-31 · 同书实测：两个扩展把同一组分篇分别编号为 2.1/2.2 和 2/2。旧备读仅能选择 1 或 3，无法在后一段停下。按连读顺序选实际终点，以章节键提交；不按话号合并、不猜付费标记，不改变扩展授权和网络策略。
+ - 2026-12-31 · 实站 .aix 下载中断后已存 1/12 页，冷启时原任务和下一条均报缺 URL，手动暂停项保持暂停。下载恢复按作品和章节键补齐扩展所需上下文。页表临时引用仍只在进程内有效；用本地传输完整性校验区分可复用的完整页和需重取的残片，不依赖随机引用或仅凭文件长度。
+ - 2026-12-31 · [独立探针](../../reports/mooring-probe-before.log#L11)确认首个响应缺失 PNG 全部图像数据也会被签收，重启后成品第 2 页无法解码。改为复用书库的 PNG/JPEG/WebP 解码能力，按原重试预算处理，只有校验过的字节才能作为新断点。页表缩短时先清点可用页，再给出失败进度。
++
++## 常用书架 · 2027-01-01 目标契约
++
++- 仅显式「记作常用 / 更新常用」持久化 {filter: all|reading|unread|done, offline: boolean}。只允许这两个字段，不存关键词、书目、进度、隐私输入或筛选结果。
++- Android 用受当前本机页面限制的 getShelfHabit/setShelfHabit 窄桥与应用私有偏好（commit 后回执）；iPad 同名桥用当前主框架回环 origin 校验、UserDefaults 与读回核验。键 reader.shelfHabit 不进 Rust 库、HTTP、同步或备份；回环端口不参与设备键。
++- 浏览器/缺少该能力的旧壳只在当前同源 localStorage 保存，界面注明当前地址范围。支持桥的移动壳存储失败不得降级冒充成功。
++- 冷启动只恢复组合，取最新 Rust 书架重筛。「暂看全部」清本次三个条件，保留常用；「不再记住」清设备常用，本次筛选不动，下次默认全部。未保存者行为不变。
++- 无痕不恢复、不保存、不取消。加载和写回均有选择版本保护；写请求串行，新选择优先，迟到读取/回执不覆盖新条件或报告成当前保存。存储异常留原选择并给出失败反馈。
++- 搜索、详情返回、阅读回架、动态计数、作品身份隔离和明确离线章节沿用原语义。空命中与空书架仍能一步看全部及取消常用；两个主题、窄屏和大字使用原令牌与热区。
+diff --git a/docs/spec/14-product-gaps.md b/docs/spec/14-product-gaps.md
+index c4c26c2..877f0a4 100644
+--- a/docs/spec/14-product-gaps.md
++++ b/docs/spec/14-product-gaps.md
+@@ -17,13 +17,11 @@
+ 
+ ## 当前主验收
+ 
+-复盘后以「下一步」重新选题，不重复下列已验路径。新阶段替换本节，上一阶段证据归入 10；清空旧复盘正文再开展新阶段。
+-
+-- 阶段：下载中断 · 重启后接着下
+-- 维度：离线能力
+-- 最大差距：已完成的卷能离线读，未完成的队列能否跨进程只补缺页、保留原章节和暂停意图，尚无同条件证据。
+-- 用户收益：重开页间不用手动再找一遍原书；可信的已存页不重取，损坏页不混进离线卷，暂停的任务仍由读者决定何时继续。
+-- 验收动作：隔离书库同时保留已完成、部分下载、排队、暂停的任务，打断后换进程，逐页核对取图次数、章节键、队列与实际画面；区分 Aidoku 冷目录、Suwayomi 和夹具，完成后断源实读。
++- 阶段：常用书架 · 明确记住组合筛选
++- 维度：书架与追更
++- 最大差距：混合书架里，读者跨次找回在读且离线可读的书仍要重选两次；现有筛选仅保留本次访问。
++- 用户收益：明确记作常用后重开直接按当前书架重筛，一步暂看全部；永久取消和临时查看语义分开，无保存者仍显示全部。
++- 验收动作：同一隔离合成混合书架、真实 Rust 与共享 Web UI，采改前及候选的跨进程冷启、换端口桥模拟、正确正文页与返回、动态计数、空态出口及双主题窄屏大字；只持久化阅读枚举和离线布尔值，拒绝无痕、非法值、迟到回执与失败误报。Android/iPad 原生实测由独立验证另行取得。
+ 
+ ## 局部待办池
+ 
+@@ -38,11 +36,7 @@
+ 
+ ## 阶段复盘
+ 
+-- 改前：[真实 .aix 在 1/12 页被打断](../../reports/mooring-aix-before.log#L4)后原话和排队项都失败；[夹具坏页与换图](../../reports/mooring-before.log#L7)被误当作正常页封卷。
+-- 改后：[两种真实扩展同站实读](../../reports/mooring-comparison.md#L11)重开后完成两段、暂停项不动，断源从上篇第 2 页读到下篇末页。可计数夹具只补不可信页；代价是首次取图多一次解码、旧临时页无可信凭据要重取。
+-- 独立证伪：[首轮拒绝收口，按原反例复判](../../reports/mooring-independent.md#L11)，首次响应缺失图像数据的 P1、缩表后进度失实的 P2 均关闭。主控执行程序，独立复核者设计反例、审原始结果与画面。
+-- 剩余差距：同站两条路径不代表来源广度。桌面测试不能替代移动端生命周期或同机竞品比较。最终解码修订另用[真实归档回放](../../reports/mooring-captured.log#L6)验证，不算新实站；同址同上下文换内容无法只凭本地记录识别。
+-- 下一步：优先补书架与追更中已证实落后的常用筛选。让读者跨冷启找回常用组合，也能一步看回全部；用同一混合书架比较旧版重筛步骤、空结果恢复和两种主题的大字可用性。真实来源下一批选独立中文站与条漫，不再以同站扩展数充当广度。
++候选实施及针对性证据由本单交付。独立证伪由用户另派；取得报告后再补本节并运行 --review，不自签、不改六项竞品等级。上一阶段下载中断的原始证据保留在 10:153–157 及原 reports/mooring-*，本轮不重复下载恢复。
+ 
+ ## 竞品资料
+ 
+diff --git a/rust-reader/platform/android/app/src/main/java/app/yejian/reader/NativeUiBridge.java b/rust-reader/platform/android/app/src/main/java/app/yejian/reader/NativeUiBridge.java
+index a4cfaad..05380bd 100644
+--- a/rust-reader/platform/android/app/src/main/java/app/yejian/reader/NativeUiBridge.java
++++ b/rust-reader/platform/android/app/src/main/java/app/yejian/reader/NativeUiBridge.java
+@@ -109,6 +109,60 @@ final class NativeUiBridge {
+         });
+     }
+ 
++    private static final String SHELF_HABIT_KEY = "reader.shelfHabit";
++
++    private static JSONObject shelfHabitValue(String raw) throws JSONException {
++        if (raw == null || raw.isEmpty()) return null;
++        if (raw.length() > 100) throw new JSONException("无效常用筛选");
++        JSONObject value = new JSONObject(raw);
++        Object filter = value.get("filter"), offline = value.get("offline");
++        if (value.length() != 2 || !(filter instanceof String) || !(offline instanceof Boolean)
++                || !("all".equals(filter) || "reading".equals(filter)
++                || "unread".equals(filter) || "done".equals(filter))) {
++            throw new JSONException("无效常用筛选");
++        }
++        return new JSONObject().put("filter", filter).put("offline", offline);
++    }
++
++    @JavascriptInterface
++    public void getShelfHabit(String callbackId) {
++        shelfHabitCall(null, false, callbackId);
++    }
++
++    @JavascriptInterface
++    public void setShelfHabit(String raw, String callbackId) {
++        shelfHabitCall(raw, true, callbackId);
++    }
++
++    private void shelfHabitCall(String raw, boolean write, String callbackId) {
++        activity.runOnUiThread(() -> {
++            if (activity.isClosedOrDestroyed() || !activity.isOnHomeOrigin() || io.isShutdown()) {
++                dispatchCallback(callbackId, false, new JSONObject());
++                return;
++            }
++            io.execute(() -> {
++                try {
++                    android.content.SharedPreferences prefs = activity.getPreferences(android.content.Context.MODE_PRIVATE);
++                    if (write) {
++                        JSONObject value = shelfHabitValue(raw);
++                        android.content.SharedPreferences.Editor editor = prefs.edit();
++                        if (value == null) editor.remove(SHELF_HABIT_KEY);
++                        else editor.putString(SHELF_HABIT_KEY, value.toString());
++                        if (!editor.commit()) throw new IOException("常用筛选未落盘");
++                    }
++                    JSONObject actual = shelfHabitValue(prefs.getString(SHELF_HABIT_KEY, ""));
++                    JSONObject payload = new JSONObject().put("value", actual == null ? JSONObject.NULL : actual);
++                    if (write) payload.put("saved", true);
++                    dispatchCallback(callbackId, true, payload);
++                } catch (JSONException | IOException | RuntimeException error) {
++                    JSONObject payload = new JSONObject();
++                    putQuietly(payload, "error", "常用筛选存储失败，请重试");
++                    dispatchCallback(callbackId, false, payload);
++                }
++            });
++        });
++    }
++
+     @JavascriptInterface
+     public void setStatusBarHidden(boolean hidden) {
+         activity.runOnUiThread(() -> {
+diff --git a/rust-reader/platform/ios/Yejian/NativeBridge.swift b/rust-reader/platform/ios/Yejian/NativeBridge.swift
+index 38ce663..39e109d 100644
+--- a/rust-reader/platform/ios/Yejian/NativeBridge.swift
++++ b/rust-reader/platform/ios/Yejian/NativeBridge.swift
+@@ -1,4 +1,5 @@
+ import Foundation
++import CoreFoundation
+ import UIKit
+ import UniformTypeIdentifiers
+ import WebKit
+@@ -86,6 +87,40 @@ final class NativeBridge: NSObject, WKScriptMessageHandler, UIDocumentPickerDele
+                 let saved = UserDefaults.standard.string(forKey: key) ?? ""
+                 sendCallback(callId: callbackId, ok: true, payload: ["value": saved])
+             }
++        case "getShelfHabit", "setShelfHabit":
++            guard let callbackId else { return }
++            let origin = message.frameInfo.securityOrigin
++            guard message.frameInfo.isMainFrame, let server = serverInfoProvider(),
++                  origin.protocol == server.entryURL.scheme, origin.host == server.entryURL.host,
++                  origin.port == Int(server.port) else {
++                sendCallback(callId: callbackId, ok: false, payload: ["error": "请在页间书架中操作"])
++                return
++            }
++            let key = "reader.shelfHabit"
++            let prefs = UserDefaults.standard
++            if action == "setShelfHabit" {
++                if params["value"] is NSNull {
++                    prefs.removeObject(forKey: key)
++                } else {
++                    guard let value = validShelfHabit(params["value"]) else {
++                        sendCallback(callId: callbackId, ok: false, payload: ["error": "无效的常用筛选"])
++                        return
++                    }
++                    prefs.set(value, forKey: key)
++                }
++                guard prefs.synchronize() else {
++                    sendCallback(callId: callbackId, ok: false, payload: ["error": "常用筛选未落盘，请重试"])
++                    return
++                }
++            }
++            let raw = prefs.object(forKey: key)
++            guard raw == nil || validShelfHabit(raw) != nil else {
++                sendCallback(callId: callbackId, ok: false, payload: ["error": "无效的常用筛选"])
++                return
++            }
++            var payload: [String: Any] = ["value": validShelfHabit(raw) as Any? ?? NSNull()]
++            if action == "setShelfHabit" { payload["saved"] = true }
++            sendCallback(callId: callbackId, ok: true, payload: payload)
+         case "pickFiles":
+             handlePickFiles(params: params, callbackId: callbackId)
+         case "shareFile":
+@@ -121,6 +156,15 @@ final class NativeBridge: NSObject, WKScriptMessageHandler, UIDocumentPickerDele
+         }
+     }
+ 
++    private func validShelfHabit(_ raw: Any?) -> [String: Any]? {
++        guard let value = raw as? [String: Any], value.count == 2,
++              let filter = value["filter"] as? String,
++              ["all", "reading", "unread", "done"].contains(filter),
++              let offline = value["offline"] as? NSNumber,
++              CFGetTypeID(offline) == CFBooleanGetTypeID() else { return nil }
++        return ["filter": filter, "offline": offline.boolValue]
++    }
++
+     // MARK: - App icon (UIKit owns the per-install choice, including across server restarts)
+ 
+     private func sendIconState(_ callbackId: String) {
+diff --git a/rust-reader/web-ui/css/folio-home.css b/rust-reader/web-ui/css/folio-home.css
+index da0ca97..4a4b284 100644
+--- a/rust-reader/web-ui/css/folio-home.css
++++ b/rust-reader/web-ui/css/folio-home.css
+@@ -389,3 +389,13 @@
+ .folio-grid > .folio-volume:only-child:has(.folio-offline) .folio-detail { padding-block: 2px 6px; }
+ .folio-grid > .folio-volume:only-child .folio-offline > div { max-height: min(42vh, 20rem); }
+ .folio-offline button[aria-current] small { color: var(--accent-text); }
++
++/* A quiet inline choice, not a settings panel. */
++.folio-habit { flex: 1 0 100%; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
++.folio-habit-copy, .folio-habit-status { font-size: var(--ui-label); color: var(--ink-2); overflow-wrap: anywhere; }
++.folio-habit-actions { display: flex; flex-wrap: wrap; gap: 4px 8px; min-width: 0; }
++.folio-habit-actions button { min-width: 44px; min-height: var(--ui-hit); padding: 8px 12px; font-size: var(--ui-label); white-space: normal; overflow-wrap: anywhere; }
++.folio-habit-actions button:not(:disabled) { color: var(--accent-text); background: var(--ui-muted); }
++.folio-habit-actions button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
++.folio-habit-status, .folio-habit-scope { flex-basis: 100%; }
++.folio-habit-scope { font-size: var(--ui-note); color: var(--ink-2); overflow-wrap: anywhere; }
+diff --git a/rust-reader/web-ui/js/app.js b/rust-reader/web-ui/js/app.js
+index 2906ead..bf94d20 100644
+--- a/rust-reader/web-ui/js/app.js
++++ b/rust-reader/web-ui/js/app.js
+@@ -15,6 +15,7 @@ import { initAppIcon } from './app-icons.js';
+ import { initializeVault } from './views/library-vault.js';
+ import { watchMigrationProgress } from './views/migration-progress.js';
+ import { renderFolioHome } from './views/folio-home.js';
++import { shelfHabit } from './views/shelf-habit.js';
+ import { shelfView } from './views/folio-shelf-filter.js';
+ import { prepareHomeShelf } from './views/library-resume.js?sumi=3';
+ import { detachLibraryHeader } from './views/library-controls.js?sumi=3';
+@@ -736,13 +737,11 @@ function bindShellEvents() {
+     } else if (topic === 'update-count') {
+       renderNavigation();
+     } else if (topic === 'incognito') {
++      shelfHabit.privacyChanged();
+       homeView = shelfView();
+       if (store.route !== 'home') return;
+-      if (store.incognito) {
+-        document.querySelectorAll('.position-notice, .position-status').forEach(node => node.remove());
+-      } else if (!isReaderOpen()) {
+-        renderActiveView();
+-      }
++      if (store.incognito) document.querySelectorAll('.position-notice, .position-status').forEach(node => node.remove());
++      if (!isReaderOpen()) renderActiveView();
+     } else if (topic === 'theme') {
+       renderNavigation();
+       pulseHeaderFrog('wink');
+diff --git a/rust-reader/web-ui/js/bridge.js b/rust-reader/web-ui/js/bridge.js
+index 04366ab..5227dfb 100644
+--- a/rust-reader/web-ui/js/bridge.js
++++ b/rust-reader/web-ui/js/bridge.js
+@@ -5,6 +5,7 @@
+    ========================================================================== */
+ 
+ import { api } from './api.js';
++import { parseShelfHabit, shelfHabitValue, sameShelfHabit } from './shelf-habit-value.js';
+ 
+ const pendingCalls = new Map();
+ let callCounter = 0;
+@@ -144,7 +145,7 @@ function hasValidCookies(cookies) {
+   return false;
+ }
+ 
+-function postNative(action, params = {}, expectReply = false) {
++function postNative(action, params = {}, expectReply = false, timeoutMs = 120000) {
+   ensureNativeCallback();
+   const handler = getNativeHandler();
+   if (!handler) return Promise.resolve(null);
+@@ -161,7 +162,7 @@ function postNative(action, params = {}, expectReply = false) {
+     const timer = setTimeout(() => {
+       pendingCalls.delete(id);
+       reject(new Error('原生桥接响应超时'));
+-    }, 120000);
++    }, timeoutMs);
+     pendingCalls.set(id, {
+       resolve: (val) => { clearTimeout(timer); resolve(val); },
+       reject: (err) => { clearTimeout(timer); reject(err); },
+@@ -210,11 +211,63 @@ function browserPickFiles({ accept = '.cbz,.cbr,.cbt,.zip', multiple = true } =
+   });
+ }
+ 
++const HABIT_KEY = 'reader.shelfHabit';
++let habitBackend;
++async function habitStorage() {
++  if (habitBackend) return habitBackend;
++  const native = getAndroidNativeBridge();
++  if (typeof native?.getShelfHabit === 'function' && typeof native?.setShelfHabit === 'function') {
++    return habitBackend = {
++      scope:'设备本地',
++      read:() => callAndroidAsync(id => native.getShelfHabit(id), 3000),
++      write:value => callAndroidAsync(id => native.setShelfHabit(value == null ? '' : JSON.stringify(value), id), 3000),
++    };
++  }
++  if (isIosNative()) {
++    try {
++      const initial = await postNative('getShelfHabit', {}, true, 3000);
++      let first = true;
++      return habitBackend = {scope:'设备本地',
++        read:async () => { if (first) { first = false; return initial; } return postNative('getShelfHabit', {}, true, 3000); },
++        write:value => postNative('setShelfHabit', {value}, true, 3000),
++      };
++    } catch (error) {
++      // Only a known old-shell capability rejection permits same-origin storage.
++      if (!String(error.message).includes('不支持的原生操作')) throw error;
++    }
++  }
++  return habitBackend = {scope:'仅当前浏览器或旧壳地址',
++    read:async () => ({value:parseShelfHabit(localStorage.getItem(HABIT_KEY))}),
++    write:async value => {
++      if (value == null) localStorage.removeItem(HABIT_KEY);
++      else localStorage.setItem(HABIT_KEY, JSON.stringify(value));
++      return {saved:true, value:parseShelfHabit(localStorage.getItem(HABIT_KEY))};
++    },
++  };
++}
++
+ export const bridge = {
+   isIosNative,
+   isAndroidNative,
+   hasNativeAppIcon,
+ 
++  async getShelfHabit() {
++    const backend = await habitStorage();
++    const result = await backend.read();
++    if (!result || result.ok === false || !Object.hasOwn(result,'value')) throw new Error('无法读取常用筛选');
++    return {value:parseShelfHabit(result.value), scope:backend.scope};
++  },
++
++  async setShelfHabit(input) {
++    const value = input == null ? null : shelfHabitValue(input);
++    const backend = await habitStorage();
++    const result = await backend.write(value);
++    if (result?.saved !== true || !Object.hasOwn(result,'value')) throw new Error('未能保存常用筛选');
++    const actual = parseShelfHabit(result.value);
++    if (value ? !sameShelfHabit(value,actual) : actual !== null) throw new Error('常用筛选未获存储确认');
++    return {saved:true,value:actual,scope:backend.scope};
++  },
++
+   async getUiSystem() {
+     const native = getAndroidNativeBridge();
+     if (typeof native?.getUiSystem === 'function') return native.getUiSystem();
+diff --git a/rust-reader/web-ui/js/shelf-habit-value.js b/rust-reader/web-ui/js/shelf-habit-value.js
+new file mode 100644
+--- /dev/null
++++ b/rust-reader/web-ui/js/shelf-habit-value.js
+@@ -0,0 +1,13 @@
++// The entire device-local payload: no input, identity or result cache.
++export function shelfHabitValue(value) {
++  if (!value || typeof value !== 'object' || Array.isArray(value) ||
++      Object.keys(value).length !== 2 || !Object.hasOwn(value, 'filter') ||
++      !Object.hasOwn(value, 'offline') || !['all','reading','unread','done'].includes(value.filter) ||
++      typeof value.offline !== 'boolean') throw new Error('无效的常用筛选');
++  return {filter:value.filter, offline:value.offline};
++}
++export function parseShelfHabit(raw) {
++  if (raw == null || raw === '') return null;
++  return shelfHabitValue(typeof raw === 'string' ? JSON.parse(raw) : raw);
++}
++export const sameShelfHabit = (a,b) => !!a && !!b && a.filter === b.filter && a.offline === b.offline;
+diff --git a/rust-reader/web-ui/js/views/folio-home.js b/rust-reader/web-ui/js/views/folio-home.js
+index b3f9269..fb5c4f1 100644
+--- a/rust-reader/web-ui/js/views/folio-home.js
++++ b/rust-reader/web-ui/js/views/folio-home.js
+@@ -8,6 +8,7 @@ import { store, navigate, esc, showToast } from '../state.js';
+ import { loadLibraryShelves, watchLibraryRefresh } from './library-data.js';
+ import { getVaultBookIds } from './library-vault.js';
+ import { isBookReading, isBookCompleted, shelfPercent } from './library-resume.js?sumi=3';
++import { shelfHabit } from './shelf-habit.js';
+ import { shelfView, selectBooks, shelfTools, syncShelfTools } from './folio-shelf-filter.js';
+ import { isOnlineShelfBook, mergeUnifiedShelfBooks, resumeOnlineWork } from './online-shelf.js';
+ import { openMigrationLibrary, openMigrationWork, progressText, resumeMigrationWork } from './migration.js';
+@@ -214,15 +215,15 @@ function homeMarkup(books, view, selection, { migrated, migrationFailed, localFa
+       </div>
+     </section>` : ''}
+     ${localFailed ? '' : positionNotice(books, positionsUnavailable, positionSyncIssue)}
+-    ${books.length ? shelfTools(view, selection.counts) : ''}
+-    <div class="folio-results">${books.length ? resultsMarkup(selection) : ''}</div>
++    ${books.length || shelfHabit.state.saved ? shelfTools(view, selection.counts, shelfHabit.state) : ''}
++    <div class="folio-results">${books.length || shelfHabit.state.saved ? resultsMarkup(selection) : ''}</div>
+     ${migrated?.total ? migrationShelf(migrated, migrationFailed) : ''}
+   </div>`;
+ }
+ 
+ function resultsMarkup({ recent, rest, remaining, total, offline }) {
+   const [lead, ...next] = recent;
+-  if (!total) return '<div class="folio-row"><p role="status">没有符合条件的藏书</p><button type="button" data-action="reset">清除筛选</button></div>';
++  if (!total) return '<div class="folio-row"><p role="status">没有符合条件的藏书</p><button type="button" data-action="reset">查看全部</button></div>';
+   return `
+     ${lead ? `<section class="folio-current" aria-label="${lead.reconnect ? '阅读记录' : '继续阅读'}">
+       ${volume(lead, true, offline)}
+@@ -299,6 +300,8 @@ async function renderFolioHome(container, actions, { skipFetch, isCurrent, view
+   if (!container.querySelector('.folio-home')) {
+     container.innerHTML = '<div class="shelf-loading" role="status">正在整理书架…</div>';
+   }
++  await shelfHabit.restore(view);
++  if (!current()) return;
+   const shelves = await loadLibraryShelves({ skipFetch, includeMigration: true, isCurrent: current });
+   if (!current()) return;
+   let tasks = [], installed;
+@@ -349,17 +352,25 @@ async function renderFolioHome(container, actions, { skipFetch, isCurrent, view
+ 
+   function update(limit = 24) {
+     view.limit = limit;
+-    view.query = search.value;
++    view.query = search?.value || '';
+     const selection = selectBooks(shelf, view);
+-    syncShelfTools(root, view, selection.counts);
++    syncShelfTools(root, view, selection.counts, shelfHabit.state);
+     root.querySelector('.folio-results').innerHTML = resultsMarkup(selection);
+     prepareCovers();
+   }
+   if (search) search.oninput = () => {
+     pending?.abort();
++    shelfHabit.edited();
+     update();
+   };
+ 
++  // The active render owns feedback; a late receipt updates the new controls,
++  // not a detached root left behind by a library/SSE refresh.
++  shelfHabit.observe(() => {
++    if (current() && root.isConnected !== false) {
++      update(view.limit);
++    }
++  });
+   let pending;
+   root.onclick = async event => {
+     const btn = event.target.closest('[data-action]');
+@@ -383,13 +394,24 @@ async function renderFolioHome(container, actions, { skipFetch, isCurrent, view
+           }
+           return;
+         }
++        case 'habit-save': case 'habit-cancel': {
++          const operation = shelfHabit.write(view, action === 'habit-cancel');
++          await operation;
++          return;
++        }
++        case 'habit-use':
++          shelfHabit.use(view);
++          if (search) search.value = '';
++          return update();
+         case 'filter':
++          shelfHabit.edited();
+           if (btn.dataset.filter === 'offline') view.offline = !view.offline;
+           else view.filter = btn.dataset.filter;
+           return update();
+         case 'more': return update(view.limit + 24);
+         case 'reset':
+-          Object.assign(view, shelfView());
++          shelfHabit.edited();
++          Object.assign(view, shelfView(), {habitReady:true});
+           search.value = '';
+           search.focus();
+           return update();
+diff --git a/rust-reader/web-ui/js/views/folio-shelf-filter.js b/rust-reader/web-ui/js/views/folio-shelf-filter.js
+index b8f7225..cd0b3c4 100644
+--- a/rust-reader/web-ui/js/views/folio-shelf-filter.js
++++ b/rust-reader/web-ui/js/views/folio-shelf-filter.js
+@@ -1,5 +1,6 @@
+ import { iconHtml } from '../icons.js';
+-import { esc } from '../state.js';
++import { esc, store } from '../state.js';
++import { sameShelfHabit } from '../shelf-habit-value.js';
+ import { isOnlineShelfBook } from './online-shelf.js';
+ import { chapterCaption } from './folio-offline.js';
+ import { isBookReading, isBookCompleted, pickResumeBooks } from './library-resume.js?sumi=3';
+@@ -32,7 +33,24 @@ export function selectBooks(books, view) {
+     total:matches.length, offline:view.offline };
+ }
+ 
+-export function shelfTools(view, counts) {
++export function habitTools(view, habit = {}) {
++  if (store.incognito) return '<span role="status">无痕中不记住筛选</span>';
++  const saved = habit.saved;
++  const matches = sameShelfHabit(saved,view);
++  const narrowed = view.filter !== 'all' || view.offline || !!view.query;
++  const caption = value => states[value.filter] + (value.offline ? ' · 只看离线' : ' · 不限离线');
++  return `<span class="folio-habit-copy">${saved ? '常用：' + caption(saved) : '把这组筛选留到下次'}${saved && !matches ? '；当前临时查看' : ''}</span>
++    <div class="folio-habit-actions">
++      <button type="button" data-action="habit-save"${matches && !habit.busy ? ' disabled' : ''}>${saved ? matches ? '已是常用' : '更新常用' : '记作常用'}</button>
++      ${saved && (!matches || view.query) ? '<button type="button" data-action="habit-use">使用常用</button>' : ''}
++      ${narrowed ? `<button type="button" data-action="reset">${saved ? '暂看全部' : '查看全部'}</button>` : ''}
++      ${saved ? '<button type="button" data-action="habit-cancel">不再记住</button>' : ''}
++    </div>
++    ${habit.message ? `<span role="status" class="folio-habit-status">${esc(habit.message)}</span>` : ''}
++    ${habit.scope && habit.scope !== '设备本地' ? `<small class="folio-habit-scope">${esc(habit.scope)}；换地址不恢复</small>` : ''}`;
++}
++
++export function shelfTools(view, counts, habit) {
+   return `<div class="folio-toolshelf">
+     <div class="folio-find">
+       <input type="search" aria-label="搜索藏书" placeholder="书名、作者或来源" autocomplete="off" value="${esc(view.query)}">
+@@ -41,10 +59,13 @@ export function shelfTools(view, counts) {
+     </div>
+     <div role="group" aria-label="阅读状态">${Object.entries(states).map(([key, label]) =>
+       `<button type="button" data-action="filter" data-filter="${key}" aria-pressed="${view.filter === key}">${label}<span>${counts[key]}</span></button>`).join('')}</div>
++    <div class="folio-habit" aria-label="常用筛选">${habitTools(view,habit)}</div>
+   </div>`;
+ }
+ 
+-export function syncShelfTools(root, view, counts) {
++export function syncShelfTools(root, view, counts, habit) {
++  const area = root.querySelector?.('.folio-habit');
++  if (area) area.innerHTML = habitTools(view,habit);
+   for (const button of root.querySelectorAll('[data-filter]')) {
+     const key = button.dataset.filter;
+     button.setAttribute('aria-pressed', String(key === 'offline' ? view.offline : key === view.filter));
+diff --git a/rust-reader/web-ui/js/views/shelf-habit.js b/rust-reader/web-ui/js/views/shelf-habit.js
+new file mode 100644
+--- /dev/null
++++ b/rust-reader/web-ui/js/views/shelf-habit.js
+@@ -0,0 +1,79 @@
++import { bridge } from '../bridge.js';
++import { store } from '../state.js';
++import { shelfHabitValue, sameShelfHabit } from '../shelf-habit-value.js';
++
++// One owner for the device choice. Views remain ephemeral and contain query.
++export function createShelfHabit(storage, privateMode) {
++  let observer = () => {};
++  let loaded, tail = Promise.resolve(), revision = 0, edits = 0;
++  const state = {saved:null, busy:false, message:'', scope:''};
++  function load() {
++    if (!loaded) {
++      const version = revision;
++      loaded = storage.getShelfHabit().then(({value, scope}) => {
++        if (revision !== version || privateMode()) return;
++        state.saved = value;
++        state.scope = scope;
++      }).catch(() => {
++        if (revision === version && !privateMode()) state.message = '无法读取常用，暂看全部；可重试记住';
++      });
++    }
++    return loaded;
++  }
++  return {
++    state,
++    observe(fn) { observer = fn; },
++    async restore(view) {
++      if (view.habitReady || privateMode()) return;
++      view.habitReady = true;
++      const version = revision, edit = edits;
++      await load();
++      if (version === revision && edit === edits && !privateMode() && state.saved) {
++        Object.assign(view, state.saved);
++        observer();
++      }
++    },
++    edited() { edits++; if (!state.busy) state.message = ''; },
++    privacyChanged() { revision++; edits++; loaded = undefined; state.busy = false; state.message = ''; },
++    async write(view, cancel = false) {
++      if (privateMode()) return;
++      // Project the draft, never serialize it.
++      const value = cancel ? null : shelfHabitValue({filter:view.filter, offline:view.offline});
++      const version = ++revision, edit = edits;
++      state.busy = true;
++      state.message = cancel ? '正在取消常用…' : '正在记住筛选…';
++      observer();
++      const operation = tail.catch(() => {}).then(async () => {
++        // Coalesce unsent older requests; native receipts may still arrive late.
++        if (version !== revision || privateMode()) return;
++        const result = await storage.setShelfHabit(value);
++        if (version !== revision || privateMode()) return;
++        if (result.saved !== true || (value ? !sameShelfHabit(result.value,value) : result.value !== null)) {
++          throw new Error('常用筛选未获存储确认');
++        }
++        state.saved = value;
++        state.scope = result.scope;
++        state.message = cancel ? '已取消常用；重开显示全部，本次筛选保留' :
++          edit === edits ? '已记住；重开使用这组筛选' : '已记住之前明确选择的组合；当前筛选未保存';
++      });
++      tail = operation;
++      try { await operation; }
++      catch (error) {
++        if (version === revision && !privateMode() && /超时/.test(error?.message || '')) {
++          state.message = cancel ? '取消未获确认；可重试，或重开核对常用' : '保存未获确认；可重试，或重开核对常用';
++        } else if (version === revision && !privateMode()) state.message = cancel ?
++          '取消失败，原常用保留；请重试' : '未能记住，当前筛选仅本次有效；请重试';
++      } finally {
++        if (version === revision) { state.busy = false; observer(); }
++      }
++    },
++    use(view) {
++      if (privateMode() || !state.saved) return;
++      edits++;
++      if (!state.busy) state.message = '';
++      Object.assign(view, state.saved, {query:'',limit:24});
++    },
++  };
++}
++
++export const shelfHabit = createShelfHabit(bridge, () => store.incognito);
+diff --git a/rust-reader/web-ui/tests/shelf-habit-bridge.test.mjs b/rust-reader/web-ui/tests/shelf-habit-bridge.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/rust-reader/web-ui/tests/shelf-habit-bridge.test.mjs
+@@ -0,0 +1,59 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { readFileSync } from 'node:fs';
++const value = {filter:'reading',offline:true};
++let number = 0;
++const fresh = async () => (await import('../js/bridge.js?habit='+ ++number)).bridge;
++
++test('Android 窄桥按回执确认，绝不镜像到端口存储', async () => {
++  let disk = null; const writes = [];
++  globalThis.localStorage = {getItem() { throw Error('must not use browser'); },setItem() { throw Error('must not use browser'); }};
++  globalThis.window = {sumiNative:{
++    getShelfHabit(id) { window.__yejianNativeCallback(id,true,{value:disk}); },
++    setShelfHabit(raw,id) { disk = raw ? JSON.parse(raw) : null; writes.push(disk); window.__yejianNativeCallback(id,true,{value:disk,saved:true}); },
++  }};
++  const bridge = await fresh(); assert.equal((await bridge.getShelfHabit()).value,null);
++  assert.equal((await bridge.setShelfHabit(value)).scope,'设备本地');
++  assert.deepEqual((await bridge.getShelfHabit()).value,value);
++  await assert.rejects(() => bridge.setShelfHabit({...value,query:'secret'}));
++  await bridge.setShelfHabit(null); assert.deepEqual(writes,[value,null]);
++});
++test('iPad 消息窄桥与换端口后的新页面共享同一设备记录', async () => {
++  let disk = value; const calls = [];
++  function windowForPort(port) { return {location:{port},webkit:{messageHandlers:{yejianNative:{postMessage({action,params,callbackId}) {
++    calls.push([action,params]); if(action==='setShelfHabit') disk=params.value;
++    window.__yejianNativeCallback(callbackId,true,{value:disk,...(action==='setShelfHabit'?{saved:true}:{})});
++  }}}}}; }
++  globalThis.window = windowForPort('10001'); const one = await fresh();
++  assert.deepEqual((await one.getShelfHabit()).value,value); await one.setShelfHabit({filter:'done',offline:false});
++  globalThis.window = windowForPort('10002'); const two = await fresh();
++  assert.deepEqual((await two.getShelfHabit()).value,{filter:'done',offline:false});
++  assert(calls.every(([action])=>['getShelfHabit','setShelfHabit'].includes(action)));
++});
++test('支持桥的失败不回退 localStorage，不接受虚假或非法回执', async () => {
++  let mirror = 0;
++  globalThis.localStorage = {setItem() {mirror++;}};
++  globalThis.window = {sumiNative:{getShelfHabit(id) {window.__yejianNativeCallback(id,true,{value:null});},
++    setShelfHabit(raw,id) {window.__yejianNativeCallback(id,false,{error:'disk'});} }};
++  const bridge = await fresh(); await assert.rejects(() => bridge.setShelfHabit(value)); assert.equal(mirror,0);
++  window.sumiNative.setShelfHabit = (raw,id) => window.__yejianNativeCallback(id,true,{saved:true,value:{...value,progress:2}});
++  await assert.rejects(() => bridge.setShelfHabit(value)); assert.equal(mirror,0);
++});
++test('浏览器/旧壳仅同源；写失败或读回不同都不能报成功', async () => {
++  const data = new Map(); globalThis.window = {sumiNative:{}};
++  globalThis.localStorage = {getItem:k=>data.get(k),setItem:(k,v)=>data.set(k,v),removeItem:k=>data.delete(k)};
++  const bridge = await fresh(); assert.equal((await bridge.getShelfHabit()).value,null);
++  assert.match((await bridge.setShelfHabit(value)).scope,/当前/);
++  assert.deepEqual(JSON.parse(data.get('reader.shelfHabit')),value);
++  localStorage.setItem = () => {throw Error('quota');}; await assert.rejects(() => bridge.setShelfHabit(value));
++  localStorage.getItem = () => null; localStorage.setItem = () => {}; await assert.rejects(() => bridge.setShelfHabit(value));
++});
++test('原生源码拒绝额外字段、非法布尔、非本机页面，并只存专用键', () => {
++  const java = readFileSync(new URL('../../platform/android/app/src/main/java/app/yejian/reader/NativeUiBridge.java',import.meta.url),'utf8');
++  const swift = readFileSync(new URL('../../platform/ios/Yejian/NativeBridge.swift',import.meta.url),'utf8');
++  assert.match(java,/value.length\(\) != 2/); assert.match(java,/offline instanceof Boolean/);
++  assert.match(java,/if \(!editor.commit\(\)\)/); assert.match(java,/!activity.isOnHomeOrigin\(\)/);
++  assert.match(swift,/value.count == 2/); assert.match(swift,/CFBooleanGetTypeID/);
++  assert.match(swift,/message.frameInfo.isMainFrame/); assert.match(swift,/prefs.synchronize\(\)/);
++  // These are source-contract checks, not a mobile runtime acceptance.
++});
+diff --git a/rust-reader/web-ui/tests/shelf-habit.test.mjs b/rust-reader/web-ui/tests/shelf-habit.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/rust-reader/web-ui/tests/shelf-habit.test.mjs
+@@ -0,0 +1,132 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { shelfHabitValue, parseShelfHabit } from '../js/shelf-habit-value.js';
++import { createShelfHabit } from '../js/views/shelf-habit.js';
++import { habitTools, shelfView } from '../js/views/folio-shelf-filter.js';
++import { store } from '../js/state.js';
++
++const reading = {filter:'reading', offline:true};
++const unread = {filter:'unread', offline:false};
++const deferred = () => { let resolve, reject; const promise = new Promise((a,b) => {resolve=a;reject=b;}); return {promise,resolve,reject}; };
++const ack = value => ({saved:true,value,scope:'设备本地'});
++function fixture(value = reading) {
++  let saved = value, privateMode = false;
++  const writes = [];
++  const storage = {getShelfHabit:async () => ({value:saved,scope:'设备本地'}),
++    setShelfHabit:async value => { saved = value; writes.push(value); return ack(value); }};
++  return {storage, writes, controller:createShelfHabit(storage, () => privateMode),
++    private(on) { privateMode = on; }, get saved() { return saved; }};
++}
++
++test('严格只接受两字段；未知枚举、伪布尔及额外输入不能落盘', () => {
++  assert.deepEqual(parseShelfHabit(JSON.stringify(reading)),reading);
++  for (const bad of [null,[],{}, {filter:'READING',offline:true},{filter:'reading',offline:1},
++    {...reading, query:'秘密'}, {...reading,bookId:'x'}, {...reading,progress:1}]) assert.throws(() => shelfHabitValue(bad));
++  assert.equal(parseShelfHabit(''),null);
++  assert.throws(() => parseShelfHabit('bad'));
++});
++test('恢复仅组合；明确保存投影，不存查询或书目；取消本次不变', async () => {
++  const f = fixture(), view = shelfView();
++  await f.controller.restore(view);
++  assert.equal(view.query,''); assert.equal(view.filter,'reading'); assert.equal(view.offline,true);
++  Object.assign(view, unread, {query:'绝不持久化',bookId:'x',progress:20});
++  f.controller.edited(); await f.controller.write(view);
++  assert.deepEqual(f.saved,unread);
++  await f.controller.write(view,true);
++  assert.equal(f.saved,null); assert.equal(view.query,'绝不持久化'); assert.equal(view.filter,'unread');
++  const cold = createShelfHabit(f.storage, () => false), next = shelfView();
++  await cold.restore(next); assert.equal(next.filter,'all'); assert.equal(next.offline,false);
++});
++test('无保存者默认不变，暂看全部不删常用，可再用常用', async () => {
++  const none = fixture(null), view = shelfView(); await none.controller.restore(view);
++  assert.equal(view.filter,'all'); assert.equal(none.writes.length,0);
++  const f = fixture(); delete view.habitReady; await f.controller.restore(view);
++  Object.assign(view,shelfView()); f.controller.edited();
++  assert.deepEqual(f.saved,reading); f.controller.use(view);
++  assert.equal(view.filter,'reading'); assert.equal(view.query,''); assert.equal(f.writes.length,0);
++});
++test('迟到读取不覆盖更新的选择或其回执', async () => {
++  const f = fixture(), slow = deferred(), view = shelfView();
++  f.storage.getShelfHabit = () => slow.promise;
++  const load = f.controller.restore(view);
++  Object.assign(view,unread); f.controller.edited(); await f.controller.write(view);
++  slow.resolve({value:reading}); await load;
++  assert.equal(view.filter,'unread'); assert.deepEqual(f.controller.state.saved,unread);
++});
++test('在途保存串行；旧回执不能覆盖更新选择或误报当前成功', async () => {
++  const f = fixture(null), first = deferred(), calls = [], view = {...shelfView(),...reading};
++  f.storage.setShelfHabit = async value => { calls.push(value); return calls.length === 1 ? first.promise : ack(value); };
++  const one = f.controller.write(view); await Promise.resolve(); await Promise.resolve();
++  Object.assign(view,unread); f.controller.edited(); const two = f.controller.write(view);
++  first.resolve(ack(reading)); await one; await two;
++  assert.deepEqual(calls,[reading,unread]); assert.deepEqual(f.controller.state.saved,unread);
++  assert.equal(view.filter,'unread'); assert.match(f.controller.state.message,/已记住/);
++});
++test('回执时仅临时改了组合，准确报告所记的之前选择，不改新视图', async () => {
++  const f = fixture(null), slow = deferred(), view = {...shelfView(),...reading};
++  f.storage.setShelfHabit = () => slow.promise;
++  const saving = f.controller.write(view); await Promise.resolve(); await Promise.resolve();
++  Object.assign(view,unread); f.controller.edited(); slow.resolve(ack(reading)); await saving;
++  assert.equal(view.filter,'unread'); assert.deepEqual(f.controller.state.saved,reading);
++  assert.match(f.controller.state.message,/当前筛选未保存/);
++});
++test('无痕不读不写；切无痕使在途读取和回执失效', async () => {
++  const f = fixture(), slow = deferred(), view = shelfView();
++  f.private(true); await f.controller.restore(view); await f.controller.write(view,true);
++  assert.equal(f.writes.length,0); assert.equal(view.filter,'all');
++  f.private(false); f.storage.getShelfHabit = () => slow.promise;
++  const loading = f.controller.restore(view); f.private(true); f.controller.privacyChanged();
++  slow.resolve({value:reading}); await loading; assert.equal(view.filter,'all');
++  const g = fixture(null), late = deferred(), draft = {...shelfView(),...reading};
++  g.storage.setShelfHabit = () => late.promise;
++  const writing = g.controller.write(draft); await Promise.resolve(); await Promise.resolve();
++  g.private(true); g.controller.privacyChanged(); late.resolve(ack(reading)); await writing;
++  assert.equal(g.controller.state.saved,null); assert.doesNotMatch(g.controller.state.message,/已记住/);
++});
++test('失败或缺确认不冒充已保存/已取消；原常用保留', async () => {
++  for (const result of [undefined,{value:unread,saved:false},ack(reading)]) {
++    const f = fixture(); f.storage.setShelfHabit = async () => result;
++    const view = {...shelfView(),...unread}; await f.controller.restore(view);
++    Object.assign(view,unread); await f.controller.write(view);
++    assert.deepEqual(f.controller.state.saved,reading); assert.match(f.controller.state.message,/未能记住/);
++    f.storage.setShelfHabit = async () => { throw Error('disk'); };
++    await f.controller.write(view,true); assert.match(f.controller.state.message,/取消失败/);
++  }
++});
++test('紧凑控件语义分开；临时查看全部仍显示原常用；无痕不提供保存', () => {
++  const f = fixture(); f.controller.state.saved = reading;
++  const html = habitTools(shelfView(),f.controller.state);
++  assert.match(html,/常用：在读 · 只看离线/); assert.match(html,/当前临时查看/);
++  assert.match(html,/更新常用/); assert.match(html,/不再记住/); assert.match(html,/使用常用/);
++  assert.match(habitTools({...shelfView(),...reading},f.controller.state),/暂看全部/);
++  store.incognito = true; assert.doesNotMatch(habitTools(shelfView(),f.controller.state),/data-action=/); store.incognito = false;
++});
++
++test('控件重渲染后由新观察者显示回执，不留正在保存的旧状态', async () => {
++  const f = fixture(null), slow = deferred(), view = {...shelfView(),...reading};
++  f.storage.setShelfHabit = () => slow.promise;
++  const old = [], current = [];
++  f.controller.observe(() => old.push(f.controller.state.busy));
++  const writing = f.controller.write(view);
++  f.controller.observe(() => current.push(f.controller.state.busy));
++  await Promise.resolve(); await Promise.resolve(); slow.resolve(ack(reading)); await writing;
++  assert.deepEqual(old,[true]); assert.deepEqual(current,[false]);
++});
++
++test('回执超时只报未确认，不推断设备一定没写入或原常用一定保留', async () => {
++  const f = fixture(); const view = {...shelfView(),...unread};
++  f.storage.setShelfHabit = async () => {throw Error('原生桥接响应超时');};
++  await f.controller.write(view); assert.match(f.controller.state.message,/保存未获确认/);
++  assert.doesNotMatch(f.controller.state.message,/已记住|仅本次|原常用保留/);
++  await f.controller.write(view,true); assert.match(f.controller.state.message,/取消未获确认/);
++  assert.equal(view.filter,'unread');
++});
++
++test('迟到初读完成时通知当前控件重筛，而非只改隐藏视图', async () => {
++  const f = fixture(), slow = deferred(), view = shelfView();
++  f.storage.getShelfHabit = () => slow.promise;
++  const loading = f.controller.restore(view), values = [];
++  f.controller.observe(() => values.push(view.filter));
++  slow.resolve({value:reading,scope:'设备本地'}); await loading;
++  assert.deepEqual(values,['reading']);
++});

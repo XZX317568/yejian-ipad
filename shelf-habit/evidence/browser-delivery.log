@@ -1,0 +1,14 @@
+output {"run":"\\runtime\\browser-u7PbUq","report":"\\evidence\\browser-FKhEvn","kind":"browser"}
+backend {"ui":"base","pid":1544,"port":"55715"}
+seed {"works":3,"localVolumes":3,"aliasSameArchive":true}
+backend {"ui":"base","pid":25988,"port":"64208"}
+before-cold {"query":"","filters":["all"],"titles":["海上来信","海灯纪事","海岸漫游"],"counts":["3","2","1","0"],"filterClicks":2}
+backend {"ui":"candidate","pid":7324,"port":"49936"}
+saved {"query":"海","filters":["offline","reading"],"titles":["海灯纪事"],"counts":["2","1","1","0"],"habit":"常用：在读 · 只看离线 已是常用 使用常用 暂看全部 不再记住 已记住；重开使用这组筛选 仅当前浏览器或旧壳地址；换地址不恢复","payload":{"filter":"reading","offline":true}}
+reader-return {"page":3,"query":"海","filters":["offline","reading"],"titles":["海灯纪事"],"counts":["2","1","1","0"],"habit":"常用：在读 · 只看离线 已是常用 使用常用 暂看全部 不再记住 已记住；重开使用这组筛选 仅当前浏览器或旧壳地址；换地址不恢复"}
+browser-same-origin {"restored":true,"scope":"same origin only"}
+backend {"ui":"candidate","pid":17508,"port":"53791"}
+browser-new-port {"restored":false,"expected":true}
+offline {"upstreamAfterDisconnect":0,"sourceReadRequests":0}
+finish {"kind":"browser","report":"\\evidence\\browser-FKhEvn","writes":0}
+exit=0 duration_seconds=8.6392149

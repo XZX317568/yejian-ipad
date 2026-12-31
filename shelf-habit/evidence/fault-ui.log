@@ -1,0 +1,7 @@
+output {"run":"\\runtime\\android-PQTYaE","report":"\\evidence\\android-Ne8h8l","kind":"android"}
+backend {"ui":"candidate","pid":18240,"port":"49674"}
+seed {"works":3,"localVolumes":3,"aliasSameArchive":true}
+write-failed-ui {"query":"","filters":["done","offline"],"titles":[],"counts":["2","1","1","0"],"habit":"常用：在读 · 只看离线；当前临时查看 更新常用 使用常用 暂看全部 不再记住 未能记住，当前筛选仅本次有效；请重试"}
+cancel-failed-ui {"query":"","filters":["done","offline"],"titles":[],"counts":["2","1","1","0"],"habit":"常用：在读 · 只看离线；当前临时查看 更新常用 使用常用 暂看全部 不再记住 取消失败，原常用保留；请重试"}
+late-receipt-new-render {"query":"","filters":["done","offline"],"titles":[],"counts":["2","1","1","0"],"habit":"常用：已读 · 只看离线 已是常用 暂看全部 不再记住 已记住；重开使用这组筛选"}
+fault-finish {"falseSuccess":false,"originalSavedPreserved":true}

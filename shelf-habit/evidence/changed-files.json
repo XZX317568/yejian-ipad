@@ -1,0 +1,16 @@
+[
+  "docs/spec/00-index.md",
+  "docs/spec/11-decisions-and-retractions.md",
+  "docs/spec/14-product-gaps.md",
+  "rust-reader/platform/android/app/src/main/java/app/yejian/reader/NativeUiBridge.java",
+  "rust-reader/platform/ios/Yejian/NativeBridge.swift",
+  "rust-reader/web-ui/css/folio-home.css",
+  "rust-reader/web-ui/js/app.js",
+  "rust-reader/web-ui/js/bridge.js",
+  "rust-reader/web-ui/js/shelf-habit-value.js",
+  "rust-reader/web-ui/js/views/folio-home.js",
+  "rust-reader/web-ui/js/views/folio-shelf-filter.js",
+  "rust-reader/web-ui/js/views/shelf-habit.js",
+  "rust-reader/web-ui/tests/shelf-habit-bridge.test.mjs",
+  "rust-reader/web-ui/tests/shelf-habit.test.mjs"
+]
