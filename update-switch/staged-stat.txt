@@ -1,0 +1,7 @@
+ rust-reader/web-ui/tests/update-switch.test.mjs | 148 +++++++
+ update-switch/README.md                         |  77 ++++
+ update-switch/base-head.txt                     |   1 +
+ update-switch/precommit-status.txt              |   2 +
+ update-switch/product-status.txt                | 511 ++++++++++++++++++++++++
+ update-switch/update-switch.patch               | 154 +++++++
+ 6 files changed, 893 insertions(+)
