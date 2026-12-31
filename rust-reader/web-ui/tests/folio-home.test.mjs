@@ -23,14 +23,16 @@ function fixture(t) {
   });
   t.mock.method(api, 'listOnlineWorks', async () => ({ works: data.works }));
   t.mock.method(api, 'getMigrationOverview', async () => data.migrated);
-  const root = { querySelectorAll: () => [] };
+  const results = { innerHTML: '' };
+  const root = { isConnected: true, querySelectorAll: () => [],
+    querySelector: selector => selector === '.folio-results' ? results : null };
   const container = { querySelector: () => root, innerHTML: '' };
   const render = (isCurrent = () => true) => renderFolioHome(container, actions, { isCurrent });
   const click = (action, heroOpen) => {
     const btn = { dataset: { action, heroOpen }, closest: () => btn };
     return root.onclick({ target: btn });
   };
-  t.after(() => { store.route = 'library'; store.notify('route'); });
+  t.after(() => { root.isConnected = false; store.route = 'library'; store.notify('route'); });
   return { data, calls, render, click, container };
 }
 
