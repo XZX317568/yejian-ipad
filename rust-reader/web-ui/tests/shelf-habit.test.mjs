@@ -130,3 +130,62 @@ test('迟到初读完成时通知当前控件重筛，而非只改隐藏视图',
   slow.resolve({value:reading,scope:'设备本地'}); await loading;
   assert.deepEqual(values,['reading']);
 });
+
+test('初读迟到且已手选：只通知重绘后的控件，不冲掉条件、查询或列表', async () => {
+  const f = fixture(), slow = deferred(), view = shelfView();
+  f.storage.getShelfHabit = () => slow.promise;
+  const old = [], current = [];
+  f.controller.observe(() => old.push(habitTools(view, f.controller.state)));
+  const loading = f.controller.restore(view);
+  await f.controller.restore(view); // Same visit's route redraw is already ready.
+  Object.assign(view, {filter:'done', offline:false, query:'山海', limit:48});
+  f.controller.edited();
+  f.controller.observe(() => current.push({view:{...view}, html:habitTools(view, f.controller.state)}));
+  slow.resolve({value:reading,scope:'设备本地'}); await loading;
+  assert.deepEqual(old, []);
+  assert.equal(current.length, 1);
+  assert.equal(current[0].view.filter, 'done');
+  assert.equal(current[0].view.offline, false);
+  assert.equal(current[0].view.query, '山海');
+  assert.equal(current[0].view.limit, 48);
+  assert.match(current[0].html, /常用：在读 · 只看离线/);
+  assert.match(current[0].html, /当前临时查看/);
+  assert.match(current[0].html, /data-action="habit-use"/);
+  assert.match(current[0].html, /data-action="habit-cancel"/);
+  assert.doesNotMatch(current[0].html, /把这组筛选留到下次|已记住/);
+  f.controller.use(view);
+  assert.equal(view.filter, 'reading'); assert.equal(view.offline, true); assert.equal(view.query, '');
+  await f.controller.write(view, true);
+  assert.equal(f.controller.state.saved, null);
+  assert.deepEqual(f.writes, [null]);
+  assert.equal(view.filter, 'reading'); assert.equal(view.offline, true);
+});
+
+test('迟到初读失败保留手动条件，当前控件收到失败而非暂看全部', async () => {
+  const f = fixture(), slow = deferred(), view = shelfView(), messages = [];
+  f.storage.getShelfHabit = () => slow.promise;
+  const loading = f.controller.restore(view);
+  Object.assign(view, {filter:'done', offline:true, query:'山海'}); f.controller.edited();
+  f.controller.observe(() => messages.push(f.controller.state.message));
+  slow.reject(Error('synthetic read failure')); await loading;
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /无法读取常用/);
+  assert.doesNotMatch(messages[0], /暂看全部|已记住|已取消/);
+  assert.equal(view.filter, 'done'); assert.equal(view.offline, true); assert.equal(view.query, '山海');
+});
+
+test('较新的保存、取消和无痕使旧初读通知失效', async () => {
+  for (const action of ['save', 'cancel', 'privacy']) {
+    const f = fixture(), slow = deferred(), view = shelfView(), notifications = [];
+    f.storage.getShelfHabit = () => slow.promise;
+    const loading = f.controller.restore(view);
+    Object.assign(view, unread); f.controller.edited();
+    if (action === 'privacy') { f.private(true); f.controller.privacyChanged(); }
+    else await f.controller.write(view, action === 'cancel');
+    f.controller.observe(() => notifications.push(habitTools(view, f.controller.state)));
+    slow.resolve({value:reading,scope:'设备本地'}); await loading;
+    assert.deepEqual(notifications, []);
+    assert.equal(view.filter, 'unread');
+    assert.deepEqual(f.controller.state.saved, action === 'save' ? unread : null);
+  }
+});

@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { api } from '../js/api.js';
+import { bridge } from '../js/bridge.js';
+import { readFileSync } from 'node:fs';
 
 
 const storage = { length: 0, getItem: () => null };
@@ -10,6 +12,7 @@ globalThis.document = Object.assign(new EventTarget(), { getElementById: () => n
 const { renderFolioHome } = await import('../js/views/folio-home.js');
 const { shelfView, selectBooks, shelfTools } = await import('../js/views/folio-shelf-filter.js');
 const { store } = await import('../js/state.js');
+const { shelfHabit } = await import('../js/views/shelf-habit.js');
 
 const work = { source_id: 's', manga_key: 'm', title: '连载', in_library: true };
 const local = (id, source_id = 's') => ({ id, title: '本地' + id, page_count: 10,
@@ -142,4 +145,64 @@ test('停用来源提示与缺失不同，离线范围仍可选已存章节', as
   await click('filter',{filter:'offline'});
   assert.match(results.innerHTML,/data-action="offline-read"/);
   assert.doesNotMatch(results.innerHTML,/data-action="reconnect"/);
+});
+
+for (const mode of ['edited', 'untouched', 'left']) {
+  test(`首页初读跨重绘：${mode} 保留当前列表、控件与焦点`, async t => {
+    Object.assign(store, {route:'home', books:[], onlineWorks:[], incognito:false});
+    shelfHabit.privacyChanged();
+    Object.assign(shelfHabit.state, {saved:null, scope:'', message:''});
+    const slow = Promise.withResolvers();
+    t.mock.method(bridge, 'getShelfHabit', () => slow.promise);
+    const books = [{id:'reading',title:'在读本',page_count:5,current_page:2},
+      {id:'done',title:'已读本',page_count:5,completed:true}];
+    t.mock.method(api, 'getLibrary', async () => ({books}));
+    t.mock.method(api, 'listOnlineWorks', async () => ({works:[]}));
+    t.mock.method(api, 'getMigrationOverview', async () => ({total:0}));
+    const results = {innerHTML:''}, habit = {innerHTML:''}, input = {value:'', focus() {document.activeElement=this;}};
+    const root = {isConnected:true, querySelectorAll:()=>[], querySelector:sel =>
+      sel.includes('input') ? input : sel === '.folio-habit' ? habit : results};
+    const container = {querySelector:()=>root, innerHTML:''}, view = shelfView();
+    let firstCurrent = true;
+    const first = renderFolioHome(container, {}, {view,isCurrent:()=>firstCurrent});
+    firstCurrent = false;
+    await renderFolioHome(container, {}, {view,isCurrent:()=>true});
+    const click = filter => {const btn={dataset:{action:'filter',filter},closest:()=>btn};return root.onclick({target:btn});};
+    if (mode !== 'untouched') {await click('done'); input.focus();}
+    if (mode === 'left') {store.route='discover'; root.isConnected=false;}
+    const previous = results.innerHTML;
+    slow.resolve({value:{filter:'reading',offline:true},scope:'设备本地'});
+    await first;
+    if (mode === 'left') {
+      assert.equal(results.innerHTML, previous); assert.equal(habit.innerHTML.includes('常用：'), false);
+      assert.equal(store.route, 'discover'); assert.equal(view.filter, 'done');
+    } else {
+      assert.match(habit.innerHTML, /常用：在读 · 只看离线/);
+      if (mode === 'edited') {
+        assert.equal(view.filter, 'done'); assert.equal(view.offline, false);
+        assert.match(results.innerHTML, /data-hero-open="done"/);
+        assert.doesNotMatch(results.innerHTML, /data-hero-open="reading"/);
+        assert.match(habit.innerHTML, /data-action="habit-use"/);
+        assert.match(habit.innerHTML, /data-action="habit-cancel"/);
+        assert.equal(document.activeElement, input);
+      } else {
+        assert.equal(view.filter, 'reading'); assert.equal(view.offline, true);
+        assert.match(results.innerHTML, /data-hero-open="reading"/);
+        assert.doesNotMatch(results.innerHTML, /data-hero-open="done"/);
+      }
+    }
+    t.after(() => {store.route='library'; store.notify('route'); document.activeElement=null; shelfHabit.privacyChanged();});
+  });
+}
+
+test('零结果说明使用局部相对字号与可换行间距，不改全局字号', async t => {
+  const {click, input, results} = await fixture(t, [{id:'b',title:'海灯'}]);
+  input.value='没有此书'; input.oninput();
+  assert.match(results.innerHTML, /class="folio-row folio-no-results"/);
+  assert.match(results.innerHTML, /没有符合条件的藏书/);
+  assert.match(results.innerHTML, /data-action="reset"/);
+  const css=readFileSync(new URL('../css/folio-home.css', import.meta.url),'utf8');
+  assert.match(css, /\.folio-no-results\s*\{[^}]*gap:\s*\.75rem\s+1rem/s);
+  assert.match(css, /\.folio-no-results p\s*\{[^}]*font-size:\s*\.9375rem[^}]*line-height:\s*1\.6[^}]*overflow-wrap:\s*anywhere[^}]*text-wrap:\s*balance/s);
+  await click('reset'); assert.equal(input.value, '');
 });

@@ -223,7 +223,7 @@ function homeMarkup(books, view, selection, { migrated, migrationFailed, localFa
 
 function resultsMarkup({ recent, rest, remaining, total, offline }) {
   const [lead, ...next] = recent;
-  if (!total) return '<div class="folio-row"><p role="status">没有符合条件的藏书</p><button type="button" data-action="reset">查看全部</button></div>';
+  if (!total) return '<div class="folio-row folio-no-results"><p role="status">没有符合条件的藏书</p><button type="button" data-action="reset">查看全部</button></div>';
   return `
     ${lead ? `<section class="folio-current" aria-label="${lead.reconnect ? '阅读记录' : '继续阅读'}">
       ${volume(lead, true, offline)}

@@ -352,6 +352,8 @@
 .folio-offline span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .folio-home .folio-more-button { display: flex; margin: 24px auto 0; }
 .folio-results + .folio-migration { margin-top: 28px; }
+.folio-no-results { gap: .75rem 1rem; margin-block: .75rem; }
+.folio-no-results p { min-width: 0; max-width: 100%; font-size: .9375rem; line-height: 1.6; overflow-wrap: anywhere; text-wrap: balance; }
 
 .folio-offline button { gap: 8px; padding-block: 8px; min-height: var(--ui-hit); }
 .folio-offline button[aria-current] { font-weight: 650; color: var(--accent-text); }

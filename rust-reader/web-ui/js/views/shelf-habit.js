@@ -15,7 +15,7 @@ export function createShelfHabit(storage, privateMode) {
         state.saved = value;
         state.scope = scope;
       }).catch(() => {
-        if (revision === version && !privateMode()) state.message = '无法读取常用，暂看全部；可重试记住';
+        if (revision === version && !privateMode()) state.message = '无法读取常用；当前筛选仅本次有效，可重试记住';
       });
     }
     return loaded;
@@ -28,8 +28,10 @@ export function createShelfHabit(storage, privateMode) {
       view.habitReady = true;
       const version = revision, edit = edits;
       await load();
-      if (version === revision && edit === edits && !privateMode() && state.saved) {
-        Object.assign(view, state.saved);
+      if (version === revision && !privateMode()) {
+        if (edit === edits && state.saved) Object.assign(view, state.saved);
+        // A user's draft wins, but the active controls still need the loaded
+        // habit (or read failure) so use/cancel do not require another click.
         observer();
       }
     },
