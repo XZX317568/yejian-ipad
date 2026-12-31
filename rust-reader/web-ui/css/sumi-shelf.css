@@ -95,6 +95,35 @@
   }
 }
 
+.shelf-loading {
+  display: flex; align-items: center; justify-content: center; gap: 12px;
+  min-height: 35vh; color: var(--ink-2); font-size: var(--ui-label);
+}
+:root[data-ui-system="google"] .sumi-library .book-grid .sumi-art-slot .book-cover {
+  box-shadow: none;
+}
+:root[data-ui-system="google"] :is(.sumi-library .sumi-art-slot, .sumi-home) .book-cover::before {
+  background: none; box-shadow: inset 0 0 0 1px var(--border-hairline);
+}
+:root[data-ui-system="google"] .sumi-library :is(.sumi-shelf-chip, .book-card-inline-menu) {
+  min-height: var(--ui-hit); box-shadow: none; border-radius: 16px;
+}
+:root[data-ui-system="google"] .sumi-library .sumi-shelf-chip[aria-pressed="true"] {
+  background: var(--ui-active); color: var(--ink);
+}
+:root[data-ui-system="google"] .sumi-shelf-chip.is-active .sumi-shelf-chip-count {
+  color: var(--ink); background: var(--bg);
+}
+:root[data-ui-system="google"] .sumi-picker .sumi-pop {
+  -webkit-backdrop-filter: none; backdrop-filter: none;
+  background: var(--ui-panel); border-radius: var(--ui-radius); box-shadow: var(--shadow-sm);
+}
+@media (max-width: 679px) {
+  .sumi-library .book-grid .sumi-book-meta { flex-wrap: wrap; }
+  .sumi-library .book-grid .sumi-book-meta span:first-child:not(:only-child) { display: none; }
+  .sumi-library .book-grid .sumi-book-meta span + span::before { content: none; }
+}
+
 /* 书库封面底部细进度条（在读中直观可见，不遮画作） */
 .sumi-library .book-cover-progress {
   position: absolute;
@@ -168,7 +197,7 @@
 }
 .sumi-library .book-grid .sumi-art-slot .book-cover {
   min-height: 0;
-  border-radius: 2px 6px 6px 2px;
+  border-radius: var(--ui-cover-radius);
   transform-origin: bottom center;
   box-shadow: var(--shelf-shadow);
   transition: transform 240ms var(--ease-out-expo), box-shadow 240ms var(--ease-apple);
@@ -234,13 +263,13 @@
   word-break: normal;
   overflow-wrap: anywhere;
   text-wrap: balance;
-  font: 600 0.9375rem/1.38 var(--font-sans);
+  font: 600 1rem/1.4 var(--ui-body);
 }
 .sumi-library .book-grid .sumi-book-meta {
   margin-top: auto;
   min-width: 0;
   gap: 4px;
-  font-size: 0.78125rem;
+  font-size: var(--ui-note);
   line-height: 1.42;
 }
 .sumi-library .book-grid .sumi-book-meta span:first-child:not(:only-child) {
@@ -251,8 +280,8 @@
 /* Dense iPad columns can be narrower than the standard phone grid. */
 .sumi-library .book-grid .book-card-head { container-type: inline-size; }
 @container (max-width: 166px) {
-  .sumi-library .book-grid .book-card-title { font-size: 0.875rem; }
-  .sumi-library .book-grid .sumi-book-meta { font-size: 0.75rem; }
+  .sumi-library .book-grid .book-card-title { font-size: .96875rem; }
+  .sumi-library .book-grid .sumi-book-meta { font-size: var(--ui-note); }
 }
 @container (max-width: 132px) {
   .sumi-library .book-grid .sumi-book-meta { flex-direction: column; align-items: start; gap: 1px; }

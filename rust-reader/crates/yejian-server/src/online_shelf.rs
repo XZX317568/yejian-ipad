@@ -5,10 +5,12 @@
 //! Design guarantees:
 //! - 100% additive schema (never modifies `yejian-core`'s `library.sqlite3`).
 //! - Adding an online work to the shelf automatically registers it in
-//!   `followed_works` so Updates & dead-source failover work seamlessly.
+//!   `followed_works` for identity-preserving checks. Only explicit migration changes source.
 //! - Removing an online work from the shelf unfollows it while optionally
 //!   preserving reading history and chapter states (zero data loss).
 //! - Half-read chapters never get falsely promoted to `completed` (E04).
+
+mod progress_counts;
 
 use std::collections::{HashMap, HashSet};
 
@@ -117,6 +119,8 @@ pub struct OnlineWorkUpsert {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct OnlineProgressInput {
+    #[serde(default)]
+    pub visual_anchor: Option<String>,
     pub source_id: String,
     pub manga_key: String,
     #[serde(default)]
@@ -199,7 +203,7 @@ const SELECT_ONLINE_WORK_COLS: &str = "
     last_read_at, added_at, updated_at
 ";
 
-fn read_online_work_conn(conn: &Connection, work_key: &str) -> Result<Option<OnlineWorkRecord>> {
+pub(crate) fn read_online_work_conn(conn: &Connection, work_key: &str) -> Result<Option<OnlineWorkRecord>> {
     conn.query_row(
         &format!("SELECT {SELECT_ONLINE_WORK_COLS} FROM online_works WHERE work_key = ?1"),
         params![work_key],
@@ -275,7 +279,7 @@ fn write_online_work_conn(conn: &Connection, rec: &OnlineWorkRecord) -> Result<(
     Ok(())
 }
 
-fn recompute_unread_count_conn(
+pub(crate) fn recompute_unread_count_conn(
     conn: &Connection,
     work_key: &str,
     known_keys: &[String],
@@ -299,7 +303,7 @@ fn recompute_unread_count_conn(
         .filter_map(|(k, done)| if done { Some(k) } else { None })
         .collect();
 
-    if !known_keys.is_empty() {
+    if !known_keys.is_empty() && known_keys.len() >= fallback_total {
         let unread = known_keys
             .iter()
             .filter(|k| !completed_set.contains(*k))
@@ -575,7 +579,8 @@ impl ExtraDb {
         let work_key = make_work_key(&source_id, &manga_key);
         let now = now_millis();
 
-        let conn = self.lock_conn()?;
+        let mut guard = self.lock_conn()?;
+        let conn = guard.transaction()?;
         let prev_ch: Option<ChapterReadState> = conn
             .query_row(
                 "SELECT work_key, chapter_key, current_page, page_count, completed, explicitly_unread, updated_at
@@ -650,25 +655,10 @@ impl ExtraDb {
 
         let existing = read_online_work_conn(&conn, &work_key)?;
         let prev_known = read_followed_known_keys_conn(&conn, &work_key)?;
-        let known_keys = input
-            .known_chapter_keys
-            .filter(|k| !k.is_empty())
-            .unwrap_or(prev_known);
-
-        let total_chapters = input
-            .total_chapters
-            .filter(|n| *n > 0)
-            .or_else(|| {
-                if !known_keys.is_empty() {
-                    Some(known_keys.len())
-                } else {
-                    existing.as_ref().map(|e| e.total_chapters)
-                }
-            })
-            .unwrap_or(0);
-
-        let unread_count =
-            recompute_unread_count_conn(&conn, &work_key, &known_keys, total_chapters)?;
+        let (total_chapters, unread_count) = progress_counts::counts(
+            &conn, &work_key, existing.as_ref(), &prev_known,
+            input.known_chapter_keys.as_deref(), input.total_chapters,
+        )?;
 
         let title = input
             .title
@@ -738,11 +728,13 @@ impl ExtraDb {
         write_online_work_conn(&conn, &rec)?;
 
         // Sync unread count back to followed_works if currently followed.
-        let _ = conn.execute(
+        conn.execute(
             "UPDATE followed_works SET unread_count = ?2 WHERE work_key = ?1",
             params![work_key, unread_count as i64],
-        );
+        )?;
 
+        crate::page_anchors::write(&conn, &ch_state, input.visual_anchor.as_deref())?;
+        conn.commit()?;
         Ok((rec, ch_state))
     }
 
@@ -758,7 +750,8 @@ impl ExtraDb {
     ) -> Result<usize> {
         let work_key = make_work_key(source_id, manga_key);
         let now = now_millis();
-        let conn = self.lock_conn()?;
+        let mut guard = self.lock_conn()?;
+        let conn = guard.transaction()?;
         for item in items {
             let ck = item.chapter_key.trim();
             if ck.is_empty() {
@@ -773,7 +766,15 @@ impl ExtraDb {
                 )
                 .optional()?;
             let (cur_page, cur_total) = existing_page.unwrap_or((0, 0));
-            let total = item.page_count.map(|v| v as i64).unwrap_or(cur_total);
+            let total = item.page_count.filter(|&v|v>0).map(|v|v as i64).unwrap_or(cur_total);
+            if explicitly_unread || (total != cur_total && cur_total > 0) {
+                conn.execute("DELETE FROM chapter_anchors WHERE work_key=?1 AND chapter_key=?2",
+                    params![work_key,ck])?;
+            }
+            if explicitly_unread {
+                conn.execute("UPDATE online_works SET last_page=0,last_page_fraction=0
+                    WHERE work_key=?1 AND last_chapter_key=?2", params![work_key,ck])?;
+            }
             let next_page = if explicitly_unread { 0 } else { cur_page };
             let next_completed = if explicitly_unread { false } else { completed };
             conn.execute(
@@ -799,21 +800,19 @@ impl ExtraDb {
         }
 
         let prev_known = read_followed_known_keys_conn(&conn, &work_key)?;
-        let known = known_chapter_keys
-            .filter(|k| !k.is_empty())
-            .map(|k| k.to_vec())
-            .unwrap_or(prev_known);
         let existing = read_online_work_conn(&conn, &work_key)?;
-        let fallback_total = existing.as_ref().map(|e| e.total_chapters).unwrap_or(0);
-        let unread_count = recompute_unread_count_conn(&conn, &work_key, &known, fallback_total)?;
-        let _ = conn.execute(
+        let (_, unread_count) = progress_counts::counts(
+            &conn, &work_key, existing.as_ref(), &prev_known, known_chapter_keys, None,
+        )?;
+        conn.execute(
             "UPDATE online_works SET unread_count = ?2, updated_at = ?3 WHERE work_key = ?1",
             params![work_key, unread_count as i64, now],
-        );
-        let _ = conn.execute(
+        )?;
+        conn.execute(
             "UPDATE followed_works SET unread_count = ?2 WHERE work_key = ?1",
             params![work_key, unread_count as i64],
-        );
+        )?;
+        conn.commit()?;
         Ok(unread_count)
     }
 
@@ -847,17 +846,20 @@ impl ExtraDb {
     /// Syncs fresh chapter/update metadata discovered by `updates::check_all_updates`
     /// back into `online_works` when present.
     pub fn sync_online_work_from_followed(&self, work: &FollowedWorkRecord) -> Result<()> {
-        let conn = self.lock_conn()?;
-        let _ = conn.execute(
+        Self::sync_followed_conn(&*self.lock_conn()?, work)
+    }
+
+    pub(crate) fn sync_followed_conn(conn: &Connection, work: &FollowedWorkRecord) -> Result<()> {
+        anyhow::ensure!(work.work_key == make_work_key(&work.source_id, &work.manga_key),
+            "mismatched follow identity");
+        conn.execute(
             "UPDATE online_works
-             SET source_id = ?2,
-                 manga_key = ?3,
-                 unread_count = ?4,
-                 total_chapters = CASE WHEN ?5 > 0 THEN ?5 ELSE total_chapters END,
+             SET unread_count = ?4,
+                 total_chapters = MAX(total_chapters, ?5),
                  latest_chapter = COALESCE(?6, latest_chapter),
                  latest_chapter_key = COALESCE(?7, latest_chapter_key),
                  updated_at = MAX(updated_at, ?8)
-             WHERE work_key = ?1",
+             WHERE work_key = ?1 AND source_id = ?2 AND manga_key = ?3 AND total_chapters <= ?5",
             params![
                 work.work_key,
                 work.source_id,
@@ -884,6 +886,33 @@ impl ExtraDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mark_unread_clears_paired_anchor_and_keeps_full_catalog() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = ExtraDb::open(dir.path())?;
+        let work = db.upsert_online_work(OnlineWorkUpsert {
+            source_id: "js:offline".into(), manga_key:"m".into(), title:Some("夜渡".into()),
+            total_chapters: Some(9), in_library:Some(true),
+            known_chapter_keys:Some(vec!["c1".into(),"c2".into()]),..Default::default()
+        })?;
+        let (saved,_) = db.record_online_progress(serde_json::from_value(serde_json::json!({
+           "source_id":"js:offline","manga_key":"m","chapter_key":"c2","page_count":6,
+           "page":4,"page_fraction":0.6,"visual_anchor":"v1.4.6.-.-.-"
+        }))?)?;
+        assert_eq!(saved.total_chapters,9);
+        assert!(db.chapters_with_anchors(&work.work_key)?["c2"]["visual_anchor"].is_string());
+        let marked = db.batch_mark_online_chapters("js:offline","m",
+            &[ChapterMarkItem{chapter_key:"c2".into(),page_count:None}],false,true,Some(&["c2".into()]))?;
+        assert_eq!(marked,9);
+        let updated = db.get_online_work(&work.work_key)?.unwrap();
+        assert_eq!((updated.last_page,updated.last_page_fraction),(0,0.0));
+        let after = db.chapters_with_anchors(&work.work_key)?;
+        assert_eq!(after["c2"]["explicitly_unread"],true);
+        let n:i64=db.lock_conn()?.query_row("SELECT count(*) FROM chapter_anchors",[],|row|row.get(0))?;
+        assert_eq!(n,0);
+        Ok(())
+    }
 
     #[test]
     fn add_to_shelf_syncs_followed_and_preserves_history_on_remove() {
@@ -913,6 +942,7 @@ mod tests {
         // Half-read chapter 1 (page 2 of 10) must NOT mark completed (E04).
         let (after_half, ch1_half) = db
             .record_online_progress(OnlineProgressInput {
+                visual_anchor: None,
                 source_id: "js:demo".into(),
                 manga_key: "m-1".into(),
                 title: None,
@@ -940,6 +970,7 @@ mod tests {
         // Reaching last page (index 9 of 10) marks completed and reduces unread_count to 2.
         let (after_done, ch1_done) = db
             .record_online_progress(OnlineProgressInput {
+                visual_anchor: None,
                 source_id: "js:demo".into(),
                 manga_key: "m-1".into(),
                 title: None,

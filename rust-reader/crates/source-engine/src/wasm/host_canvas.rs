@@ -38,7 +38,7 @@ pub(crate) fn link(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
         "canvas",
         "new_context",
         |mut caller: Caller<'_, HostState>, width: f32, height: f32| -> i32 {
-            if width <= 0.0 || height <= 0.0 || !width.is_finite() || !height.is_finite() {
+            if !valid_raster(width, height) {
                 return RESULT_INVALID_BOUNDS;
             }
             let img = RgbaImage::new(width as u32, height as u32);
@@ -190,12 +190,9 @@ pub(crate) fn link(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
                 Ok(b) => b,
                 Err(_) => return RESULT_INVALID_DATA,
             };
-            match image::load_from_memory(&bytes) {
-                Ok(decoded) => caller
-                    .data_mut()
-                    .store
-                    .store(StoredValue::Image(decoded.to_rgba8())),
-                Err(_) => RESULT_INVALID_IMAGE,
+            match decode_raster(&bytes) {
+                Some(decoded) => caller.data_mut().store.store(StoredValue::Image(decoded)),
+                None => RESULT_INVALID_IMAGE,
             }
         },
     )?;
@@ -206,7 +203,7 @@ pub(crate) fn link(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
         "get_image_data",
         |mut caller: Caller<'_, HostState>, img: i32| -> i32 {
             let png = match resolve_image(&mut caller, img) {
-                Some(image) => encode_png(&image),
+                Some(image) => encode_png(image),
                 None => return RESULT_INVALID_IMAGE_PTR,
             };
             match png {
@@ -254,19 +251,43 @@ fn encode_png(img: &RgbaImage) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn resolve_image(caller: &mut Caller<'_, HostState>, desc: i32) -> Option<RgbaImage> {
-    match caller.data().store.get(desc) {
-        Some(StoredValue::Image(img)) => Some(img.clone()),
-        Some(StoredValue::Bytes(bytes)) => {
-            let decoded = image::load_from_memory(bytes).ok()?.to_rgba8();
-            caller
-                .data_mut()
-                .store
-                .set(desc, StoredValue::Image(decoded.clone()));
-            Some(decoded)
-        }
+// A tiled page can cause hundreds of calls to copy_image. Keep the
+// source borrowed, not cloned once per tile (or width/height lookup).
+fn resolve_image<'a>(caller: &'a mut Caller<'_, HostState>, desc: i32) -> Option<&'a RgbaImage> {
+    if let Some(StoredValue::Bytes(bytes)) = caller.data().store.get(desc) {
+        let decoded = decode_raster(bytes)?;
+        caller
+            .data_mut()
+            .store
+            .set(desc, StoredValue::Image(decoded));
+    }
+    match caller.data().store.get(desc)? {
+        StoredValue::Image(image) => Some(image),
         _ => None,
     }
+}
+
+const MAX_PIXELS: u64 = 24 * 1024 * 1024;
+
+fn valid_raster(width: f32, height: f32) -> bool {
+    width >= 1.0
+        && height >= 1.0
+        && width <= 32768.0
+        && height <= 32768.0
+        && (width as u64) * (height as u64) <= MAX_PIXELS
+}
+
+pub(super) fn decode_raster(bytes: &[u8]) -> Option<RgbaImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(32768);
+    limits.max_image_height = Some(32768);
+    limits.max_alloc = Some(MAX_PIXELS * 4);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    valid_raster(img.width() as f32, img.height() as f32).then(|| img.into_rgba8())
 }
 
 fn draw_or_copy(
@@ -281,33 +302,43 @@ fn draw_or_copy(
         None => return RESULT_INVALID_IMAGE_PTR,
     };
     let (dst_x, dst_y, dst_w, dst_h) = dst;
-
+    if !valid_raster(dst_w, dst_h) || !dst_x.is_finite() || !dst_y.is_finite() {
+        return RESULT_INVALID_BOUNDS;
+    }
     let cropped = match src_rect {
         Some((sx, sy, sw, sh)) => {
+            if !sx.is_finite() || !sy.is_finite() || !valid_raster(sw, sh) {
+                return RESULT_INVALID_SRC_RECT;
+            }
             let sx = sx.max(0.0) as u32;
             let sy = sy.max(0.0) as u32;
-            let sw = (sw as u32).min(src.width().saturating_sub(sx)).max(1);
-            let sh = (sh as u32).min(src.height().saturating_sub(sy)).max(1);
-            imageops::crop_imm(&src, sx, sy, sw, sh).to_image()
+            let sw = (sw as u32).min(src.width().saturating_sub(sx));
+            let sh = (sh as u32).min(src.height().saturating_sub(sy));
+            if sw == 0 || sh == 0 {
+                return RESULT_INVALID_SRC_RECT;
+            }
+            std::borrow::Cow::Owned(imageops::crop_imm(src, sx, sy, sw, sh).to_image())
         }
-        None => src,
+        None => std::borrow::Cow::Borrowed(src),
     };
 
     let resized = if dst_w as u32 != cropped.width() || dst_h as u32 != cropped.height() {
         imageops::resize(
-            &cropped,
-            dst_w.max(1.0) as u32,
-            dst_h.max(1.0) as u32,
+            cropped.as_ref(),
+            dst_w as u32,
+            dst_h as u32,
             imageops::FilterType::Lanczos3,
         )
     } else {
-        cropped
+        cropped.into_owned()
     };
 
     match caller.data_mut().store.get_mut(ctx) {
         Some(StoredValue::CanvasContext(target)) => {
-            let _ = target.copy_from(&resized, dst_x.max(0.0) as u32, dst_y.max(0.0) as u32);
-            RESULT_SUCCESS
+            match target.copy_from(&resized, dst_x.max(0.0) as u32, dst_y.max(0.0) as u32) {
+                Ok(()) => RESULT_SUCCESS,
+                Err(_) => RESULT_INVALID_BOUNDS,
+            }
         }
         _ => RESULT_INVALID_CONTEXT,
     }

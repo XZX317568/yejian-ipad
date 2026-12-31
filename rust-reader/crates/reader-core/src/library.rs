@@ -119,6 +119,26 @@ impl Library {
         Ok(())
     }
 
+    /// The first render can finish after a different reader or a paired
+    /// device changed the position. A passive open only touches the exact
+    /// snapshot it displayed; it can never assign a page or fraction.
+    pub fn touch_position_if_current(
+        &self,
+        book_id: &str,
+        page: usize,
+        fraction: f32,
+        last_read_at: Option<i64>,
+    ) -> Result<bool> {
+        let connection = self.lock_db()?;
+        let changed = connection.execute(
+            "UPDATE books SET last_read_at=?1, updated_at=?1, progress_at=?1
+             WHERE id=?2 AND removed=0 AND current_page=?3 AND page_fraction=?4
+               AND last_read_at IS ?5 AND current_page < page_count",
+            params![crate::util::now_millis(), book_id, page, fraction as f64, last_read_at],
+        ).context("confirm displayed reading position")?;
+        Ok(changed == 1)
+    }
+
     /// Moves a book to a category. An empty name stores the default category.
     pub fn set_category(&self, book_id: &str, category: &str) -> Result<()> {
         let category = category.trim();

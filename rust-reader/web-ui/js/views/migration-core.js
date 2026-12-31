@@ -116,7 +116,9 @@ export class MigrationBatch {
 }
 
 const normalized = (value) => String(value || '').normalize('NFKC').toLowerCase().trim();
-export const originNames = (work) => [...new Set(work.origins.flatMap((o) => [o.format, o.source]).filter(Boolean))];
+// Older libraries use "Komikku" as the stable name of this wire family.
+export const formatName = format => format === 'Komikku' ? 'Mihon / Komikku' : format;
+export const originNames = (work) => [...new Set(work.origins.flatMap(o => [formatName(o.format), o.source]).filter(Boolean))];
 
 export function filterWorks(works, { query, origin, category, status }) {
   const q = normalized(query);

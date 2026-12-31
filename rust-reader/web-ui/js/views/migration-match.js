@@ -2,6 +2,9 @@
 const text = value => typeof value === 'string' ? value.trim() : '';
 const normalized = value => text(value).normalize('NFKC').toLowerCase().replace(/\s+/gu, ' ');
 const list = value => Array.isArray(value) ? value : [];
+const isAidoku = origin => origin?.format === 'Aidoku';
+export const aidokuId = id => typeof id === 'string' && id !== '0' && id !== 'local'
+  && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,255}$/.test(id);
 const isVenera = origin => ['veneranext', 'venera'].includes(normalized(origin?.format));
 const local = origin => origin?.source_id === '0' || origin?.source_id === 0
   || ['local', 'local source', '本地', '本地源'].includes(normalized(origin?.source));
@@ -18,6 +21,8 @@ function mihonId(origin) {
 
 function originalSource(origin, source) {
   const id = text(source?.id);
+  if (isAidoku(origin)) return aidokuId(origin.source_id) && source?.id === 'aidoku:' + origin.source_id
+    && (!source.ecosystem || source.ecosystem === 'aidoku_wasm');
   const mihon = /^mihon:([^:\s]+):(-?\d+)$/.exec(id);
   if (mihon) return (!source.ecosystem || source.ecosystem === 'suwayomi_mihon')
     && (source.server_id == null || source.server_id === mihon[1]) && mihonId(origin) === mihon[2];
@@ -96,10 +101,11 @@ export function matchOrigins(work, sources) {
       else if (original) {
         if (originals === 1) {
           confidence = 'exact';
-          reason = isVenera(origin) ? 'Venera 原插件标识一致' : 'Mihon 原源 ID 一致';
+          reason = isAidoku(origin) ? 'Aidoku 原源 ID 一致'
+            : isVenera(origin) ? 'Venera 原插件标识一致' : 'Mihon 原源 ID 一致';
         } else reason = '多个来源使用相同原标识，请选择';
       } else if (site) {
-        const differentId = (normalized(origin.format) === 'komikku' && source.id.startsWith('mihon:'))
+        const differentId = isAidoku(origin) || (normalized(origin.format) === 'komikku' && source.id.startsWith('mihon:'))
           || (isVenera(origin) && source.id.startsWith('js:'));
         if (!originals && sites === 1 && path && !differentId) confidence = 'exact';
         reason = sites > 1 ? '同站有多个来源，请核对语言和服务器' : '原作品与来源站点一致';
@@ -111,9 +117,10 @@ export function matchOrigins(work, sources) {
 
 // 仅供调用方进一步查询详情。禁止传入绝对地址、协议相对地址、转义序列和目录跳转。
 export function directKey(origin, source) {
-  if (!isVenera(origin) || local(origin) || !originalSource(origin, source)) return '';
+  if ((!isVenera(origin) && !isAidoku(origin)) || local(origin) || !originalSource(origin, source)) return '';
   const key = text(origin.key);
   if (!key || key !== origin.key || key.length > 1024 || !/^\/?[\w.~-]+(?:\/[\w.~-]+)*\/?$/.test(key)) return '';
+  if (key.split('/').some(part => part === '.' || part === '..')) return '';
   return evidence(origin, source).conflict ? '' : key;
 }
 
@@ -138,17 +145,19 @@ function sameLocator(info, source, manga, key) {
 export function matchManga(work, origin, source, mangas) {
   if (!text(source?.id)) return null;
   const info = origin && !local(origin) ? evidence(origin, source) : null;
-  const key = info?.original && isVenera(origin) ? directKey(origin, source) : '';
+  const key = info?.original ? directKey(origin, source) : '';
   const title = normalized(work?.title);
   const names = authors(work?.authors);
   const located = [], described = [];
   for (const manga of list(mangas)) {
     if (!text(manga?.key) || (manga.source_id != null && manga.source_id !== source.id)) continue;
+    if (key && isAidoku(origin) && manga.key !== key) continue;
     if (sameLocator(info, source, manga, key)) located.push(manga);
     if (title && title !== 'untitled' && names && title === normalized(manga.title)
       && names === authors(manga.authors)) described.push(manga);
   }
-  if (!located.length) return described.length === 1 ? described[0] : null;
+  if (isAidoku(origin) && (!info?.original || info.conflict)) return null;
+  if (!located.length) return !isAidoku(origin) && described.length === 1 ? described[0] : null;
   if (located.length !== 1) return null;
   const [match] = located;
   // 同一个公开地址可能被不同卷复用。资料明确指向另一条时也不自动选择。

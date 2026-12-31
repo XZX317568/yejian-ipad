@@ -937,6 +937,7 @@ fn suwayomi_graphql_bearer_auth_full_lifecycle() {
                     json!({
                         "data": {
                             "fetchChapterPages": {
+                                "chapter": { "id": 501, "mangaId": 77, "pageCount": 2 },
                                 "pages": [
                                     "/api/v1/manga/77/chapter/1/page/0",
                                     "/api/v1/manga/77/chapter/1/page/1"
@@ -1063,6 +1064,9 @@ fn suwayomi_graphql_bearer_auth_full_lifecycle() {
 
     let detail = hub.get_manga_details(&sid, "77").expect("graphql detail");
     assert_eq!(detail.status, "completed");
+    // The test server always answers with 77. Never associate it with 78.
+    let wrong = hub.get_manga_details(&sid, "78").unwrap_err();
+    assert!(wrong.is::<yejian_sources::unified::suwayomi::MangaIdentityMismatch>());
 
     let chapters = hub.get_chapters(&sid, "77").expect("graphql chapters");
     assert_eq!(chapters.len(), 2);
@@ -1152,6 +1156,15 @@ fn suwayomi_automatic_rest_v1_fallback_with_basic_auth() {
                     }]
                 }),
             ),
+            "/api/v1/manga/10/?onlineFetch=true" => {
+                MockResponse::json(200, json!({"id": 9, "title": "Other work"}))
+            }
+            "/api/v1/manga/11/?onlineFetch=true" => {
+                MockResponse::json(200, json!({"id": 11, "sourceId": "99", "title": "Other source"}))
+            }
+            "/api/v1/manga/10/chapters?onlineFetch=true" => {
+                MockResponse::json(200, json!([{"id": 888, "index": 1, "mangaId": 9}]))
+            }
             "/api/v1/manga/9/?onlineFetch=true" => MockResponse::json(
                 200,
                 json!({
@@ -1223,6 +1236,12 @@ fn suwayomi_automatic_rest_v1_fallback_with_basic_auth() {
         .expect("rest search");
     assert_eq!(results.entries[0].title, "REST Fallback Manga");
 
+    assert_eq!(hub.get_manga_details(&sid, "9").unwrap().key, "9");
+    for key in ["10", "11"] {
+        let wrong = hub.get_manga_details(&sid, key).unwrap_err();
+        assert!(wrong.is::<yejian_sources::unified::suwayomi::MangaIdentityMismatch>());
+    }
+    assert!(hub.get_chapters(&sid, "10").is_err());
     let chapters = hub.get_chapters(&sid, "9").expect("rest chapters");
     assert_eq!(chapters[0].key, "1");
 
@@ -1615,10 +1634,11 @@ fn cross_source_migration_preserves_all_six_boundary_invariants() {
             .expect("item present")
     };
 
-    // 1. Exact completed
+    // Three entries share #1. Without an origin volume this is only a suggestion.
     let i1 = find("old-1");
     assert_eq!(i1.new_chapter_key.as_deref(), Some("new-1"));
-    assert_eq!(i1.match_kind, "exact_number");
+    assert_eq!(i1.match_kind, "title_fuzzy");
+    assert!(i1.warning.as_deref().is_some_and(|w| w.contains("多个候选")));
     assert_eq!(i1.preserve_read_state, "completed");
 
     // 2. Half-read MUST stay in_progress
@@ -1696,4 +1716,56 @@ fn migration_chapter_input_defaults_omitted_progress_fields() {
     let preview = preview_migration("js:a", "js:b", &[minimal], &target);
     assert_eq!(preview.matched_count, 1);
     assert_eq!(preview.items[0].preserve_read_state, "untouched");
+}
+
+// Regression for reports/review17-lens/default.mjs: the label is one-based,
+// while the migration input and stored state remain zero-based.
+#[test]
+fn migration_volume_guard_and_page_warning() {
+    let old: MigrationChapterInput = serde_json::from_value(json!({
+        "chapter_id":"a1", "title":"第1话", "chapter_number":1, "volume_number":1,
+        "current_page":2, "page_count":6
+    }))
+    .unwrap();
+    let dest = |key: &str, title: &str, volume: Option<u32>| -> UnifiedChapter {
+        serde_json::from_value(json!({
+            "key":key, "title":title, "chapter_number":1, "volume_number":volume
+        }))
+        .unwrap()
+    };
+    let wrong = dest("v2", "第1话", Some(2));
+    let parsed = dest("v3", "Vol. 3 Ch. 1", None);
+    let right = dest("v1", "第1卷 第1话", Some(1));
+    let run = |source: &MigrationChapterInput, targets: &[UnifiedChapter]| {
+        preview_migration("a", "b", std::slice::from_ref(source), targets)
+    };
+    for targets in [
+        vec![wrong.clone()],
+        vec![parsed.clone()],
+        vec![wrong.clone(), parsed.clone()],
+    ] {
+        let preview = run(&old, &targets);
+        assert_eq!((preview.matched_count, preview.unmatched_count), (0, 1));
+        assert_eq!(preview.items[0].match_kind, "unmatched");
+        assert!(preview.items[0].new_chapter_key.is_none());
+    }
+    let parsed_old = MigrationChapterInput {
+        title: "第１卷 第１话".into(),
+        volume_number: None,
+        chapter_number: None,
+        ..old.clone()
+    };
+    assert_eq!(run(&parsed_old, &[wrong.clone()]).unmatched_count, 1);
+    let preview = run(&old, &[wrong, right.clone(), parsed]);
+    let item = &preview.items[0];
+    assert_eq!(item.new_chapter_key.as_deref(), Some("v1"));
+    assert_eq!(item.preserve_read_state, "in_progress");
+    assert!(item.warning.as_deref().unwrap().contains("第 3 / 6 页"));
+    assert_eq!(old.current_page, 2);
+
+    let duplicate = dest("other", "第1话", Some(1));
+    let ambiguous = run(&old, &[right, duplicate]);
+    assert_eq!(ambiguous.items[0].match_kind, "title_fuzzy");
+    let warning = ambiguous.items[0].warning.as_deref().unwrap();
+    assert!(warning.contains("多个候选") && warning.contains("第 3 / 6 页"));
 }

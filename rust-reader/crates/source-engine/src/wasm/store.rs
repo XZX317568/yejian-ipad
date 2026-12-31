@@ -96,7 +96,24 @@ impl GlobalStore {
     }
 
     pub fn remove(&mut self, desc: i32) {
-        self.storage.remove(&desc);
+        self.take(desc);
+    }
+
+    pub fn take(&mut self, desc: i32) -> Option<StoredValue> {
+        let value = self.storage.remove(&desc);
+        if self.storage.is_empty() {
+            self.next = 1;
+        }
+        value
+    }
+
+    // Guest destructors don't run on traps. Reclaim scratch buffers, requests
+    // and rasters allocated by this hook without clearing unrelated VM state.
+    pub fn finish_image_call(&mut self, first: i32) {
+        self.storage.retain(|id, v| {
+            *id < first || !matches!(v, StoredValue::Bytes(_) | StoredValue::Image(_)
+                | StoredValue::CanvasContext(_) | StoredValue::NetRequest(_))
+        });
         if self.storage.is_empty() {
             self.next = 1;
         }

@@ -118,7 +118,7 @@ export function alternatives(work, index) {
   return index.sources.filter(s => usable(s) && s.id !== current).sort((a,b) => score(b) - score(a));
 }
 
-// Called by an explicit tap. Try a verified Venera key first, otherwise only the
+// Called by an explicit tap. Try a verified Aidoku or Venera key first, otherwise only the
 // chosen source gets the title. Ambiguity falls back to the normal result list.
 export async function checkWork(work, item, api, signal) {
   const { source, origin } = item;

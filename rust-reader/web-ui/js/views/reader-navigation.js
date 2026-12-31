@@ -152,13 +152,14 @@ export function openReaderNavigation(session, { tab, visible, jump, chapter, sav
     .filter(t => Number.isInteger(t.page) && t.page >= 0 && t.page < session.pages.length)
     .sort((a,b) => a.page - b.page);
   const tabs = [];
-  if (toc.length || session.chapters.length > 1) tabs.push(['chapters','章节']);
+  if (toc.length || session.chapters.length > 1) tabs.push(['chapters',session.offlineOnly ? '已下载' : '章节']);
   tabs.push(['pages','页面']);
   if (!session.online && session.bookId) tabs.push(['bookmarks','书签']);
   const initial = tabs.some(([name]) => name === tab) ? tab : tabs[0][0];
   const total = session.pages.length;
   openModal({
-    title:'目录', sheet:true,
+    title:session.offlineOnly ? '离线目录' : '目录', sheet:true,
+    onClose() { if (session.offlineOnly) session.dismissDownloads = null; },
     bodyHtml:`<div class="rd-nav">
       <div class="rd-nav-controls">
         <div class="rd-nav-tabs" role="group" aria-label="查看内容" ${tabs.length===1?'hidden':''}>
@@ -172,6 +173,10 @@ export function openReaderNavigation(session, { tab, visible, jump, chapter, sav
       ${tabs.map(([name])=>`<section hidden data-nav-content="${name}"></section>`).join('')}
     </div>`,
     onMount(panel,close) {
+      if (session.offlineOnly) session.dismissDownloads = () => {
+        panel.querySelectorAll('img').forEach(img => img.removeAttribute('src'));
+        close();
+      };
       panel.classList.add('rd-nav-panel');
       const folio = panel.querySelector('.rd-nav');
       const scroller = panel.querySelector('.modal-body');

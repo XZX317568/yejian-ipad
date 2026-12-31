@@ -1,5 +1,7 @@
 # 页间 v6 跨模块精确接口契约（API_CONTRACT）
 
+> **历史接口快照**：该契约服务 v6 阶段，不定义新双端同步或当前 Sumi Android 接口。新分支以 [Rust/HTTP 契约](../docs/spec/03-rust-and-http-contracts.md) 为目标，以当前 handlers/tests 为实现事实。
+
 本文件是 `source-hub`、`translator-ai`、`server-core`、`ipad-ui` 与 `falsifier` 共同遵守的唯一真值接口契约。所有 JSON 字段均使用 `snake_case`。
 
 ---

@@ -33,7 +33,7 @@ fn image(hub: &UnifiedSourceHub, id: &str, page: &UnifiedPage) -> Result<(u32,u3
         let data = encoded.split_once(";base64,").map_or(encoded,|(_,b)| b);
         base64::engine::general_purpose::STANDARD.decode(data).map_err(|_| "image")?
     } else if let Some(url) = page.url.as_deref().filter(|v| !v.is_empty()) {
-        hub.fetch_image(id,url,&page.headers).map_err(diagnose)?.0
+        hub.fetch_page_image(id,url,&page.headers).map_err(diagnose)?.0
     } else { return Err("no_image".into()); };
     decode(&bytes).map_err(str::to_owned)
 }

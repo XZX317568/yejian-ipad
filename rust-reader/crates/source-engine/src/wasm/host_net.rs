@@ -27,6 +27,8 @@ pub(crate) enum NetMethod {
     Put,
     Head,
     Delete,
+    Patch,
+    Unsupported,
 }
 
 impl NetMethod {
@@ -36,17 +38,21 @@ impl NetMethod {
             2 => Self::Put,
             3 => Self::Head,
             4 => Self::Delete,
-            _ => Self::Get,
+            0 => Self::Get,
+            5 => Self::Patch,
+            _ => Self::Unsupported,
         }
     }
 
-    fn as_str(&self) -> &'static str {
+    pub(crate) fn as_str(&self) -> &'static str {
         match self {
             Self::Get => "GET",
             Self::Post => "POST",
             Self::Put => "PUT",
             Self::Head => "HEAD",
             Self::Delete => "DELETE",
+            Self::Patch => "PATCH",
+            Self::Unsupported => "UNSUPPORTED",
         }
     }
 }

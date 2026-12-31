@@ -5,7 +5,6 @@
 //! A module is single-threaded by design; [`crate::SourceEngine`] owns it on a
 //! dedicated worker thread.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -26,6 +25,7 @@ pub(crate) type RequestHandler =
     Arc<dyn Fn(NetRequestData) -> NetResponseData + Send + Sync + 'static>;
 
 pub(crate) struct HostState {
+    pub defaults: Option<host_defaults::LocalDefaults>,
     pub store: GlobalStore,
     pub memory: Option<Memory>,
     pub source_key: String,
@@ -101,6 +101,7 @@ impl AidokuInterpreter {
         print_handler: Option<Arc<dyn Fn(String) + Send + Sync>>,
         partial_result_handler: Option<Arc<dyn Fn(Vec<u8>) + Send + Sync>>,
         fuel_per_call: Arc<AtomicU64>,
+        defaults: Option<host_defaults::LocalDefaults>,
     ) -> Result<Self, SourceError> {
         let mut config = Config::default();
         config.consume_fuel(true);
@@ -109,6 +110,7 @@ impl AidokuInterpreter {
             .map_err(|e| SourceError::Load(format!("invalid WebAssembly module: {e}")))?;
 
         let host_state = HostState {
+            defaults,
             store: GlobalStore::new(),
             memory: None,
             source_key,
@@ -521,8 +523,8 @@ impl AidokuInterpreter {
     pub fn get_image_request(
         &mut self,
         url: &str,
-        context: Option<&HashMap<String, String>>,
-    ) -> IResult<Option<ImageRequest>> {
+        context: Option<&[(String, String)]>,
+    ) -> IResult<Option<NetRequestData>> {
         if !self.features.provides_image_requests {
             return Ok(None);
         }
@@ -535,45 +537,34 @@ impl AidokuInterpreter {
         let ctx_desc = match context {
             Some(ctx) => {
                 let mut w = PostcardWriter::new();
-                let entries: Vec<(String, String)> =
-                    ctx.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                w.write_map(&entries, |w, k| w.write_string(k), |w, v| w.write_string(v));
+                w.write_map(ctx, |w, k| w.write_string(k), |w, v| w.write_string(v));
                 self.store_bytes(w.into_bytes())
             }
             None => -1,
         };
         let result = self.call_raw("get_image_request", &[url_desc, ctx_desc]);
-        self.destroy(url_desc);
-        if ctx_desc >= 0 {
-            self.destroy(ctx_desc);
-        }
-        let result = match result {
-            Ok(code) if code < 0 => Ok(None),
-            Ok(code) => self.handle_result(code).and_then(|data| {
-                let mut r = PostcardReader::new(&data);
-                let rid = r
-                    .read_i32()
-                    .map_err(|e| SourceError::Deserialize(e.to_string()))?;
-                let found = match self.store.data().store.get(rid) {
-                    Some(StoredValue::NetRequest(req)) => {
-                        Some((req.url.clone(), req.headers.clone(), req.body.clone()))
-                    }
-                    _ => None,
-                };
-                if let Some((request_url, headers, body)) = found {
-                    self.store.data_mut().store.remove(rid);
-                    Ok(Some(ImageRequest {
-                        url: request_url.unwrap_or_else(|| url.to_string()),
-                        headers,
-                        body,
-                    }))
-                } else {
-                    Ok(None)
-                }
-            }),
-            Err(e) => Err(e),
-        };
-        self.guard(result, |value| value.is_none())
+        let request = result.and_then(|code| self.handle_result(code)).and_then(|data| {
+            let rid = PostcardReader::new(&data)
+                .read_i32()
+                .map_err(|e| SourceError::Deserialize(e.to_string()))?;
+            if rid < url_desc || !matches!(self.store.data().store.get(rid), Some(StoredValue::NetRequest(_))) {
+                return Err(SourceError::Deserialize("invalid image request descriptor".into()));
+            }
+            let Some(StoredValue::NetRequest(req)) = self.store.data_mut().store.take(rid) else {
+                unreachable!();
+            };
+            let url = req.url.filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| SourceError::Deserialize("missing image request URL".into()))?;
+            Ok(Some(NetRequestData {
+                method: req.method.as_str().to_owned(),
+                url,
+                headers: req.headers,
+                body: req.body,
+                timeout_ms: req.timeout.as_millis() as u64,
+            }))
+        });
+        self.store.data_mut().store.finish_image_call(url_desc);
+        self.guard(request, |value| value.is_none())
     }
 
     /// Runs one downloaded page image through the source's
@@ -590,36 +581,33 @@ impl AidokuInterpreter {
         bytes: &[u8],
         context: Option<&[(String, String)]>,
     ) -> IResult<Vec<u8>> {
-        self.process_image("process_page_image", bytes, context)
+        self.process_image("process_page_image", bytes, context, None)
     }
 
     /// Cover variant of [`Self::process_page_image`]; the export takes the
     /// response only, with no page context argument.
     pub fn process_cover_image(&mut self, bytes: &[u8]) -> IResult<Vec<u8>> {
-        self.process_image("process_cover_image", bytes, None)
+        self.process_image("process_cover_image", bytes, None, None)
     }
 
-    fn process_image(
+    pub(crate) fn process_image(
         &mut self,
         export: &str,
         bytes: &[u8],
         context: Option<&[(String, String)]>,
+        metadata: Option<AidokuResponse>,
     ) -> IResult<Vec<u8>> {
         self.begin_call();
-        let decoded = image::load_from_memory(bytes)
-            .map_err(|e| SourceError::Deserialize(format!("page image is not decodable: {e}")))?
-            .to_rgba8();
+        let decoded = host_canvas::decode_raster(bytes)
+            .ok_or_else(|| SourceError::Deserialize("unsupported or oversized page image".into()))?;
         let image_ref = self.store.data_mut().store.store(StoredValue::Image(decoded));
-
-        let response = AidokuResponse {
+        let mut response = metadata.unwrap_or_else(|| AidokuResponse {
             code: 200,
             headers: Vec::new(),
-            request: AidokuRequest {
-                url: None,
-                headers: Vec::new(),
-            },
+            request: AidokuRequest::default(),
             image: image_ref,
-        };
+        });
+        response.image = image_ref;
         let mut w = PostcardWriter::new();
         response.to_postcard(&mut w);
         let response_desc = self.store_bytes(w.into_bytes());
@@ -643,10 +631,6 @@ impl AidokuInterpreter {
             &[response_desc][..]
         };
         let result = self.call_raw(export, args);
-        self.destroy(response_desc);
-        if context_desc >= 0 {
-            self.destroy(context_desc);
-        }
 
         let result = result.and_then(|code| {
             self.handle_result(code).and_then(|data| {
@@ -654,26 +638,27 @@ impl AidokuInterpreter {
                 let result_ref = r
                     .read_i32()
                     .map_err(|e| SourceError::Deserialize(e.to_string()))?;
-                let image = match self.store.data().store.get(result_ref) {
-                    Some(StoredValue::Image(image)) => image.clone(),
-                    Some(StoredValue::Bytes(bytes)) => image::load_from_memory(bytes)
-                        .map_err(|e| {
-                            SourceError::Deserialize(format!(
-                                "{export} returned undecodable image bytes: {e}"
-                            ))
-                        })?
-                        .to_rgba8(),
-                    _ => {
-                        self.store.data_mut().store.remove(image_ref);
-                        return Err(SourceError::Deserialize(format!(
-                            "{export} did not return a stored image (ref {result_ref})"
-                        )));
-                    }
-                };
-                if result_ref != image_ref {
-                    self.store.data_mut().store.remove(result_ref);
+                if result_ref < image_ref || !matches!(self.store.data().store.get(result_ref),
+                    Some(StoredValue::Image(_) | StoredValue::Bytes(_))) {
+                    return Err(SourceError::Deserialize(format!(
+                        "{export} did not return a stored image (ref {result_ref})"
+                    )));
                 }
-                self.store.data_mut().store.remove(image_ref);
+                let image = match self.store.data_mut().store.take(result_ref) {
+                    Some(StoredValue::Image(image)) => image,
+                    Some(StoredValue::Bytes(bytes)) => {
+                        let image = host_canvas::decode_raster(&bytes)
+                            .ok_or_else(|| SourceError::Deserialize(format!(
+                                "{export} returned undecodable image bytes"
+                            )))?;
+                        // canvas.get_image returns PNG. Validate, but don't encode it twice.
+                        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                            return Ok(bytes);
+                        }
+                        image
+                    }
+                    _ => unreachable!(),
+                };
                 let mut encoded = std::io::Cursor::new(Vec::new());
                 image::codecs::png::PngEncoder::new(&mut encoded)
                     .write_image(
@@ -688,6 +673,7 @@ impl AidokuInterpreter {
                 Ok(encoded.into_inner())
             })
         });
+        self.store.data_mut().store.finish_image_call(image_ref);
         self.guard(result, |bytes| bytes.is_empty())
     }
 

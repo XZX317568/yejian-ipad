@@ -150,3 +150,22 @@ test('无原源时只接受唯一、有 key、全标题及完整作者集合一�
     assert.equal(matchManga({ ...work, authors }, null, aidoku, [{ ...book, authors }]), null);
   }
 });
+
+test('Aidoku 原源大小写、站点、作品键逐一核对，不以同名或同域重绑', () => {
+  const item = {format:'Aidoku',source_id:'en.books',source:'en.books',key:'730',url:base_url+'title/730'};
+  const installed = {...aidoku, ecosystem:'aidoku_wasm'};
+  assert.equal(rows(item,installed)[0].confidence,'exact');
+  assert.equal(directKey(item,installed),'730');
+  assert.equal(matchManga(work,item,installed,[book]),book);
+  assert.equal(matchManga(work,item,installed,[{...book,key:'731'}]),null);
+  assert.equal(matchManga(work,item,installed,[book,book]),null);
+  for (const wrong of [{...installed,id:'aidoku:EN.books'},js,{...installed,ecosystem:'js_extension'},
+    {...installed,base_url:'https://another.example/'}]) {
+    assert.notEqual(rows(item,wrong)[0].confidence,'exact');
+    assert.equal(directKey(item,wrong),'');
+    assert.equal(matchManga(work,item,wrong,[book]),null);
+  }
+  for (const key of ['https://books.example/title/730','a/./b','a/../b','//user','/w?id=3','%2e%2e/foo']) {
+    assert.equal(directKey({...item,key},installed),'');
+  }
+});

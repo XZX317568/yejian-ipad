@@ -123,3 +123,19 @@ test('journal keeps public locator identity but never writes signed URL componen
   assert.equal(payload.manga_key, 'https://example.invalid/manga?id=1337');
   assert.doesNotMatch([...disk.entries.values()][0], /synthetic|private/);
 });
+
+
+test('Aidoku 公开标识保留问号后顺序，不能把两个原键合为同一话', async () => {
+  const storage = journal(), writes = [];
+  const box = createProgressOutbox({ storage, send: async (_, p) => { writes.push(p); return saved(); } });
+  const source = 'aidoku:en.Star';
+  const manga = 'dial/';
+  const keys = ['read?mid=11&cid=22', 'read?cid=22&mid=11'];
+  assert(box.stage('w',position(2,{source,manga,key:keys[0]})));
+  assert(box.stage('w',position(4,{source,manga,key:keys[1]})));
+  assert.equal(box.stage('w',position(4,{source,manga,key:'read?token=synthetic'})),false);
+  assert.equal(pending(storage).length,2);
+  await box.flush('w');
+  assert.deepEqual(writes.map(p=>p.chapter.key),keys);
+  assert.deepEqual(writes.map(p=>p.manga_key),[manga,manga]);
+});

@@ -6,9 +6,10 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="format-detection" content="telephone=no" />
-  <title>Sumi · 漫画阅读器</title>
+  <title>页间 · 漫画阅读器</title>
   <link rel="icon" type="image/svg+xml" href="/icons/Cosmos.svg" />
   <link rel="stylesheet" href="/css/tokens.css" />
+  <link rel="stylesheet" href="/css/ui-system.css" />
   <link rel="stylesheet" href="/css/base.css" />
   <link rel="stylesheet" href="/css/shell.css" />
   <link rel="stylesheet" href="/css/library.css?sumi=8" />
@@ -28,14 +29,17 @@
   <link rel="stylesheet" href="/css/sumi-navigation.css?sumi=5" />
   <link rel="stylesheet" href="/css/app-icons.css?sumi=1" />
   <link rel="stylesheet" href="/css/sumi-milkfrog-skin.css?sumi=1" />
+  <link rel="stylesheet" href="/css/folio-home.css" />
+  <link rel="stylesheet" href="/css/position-choice.css" />
+  <link rel="stylesheet" href="/css/source-filter-sheet.css" />
 </head>
 <body>
   <div id="app" class="app-shell">
-    <!-- 平板顶部导航与手机底部导航共用一套路由。 -->
+    <!-- 默认侧栏与经典顶栏共用导航挂载点。 -->
     <aside id="sidebar-nav" class="sidebar-nav" aria-label="主导航">
-      <button type="button" class="sidebar-brand" data-nav="home" aria-label="Sumi 首页">
+      <button type="button" class="sidebar-brand" data-nav="home" aria-label="页间首页">
         <span class="brand-mark" aria-hidden="true"><img class="cover-icon" src="/icons/Cosmos.svg" alt="" width="36" height="36"></span>
-        <span class="brand-copy"><span class="brand-name">Sumi</span></span>
+        <span class="brand-copy"><span class="brand-name">页间</span></span>
       </button>
       <nav class="sidebar-links" id="sidebar-links" role="tablist" aria-label="视图切换"></nav>
       <div class="sidebar-footer">
@@ -79,6 +83,6 @@
   <!-- 全局轻提示 Toast 栈 -->
   <div id="toast-root" class="toast-root" role="status" aria-live="polite"></div>
 
-  <script type="module" src="/js/app.js?sumi=7"></script>
+  <script type="module" src="/js/app.js?folio=1"></script>
 </body>
 </html>

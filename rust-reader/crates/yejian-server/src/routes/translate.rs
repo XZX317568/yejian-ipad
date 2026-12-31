@@ -926,7 +926,7 @@ async fn resolve_page_bytes(
         let url = image_url.to_string();
         let headers = body.headers.clone();
         let (bytes, _mime) = tokio::task::spawn_blocking(move || {
-            sources.fetch_image(&sid, &url, &headers)
+            sources.fetch_page_image(&sid, &url, &headers)
         })
         .await
         .map_err(|err| {

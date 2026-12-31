@@ -472,3 +472,220 @@ fn chapter_order_keeps_decimal_extras_and_separates_sources() {
             .any(|link| link.metadata.source_id == "source-b")
     );
 }
+
+#[test]
+fn download_aliases_are_durable_unique_and_sorted_with_the_primary() {
+    let tmp = TempDir::new().unwrap();
+    let library = open(&tmp, "library");
+    let a = import_book(&library, &tmp, "A", [1, 2, 3]);
+    let b = import_book(&library, &tmp, "B", [3, 2, 1]);
+    let main = metadata("s", "c3", "3", Some(3.), Some(1.));
+    let alias = metadata("s", "c2", "2", Some(2.), None);
+    let other = metadata("t", "c2", "2", Some(2.), None);
+    library.link_downloaded_chapter(&a.id, &main).unwrap();
+    library.link_downloaded_chapter(&a.id, &alias).unwrap();
+    library.link_downloaded_chapter(&a.id, &other).unwrap();
+    drop(library);
+
+    let library = open(&tmp, "library");
+    for chapter in [&alias, &main] {
+        let mut replay = chapter.clone();
+        replay.chapter_id = format!(" {} ", chapter.chapter_id);
+        replay.chapter_title = "stale".into();
+        library.link_downloaded_chapter(&a.id, &replay).unwrap();
+        assert!(library.link_downloaded_chapter(&b.id, &replay).is_err());
+        assert!(library.link_chapter(&b.id, &replay).is_err());
+    }
+    let primary = library.list_chapter_links().unwrap();
+    assert_eq!(primary.len(), 1);
+    assert_eq!(primary[0].metadata, main);
+    let aliases = library.list_chapter_aliases().unwrap();
+    assert_eq!(aliases.len(), 2);
+    assert_eq!(aliases[0].metadata, alias);
+    let all = library.list_all_chapter_links().unwrap();
+    assert_eq!(
+        all,
+        vec![aliases[0].clone(), primary[0].clone(), aliases[1].clone()]
+    );
+
+    library.remove_from_library(&a.id).unwrap();
+    assert!(library.list_all_chapter_links().unwrap().is_empty());
+    assert!(library.list_chapter_aliases().unwrap().is_empty());
+    assert!(library.link_downloaded_chapter(&a.id, &alias).is_err());
+    assert!(library.link_chapter(&b.id, &alias).is_err());
+    library.import(&tmp.path().join("A.cbz")).unwrap();
+    assert_eq!(library.list_all_chapter_links().unwrap(), all);
+
+    // An explicit correction can promote an alias but must not duplicate it.
+    library.link_chapter(&a.id, &alias).unwrap();
+    assert_eq!(library.list_chapter_links().unwrap()[0].metadata, alias);
+    assert_eq!(
+        library.list_chapter_aliases().unwrap(),
+        vec![aliases[1].clone()]
+    );
+    library.link_chapter(&b.id, &main).unwrap();
+    assert_eq!(library.list_all_chapter_links().unwrap().len(), 3);
+}
+
+fn manifest(path: &Path) -> serde_json::Value {
+    let mut zip = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
+    serde_json::from_reader(zip.by_name("manifest.json").unwrap()).unwrap()
+}
+
+#[test]
+fn native_aliases_round_trip_without_overwriting_local_progress_or_links() {
+    let tmp = TempDir::new().unwrap();
+    let source = open(&tmp, "source");
+    let book = import_book(&source, &tmp, "Shared", [3, 5, 7]);
+    let main = metadata("s", "one", "1", Some(1.), None);
+    let alias = metadata("s", "extra", "1.5", Some(1.5), None);
+    source.link_downloaded_chapter(&book.id, &main).unwrap();
+    source.link_downloaded_chapter(&book.id, &alias).unwrap();
+    source.save_position(&book.id, 1, 0.25, false).unwrap();
+    let path = tmp.path().join("native.zip");
+    source.export_backup(&path).unwrap();
+    let json = manifest(&path);
+    assert_eq!(json["version"], 1);
+    assert_eq!(
+        json["chapter_aliases"][0]["metadata"]["chapter_id"],
+        "extra"
+    );
+    let target = open(&tmp, "target");
+    let report = target.restore(&path).unwrap();
+    assert_eq!(report.links_restored, 2);
+    assert!(report.is_complete());
+    assert_eq!(
+        target.list_chapter_aliases().unwrap(),
+        source.list_chapter_aliases().unwrap()
+    );
+    assert_eq!(
+        target.list_chapter_links().unwrap(),
+        source.list_chapter_links().unwrap()
+    );
+    target.save_position(&book.id, 2, 0.75, false).unwrap();
+    let repeated = target.restore(&path).unwrap();
+    assert_eq!(repeated.skipped_count(), 1);
+    assert!(repeated.is_complete());
+    let local = target.get_book(&book.id).unwrap();
+    assert_eq!((local.current_page, local.page_fraction), (2, 0.75));
+    assert_eq!(target.list_all_chapter_links().unwrap().len(), 2);
+
+    let conflict = open(&tmp, "conflict");
+    let other = import_book(&conflict, &tmp, "Other", [7, 5, 3]);
+    conflict.link_chapter(&other.id, &alias).unwrap();
+    conflict.link_downloaded_chapter(&other.id, &main).unwrap();
+    let report = conflict.restore(&path).unwrap();
+    assert!(!report.is_complete());
+    assert_eq!(report.link_failures.len(), 2);
+    assert_eq!(report.links_restored, 0);
+    assert!(
+        conflict
+            .list_all_chapter_links()
+            .unwrap()
+            .iter()
+            .all(|l| l.book_id == other.id)
+    );
+}
+
+#[test]
+fn portable_aliases_respect_exclusions_visibility_and_each_identity() {
+    let tmp = TempDir::new().unwrap();
+    let source = open(&tmp, "source");
+    let visible = import_book(&source, &tmp, "Public", [2, 3, 4]);
+    let private = import_book(&source, &tmp, "Private", [3, 4, 5]);
+    let hidden = import_book(&source, &tmp, "Removed", [4, 5, 6]);
+    for book in [&visible, &private, &hidden] {
+        for (key, title) in [
+            ("main", "filtered"),
+            ("extra", "safe"),
+            ("third", "filtered"),
+        ] {
+            let m = metadata(&book.title, key, title, None, None);
+            source.link_downloaded_chapter(&book.id, &m).unwrap();
+        }
+    }
+    source.remove_from_library(&hidden.id).unwrap();
+    let path = tmp.path().join("portable.zip");
+    let report = source
+        .export_portable_backup(
+            &path,
+            &std::collections::HashSet::from([private.id.clone()]),
+            None,
+            |s| s != "filtered",
+        )
+        .unwrap();
+    assert_eq!(report.books_exported, 1);
+    assert_eq!(report.skipped.len(), 2);
+    let json = manifest(&path);
+    let text = json.to_string();
+    assert!(!text.contains("filtered"));
+    assert!(!text.contains(&private.id));
+    assert!(!text.contains(&hidden.id));
+    assert_eq!(json["links"], serde_json::json!([]));
+    assert_eq!(json["chapter_aliases"].as_array().unwrap().len(), 1);
+    let target = open(&tmp, "target");
+    assert_eq!(target.restore(&path).unwrap().links_restored, 1);
+    assert!(target.list_chapter_links().unwrap().is_empty());
+    let aliases = target.list_chapter_aliases().unwrap();
+    assert_eq!(aliases[0].book_id, visible.id);
+    assert_eq!(aliases[0].metadata.chapter_id, "extra");
+}
+
+#[test]
+fn failed_or_unlisted_media_cannot_bind_local_books_and_bad_links_are_isolated() {
+    let tmp = TempDir::new().unwrap();
+    let library = open(&tmp, "library");
+    let missing = import_book(&library, &tmp, "Missing", [1, 2, 4]);
+    let good = import_book(&library, &tmp, "Good", [2, 4, 6]);
+    let original = tmp.path().join("original.zip");
+    library.export_backup(&original).unwrap();
+    let mut json = manifest(&original);
+    assert!(json.get("chapter_aliases").is_none());
+    let unlisted = import_book(&library, &tmp, "Unlisted", [7, 8, 9]);
+    let link = |book: &Book, id: &str| {
+        serde_json::json!({
+            "book_id": book.id, "metadata": metadata("s", id, id, None, None)
+        })
+    };
+    json["links"] = serde_json::json!([
+        link(&missing, "a"),
+        link(&unlisted, "b"),
+        link(&good, "c"),
+        link(&good, "d")
+    ]);
+    json["chapter_aliases"] = serde_json::json!([
+        link(&missing, "e"), link(&unlisted, "f"), link(&good, " "),
+        {"book_id": good.id}, link(&good, "valid")
+    ]);
+    let path = tmp.path().join("partial.zip");
+    let mut zip = ZipWriter::new(File::create(&path).unwrap());
+    zip.start_file("manifest.json", SimpleFileOptions::default())
+        .unwrap();
+    serde_json::to_writer(&mut zip, &json).unwrap();
+    zip.start_file(
+        format!("archives/{}.cbz", good.id),
+        SimpleFileOptions::default(),
+    )
+    .unwrap();
+    zip.write_all(&fs::read(&good.archive_path).unwrap())
+        .unwrap();
+    zip.finish().unwrap();
+    let report = library.restore(&path).unwrap();
+    assert_eq!(report.failed_count(), 1);
+    assert_eq!(report.link_failures.len(), 7);
+    assert_eq!(report.links_restored, 2);
+    assert!(!report.is_complete());
+    let links = library.list_all_chapter_links().unwrap();
+    assert_eq!(links.len(), 2);
+    assert!(links.iter().all(|l| l.book_id == good.id));
+    assert_eq!(
+        library.list_chapter_links().unwrap()[0].metadata.chapter_id,
+        "c"
+    );
+    assert_eq!(
+        library.list_chapter_aliases().unwrap()[0]
+            .metadata
+            .chapter_id,
+        "valid"
+    );
+}

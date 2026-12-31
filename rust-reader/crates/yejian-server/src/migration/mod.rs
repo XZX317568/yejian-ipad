@@ -1,5 +1,6 @@
 //! Import the library portion of Android backups. Never restore app settings,
 //! install extensions or send exported data to a remote API.
+mod aidoku;
 mod komikku;
 mod metadata;
 /// Reuse the exact import filter when projecting a stored cover for display.
@@ -117,12 +118,25 @@ pub(crate) struct Importer {
     upload: tokio::sync::Mutex<()>,
 }
 
+// The first tag of a raw .tachibk can be 0x0a; only treat whitespace
+// followed by a JSON object as the old Aidoku dialect, not as a general file type.
+fn aidoku_payload(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"bplist00") || bytes.trim_ascii_start().strip_prefix(b"{")
+        .is_some_and(|tail| tail.trim_ascii_start().starts_with(b"\""))
+}
+
 fn parse(bytes: &[u8], dir: &Path, hints: &mut metadata::Hints) -> Result<(&'static str, Vec<Entry>)> {
     ensure!(!bytes.is_empty() && bytes.len() <= MAX_FILE, "invalid size");
     if bytes.starts_with(b"PK\x03\x04") {
         let scratch = tempfile::Builder::new().prefix("shelf-import-").tempdir_in(dir)?;
         return Ok(("VeneraNext", venera::parse_with_hints(bytes, scratch.path(), hints)?));
     }
+    if aidoku_payload(bytes) {
+        ensure!(bytes.len() <= PROTO_LIMIT as usize, "Aidoku backup exceeds the size limit");
+        return Ok(("Aidoku", aidoku::parse(bytes)?));
+    }
+    // Mihon v0.21.3 and Komikku share this protobuf layout. Keep the
+    // established internal family name so old bindings remain stable.
     let books = if bytes.starts_with(&[0x1f, 0x8b]) {
         let mut decoded = Vec::new();
         let mut gzip = GzDecoder::new(bytes);
@@ -257,10 +271,12 @@ pub(crate) async fn handle(state: Arc<AppState>, method: Method, segments: &[&st
             }
             let failure = if data.starts_with(b"PK\x03\x04") {
                 "无法读取 VeneraNext 书架。请选取未加密的完整 .venera 备份，确认包含收藏或历史数据库，且单个数据库不超过 32 MiB。"
+            } else if aidoku_payload(&data) {
+                "无法读取 Aidoku 备份。请选择包含作品信息的原始 .aib 或旧版 JSON，文件须在 64 MiB 内。"
             } else if data.starts_with(&[0x1f,0x8b]) {
-                "无法读取 Komikku 书架。请重新导出包含漫画的 .tachibk 文件，解压后须在 64 MiB 内。"
+                "无法读取 Mihon / Komikku 备份。请选含漫画的 .tachibk 或 .proto.gz 文件，解压后须在 64 MiB 内。"
             } else {
-                "未识别到可迁入的数据。请选择 Komikku 或 VeneraNext 原始备份，不要手动解压或二次压缩。"
+                "未识别到可迁入的数据。请选择 Aidoku、Mihon、Komikku 或 VeneraNext 的原始备份。"
             };
             let guard = state.clone();
             run(move || guard.migrations.preview(&guard.data_dir, data),failure).await

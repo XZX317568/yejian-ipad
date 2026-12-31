@@ -10,7 +10,7 @@
 //! IMPORTANT: All `UnifiedSourceHub` methods are synchronous (`pub fn`) and may invoke
 //! `reqwest::blocking`. Every network/script call MUST run inside `tokio::task::spawn_blocking`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
 use std::sync::atomic::Ordering;
 
@@ -19,10 +19,9 @@ use hyper::body::Incoming;
 use serde::Deserialize;
 use yejian_sources::unified::{
     MigrationChapterInput, OpdsServerConfig, SuwayomiServerConfig, UnifiedChapter,
-    UnifiedSourceHub,
 };
 
-use crate::extra_db::{ChapterReadState, FollowedWorkRecord, mask_secret};
+use crate::extra_db::{ChapterReadState, mask_secret};
 use crate::http_util::{
     MAX_UPLOAD_BODY_BYTES, ServerBody, bytes_response, compute_etag, detect_image_mime,
     empty_response, error_response, if_none_match_matches, now_millis, ok_json, parse_query,
@@ -566,10 +565,11 @@ pub async fn handle_upsert_suwayomi_server(
 
     let hub = state.sources.clone();
     let res = tokio::task::spawn_blocking(move || -> anyhow::Result<(SuwayomiServerConfig, Option<usize>)> {
-        let existing = if !body.id.trim().is_empty() {
+        let requested = body.id.trim().replace(':', "_");
+        let existing = if !requested.is_empty() {
             hub.list_suwayomi_servers()
                 .into_iter()
-                .find(|s| s.id == body.id.trim())
+                .find(|s| s.id == requested)
         } else {
             None
         };
@@ -577,7 +577,7 @@ pub async fn handle_upsert_suwayomi_server(
         let id = if body.id.trim().is_empty() {
             format!("suw_{:08x}", rand::random::<u32>())
         } else {
-            body.id.trim().to_string()
+            requested
         };
         let name = if body.name.trim().is_empty() {
             base_url.clone()
@@ -585,14 +585,17 @@ pub async fn handle_upsert_suwayomi_server(
             body.name.trim().to_string()
         };
 
-        // Preserve existing credentials if omitted or masked (E06).
+        let moved = existing.as_ref().is_none_or(|old| old.base_url.trim_end_matches('/') != base_url);
+        let in_use = moved && super::server_shelf::in_use(&state, &id)?;
+        // Preserve omitted/masked credentials on the same deployment only.
+        let reusable = existing.as_ref().filter(|_| !moved);
         let password = match body.password.as_deref().map(str::trim) {
             Some(p) if !p.is_empty() && !p.contains('•') => Some(p.to_string()),
-            _ => existing.as_ref().and_then(|e| e.password.clone()),
+            _ => reusable.and_then(|e| e.password.clone()),
         };
         let token = match body.token.as_deref().map(str::trim) {
             Some(t) if !t.is_empty() && !t.contains('•') => Some(t.to_string()),
-            _ => existing.as_ref().and_then(|e| e.token.clone()),
+            _ => reusable.and_then(|e| e.token.clone()),
         };
 
         let cfg = SuwayomiServerConfig {
@@ -607,7 +610,7 @@ pub async fn handle_upsert_suwayomi_server(
             password,
             token,
         };
-        let saved = hub.upsert_suwayomi_server(cfg)?;
+        let saved = hub.upsert_suwayomi_checked(cfg, Some((existing.as_ref(), in_use)))?;
         let synced_count = if body.sync {
             hub.sync_suwayomi_sources(&saved.id).ok().map(|v| v.len())
         } else {
@@ -623,6 +626,8 @@ pub async fn handle_upsert_suwayomi_server(
             "server": sanitize_suwayomi_server(&saved),
             "synced_count": synced_count,
         })),
+        Ok(Err(err)) if err.is::<yejian_sources::unified::hub::RelayIdentityConflict>() =>
+            error_response(StatusCode::CONFLICT, "suwayomi_identity_conflict", err.to_string()),
         Ok(Err(err)) => error_response(
             StatusCode::BAD_REQUEST,
             "suwayomi_save_failed",
@@ -939,7 +944,7 @@ pub async fn handle_install_suwayomi_extension(
     let res = tokio::task::spawn_blocking(move || {
         hub.install_suwayomi_extension(&sid, &pkg, uninstall)?;
         // Refresh source list after install/uninstall when reachable.
-        let synced = hub.sync_suwayomi_sources(&sid).unwrap_or_default();
+        let synced = hub.sync_suwayomi_sources(&sid).ok();
         Ok::<_, anyhow::Error>(synced)
     })
     .await;
@@ -948,7 +953,8 @@ pub async fn handle_install_suwayomi_extension(
         Ok(Ok(sources)) => ok_json(&serde_json::json!({
             "ok": true,
             "server_id": server_id,
-            "sources": sources,
+            "synced_count": sources.as_ref().map(Vec::len),
+            "sources": sources.unwrap_or_default(),
         })),
         Ok(Err(err)) => error_response(
             StatusCode::BAD_GATEWAY,
@@ -1307,15 +1313,57 @@ pub async fn handle_get_listings(state: Arc<AppState>, source_id: &str) -> Respo
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadingUpdate {
+    version: i64,
+    revision: u64,
+    values: BTreeMap<String, serde_json::Value>,
+}
+
+pub async fn handle_reading_options(
+    state: Arc<AppState>, id: &str, request: Option<Request<Incoming>>,
+) -> Response<ServerBody> {
+    use yejian_sources::unified::hub::ReadingOptionsError;
+    let update: Option<ReadingUpdate> = match request {
+        Some(req) => match read_json_body(req).await {
+            Ok(body) => Some(body),
+            Err(response) => return response,
+        },
+        None => None,
+    };
+    let hub = state.sources.clone();
+    let id = id.to_string();
+    let result = tokio::task::spawn_blocking(move || match update {
+        Some(body) => hub.save_reading_options(&id, body.version, body.revision, body.values),
+        None => hub.reading_options(&id),
+    }).await;
+    match result {
+        Ok(Ok(settings)) => ok_json(&settings),
+        Ok(Err(ReadingOptionsError::Missing)) => error_response(
+            StatusCode::NOT_FOUND, "reading_options_missing", "未找到已安装的 Aidoku 来源",
+        ),
+        Ok(Err(ReadingOptionsError::Changed)) => error_response(
+            StatusCode::CONFLICT, "reading_options_changed", "来源或设置已更新，请重新打开",
+        ),
+        Ok(Err(ReadingOptionsError::Invalid)) => error_response(
+            StatusCode::BAD_REQUEST, "reading_options_invalid", "请按当前来源的选项选择",
+        ),
+        _ => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR, "reading_options_failed", "无法读写来源偏好",
+        ),
+    }
+}
+
 /// `GET /api/sources/:id/filters`
 pub async fn handle_get_filters(state: Arc<AppState>, source_id: &str) -> Response<ServerBody> {
     let hub = state.sources.clone();
     let sid = source_id.to_string();
-    let res = tokio::task::spawn_blocking(move || hub.get_filters(&sid)).await;
+    let res = tokio::task::spawn_blocking(move || hub.filter_sheet(&sid)).await;
     match res {
-        Ok(Ok(filters)) => ok_json(&serde_json::json!({
-            "source_id": source_id,
-            "filters": filters,
+        Ok(Ok((filters, controls, hides))) => ok_json(&serde_json::json!({
+            "source_id": source_id, "filters": filters,
+            "controls": controls, "hides_while_searching": hides,
         })),
         Ok(Err(err)) => error_response(
             StatusCode::BAD_GATEWAY,
@@ -1401,6 +1449,13 @@ pub async fn handle_get_manga_details(
     let res = tokio::task::spawn_blocking(move || hub.get_manga_details(&sid, &key)).await;
     match res {
         Ok(Ok(manga)) => ok_json(&manga),
+        Ok(Err(err)) if err.is::<yejian_sources::unified::suwayomi::MangaIdentityMismatch>() => {
+            error_response(
+                StatusCode::BAD_GATEWAY,
+                "manga_identity_mismatch",
+                "来源返回的作品与所选作品不符",
+            )
+        }
         Ok(Err(err)) => error_response(
             StatusCode::BAD_GATEWAY,
             "manga_details_failed",
@@ -1432,9 +1487,19 @@ pub async fn handle_get_chapters(
     let hub = state.sources.clone();
     let sid = source_id.to_string();
     let key_clone = key.clone();
+    // Opening an update checks the saved follow snapshot; a possibly partial
+    // reply must not change its own selection revision or rewrite local hints.
+    let reading = if qmap.get("from_updates").is_some_and(|v| v == "1") {
+        None
+    } else {
+        super::reading_group::before_fetch(&state, source_id, &key)
+    };
     let res = tokio::task::spawn_blocking(move || hub.get_chapters(&sid, &key_clone)).await;
     match res {
         Ok(Ok(chapters)) => {
+            if super::reading_group::refresh(&state, reading, &chapters).is_err() {
+                log::warn!("could not refresh local reading group");
+            }
             let work_key = format!("{source_id}::{key}");
             let read_states = state
                 .extra_db
@@ -1532,8 +1597,11 @@ pub async fn handle_proxy_image(
         return error_response(StatusCode::BAD_REQUEST, "missing_url", "query param `url` is required");
     };
 
+    let temporary = yejian_sources::unified::UnifiedSourceHub::is_page_reference(&url);
+    let page_image = source_id.starts_with("mihon:")
+        && qmap.get("page_image").is_some_and(|v| v == "1");
     let etag = compute_etag(&[b"proxy-img", source_id.as_bytes(), url.as_bytes()]);
-    if if_none_match_matches(req_headers, &etag) {
+    if !temporary && if_none_match_matches(req_headers, &etag) {
         let mut resp = empty_response(StatusCode::NOT_MODIFIED);
         if let Ok(val) = HeaderValue::from_str(&etag) {
             resp.headers_mut().insert(header::ETAG, val);
@@ -1554,8 +1622,13 @@ pub async fn handle_proxy_image(
     }
 
     let hub = state.sources.clone();
-    let res =
-        tokio::task::spawn_blocking(move || hub.fetch_image(&source_id, &url, &headers_map)).await;
+    let res = tokio::task::spawn_blocking(move || {
+        if page_image {
+            hub.fetch_page_image(&source_id, &url, &headers_map)
+        } else {
+            hub.fetch_image(&source_id, &url, &headers_map)
+        }
+    }).await;
 
     match res {
         Ok(Ok((bytes, mime))) => {
@@ -1565,20 +1638,31 @@ pub async fn handle_proxy_image(
                 mime
             };
             let mut resp = bytes_response(StatusCode::OK, &final_mime, bytes);
-            if let Ok(val) = HeaderValue::from_str(&etag) {
-                resp.headers_mut().insert(header::ETAG, val);
+            if temporary {
+                resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            } else {
+                if let Ok(val) = HeaderValue::from_str(&etag) {
+                    resp.headers_mut().insert(header::ETAG, val);
+                }
+                resp.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, max-age=3600"),
+                );
             }
-            resp.headers_mut().insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("private, max-age=3600"),
-            );
             resp
         }
-        Ok(Err(err)) => error_response(
-            StatusCode::BAD_GATEWAY,
-            "proxy_image_failed",
-            format!("{err:#}"),
-        ),
+        Ok(Err(err)) => {
+            let mut response = error_response(
+                StatusCode::BAD_GATEWAY, "proxy_image_failed", format!("{err:#}"),
+            );
+            if temporary || page_image {
+                response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                if let Some(hint) = page_failure_metric(&err) {
+                    response.headers_mut().insert("server-timing", HeaderValue::from_static(hint));
+                }
+            }
+            response
+        }
         Err(err) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "proxy_image_failed",
@@ -1587,12 +1671,30 @@ pub async fn handle_proxy_image(
     }
 }
 
+// Images do not expose JSON error bodies to <img>. Use a fixed same-origin
+// Resource Timing signal instead of reissuing a failed (possibly POST) request.
+fn page_failure_metric(error: &anyhow::Error) -> Option<&'static str> {
+    let cause = error.downcast_ref::<yejian_sources::unified::SourceDiagnosis>()?;
+    if cause.kind != "network" {
+        return None;
+    }
+    Some(match cause.message.as_str() {
+        "连接图片服务器超时" => "yejian-image;desc=connect_timeout",
+        "图片服务器响应超时" => "yejian-image;desc=timeout",
+        "图片传输中断" => "yejian-image;desc=interrupted",
+        "无法连接图片服务器" => "yejian-image;desc=connect",
+        _ => return None,
+    })
+}
+
 // -----------------------------------------------------------------------------
 // Concurrent global search & Cookie write-back
 // -----------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 struct GlobalSearchRequest {
+    #[serde(default)]
+    independent: bool,
     #[serde(default)]
     generation: u64,
     query: String,
@@ -1618,6 +1720,27 @@ pub async fn handle_global_search(
     let query = body.query.trim().to_string();
     if query.is_empty() {
         return error_response(StatusCode::BAD_REQUEST, "empty_query", "search query is required");
+    }
+
+    // A progressive query fans out one request per source. These siblings must
+    // not cancel one another via the legacy whole-search generation guard.
+    if body.independent {
+        let Some([id]) = body.source_ids.as_deref() else {
+            return error_response(StatusCode::BAD_REQUEST,"single_source","expected one source");
+        };
+        let hub = state.sources.clone();
+        let Some(info) = hub.list_sources().into_iter().find(|s| s.enabled && s.id == *id) else {
+            return error_response(StatusCode::NOT_FOUND,"source_unavailable","source not enabled");
+        };
+        return match tokio::task::spawn_blocking(move || {
+            let result = hub.search_one_isolated(&info,&query);
+            let groups = yejian_sources::dedup::group_and_rank_global_search(
+                std::slice::from_ref(&result), &hub.build_dedup_rank_context());
+            serde_json::json!({"results":[result],"dedup_groups":groups})
+        }).await {
+            Ok(report) => ok_json(&report),
+            Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR,"search_failed",err.to_string()),
+        };
     }
 
     let generation = if body.generation == 0 {
@@ -1752,20 +1875,19 @@ pub async fn handle_migrate_preview(
         Err(resp) => return resp,
     };
 
-    let preview = UnifiedSourceHub::preview_migration(
-        &body.from_source_id,
-        &body.to_source_id,
-        &old_chapters,
-        &new_chapters,
-    );
-    ok_json(&preview)
+    match migrate_apply::preview(&state.extra_db, &body, &old_chapters, &new_chapters) {
+        Ok(preview) => ok_json(&preview),
+        Err(_) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "migration_read_failed",
+            "无法核对原作的阅读位置，请重新预览。",
+        ),
+    }
 }
 
-/// `POST /api/sources/migrate/apply`
-///
-/// Applies matched chapter read states onto the destination source work without ever
-/// turning `in_progress` into `completed` or discarding `explicitly_unread` (E04),
-/// and keeps unmatched old records intact.
+mod migrate_apply;
+
+/// `POST /api/sources/migrate/apply` — report only committed changes.
 pub async fn handle_migrate_apply(
     state: Arc<AppState>,
     req: Request<Incoming>,
@@ -1774,129 +1896,47 @@ pub async fn handle_migrate_apply(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let (old_chapters, new_chapters) = match resolve_migration_inputs(&state, &body).await {
+    if !migrate_apply::valid_works(&body) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_migration_work",
+            "请核对原作品和目标作品的来源与标识，不能迁移到同一作品。",
+        );
+    }
+    let (old, new) = match resolve_migration_inputs(&state, &body).await {
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
+    if !migrate_apply::valid_chapters(&old, &new) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_migration_chapters",
+            "目标目录为空，或章节标识缺失、重复。请重新获取目录。",
+        );
+    }
 
-    let preview = UnifiedSourceHub::preview_migration(
-        &body.from_source_id,
-        &body.to_source_id,
-        &old_chapters,
-        &new_chapters,
-    );
-
-    let old_by_id: HashMap<&str, &MigrationChapterInput> = old_chapters
-        .iter()
-        .map(|c| (c.chapter_id.as_str(), c))
-        .collect();
-    let new_work_key = format!("{}::{}", body.to_source_id, body.to_manga_key);
-    let now = now_millis();
-
-    let mut migrated_count = 0usize;
-    let mut preserved_unmatched = 0usize;
-
-    for item in &preview.items {
-        let Some(new_key) = item.new_chapter_key.as_deref() else {
-            preserved_unmatched += 1;
-            continue;
-        };
-        let old_ref = old_by_id.get(item.old_chapter_id.as_str()).copied();
-        let (completed, explicitly_unread, current_page, page_count) =
-            match item.preserve_read_state.as_str() {
-                "completed" => (
-                    true,
-                    false,
-                    old_ref.map(|c| c.current_page).unwrap_or(0),
-                    old_ref.map(|c| c.page_count).unwrap_or(0),
-                ),
-                "in_progress" => (
-                    false,
-                    false,
-                    old_ref.map(|c| c.current_page).unwrap_or(0),
-                    old_ref.map(|c| c.page_count).unwrap_or(0),
-                ),
-                "explicitly_unread" => (
-                    false,
-                    true,
-                    old_ref.map(|c| c.current_page).unwrap_or(0),
-                    old_ref.map(|c| c.page_count).unwrap_or(0),
-                ),
-                _ => continue,
-            };
-
-        let st = ChapterReadState {
-            work_key: new_work_key.clone(),
-            chapter_key: new_key.to_string(),
-            current_page,
-            page_count,
-            completed,
-            explicitly_unread,
-            updated_at: now,
-        };
-        if state.extra_db.upsert_chapter_read_state(&st).is_ok() {
-            migrated_count += 1;
+    let db = state.extra_db.clone();
+    let task = tokio::task::spawn_blocking(move || migrate_apply::apply(&db, &body, &old, &new));
+    let result = match task.await {
+        Ok(Ok(result)) => result,
+        _ => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "migration_apply_failed",
+                "未能保存换源记录，请重新预览后重试。",
+            );
         }
-    }
-
-    // Upsert destination work in followed_works so updates tracking picks it up seamlessly.
-    if !body.to_manga_key.trim().is_empty() {
-        let title = body
-            .to_title
-            .clone()
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| body.to_manga_key.clone());
-        let known_keys: Vec<String> = new_chapters.iter().map(|c| c.key.clone()).collect();
-        let latest = new_chapters.first().map(|c| c.title.clone());
-        let latest_key = new_chapters.first().map(|c| c.key.clone());
-        let unread_count = new_chapters
-            .iter()
-            .filter(|ch| {
-                !preview.items.iter().any(|m| {
-                    m.new_chapter_key.as_deref() == Some(ch.key.as_str())
-                        && m.preserve_read_state == "completed"
-                })
-            })
-            .count();
-
-        let _ = state.extra_db.upsert_followed_work(&FollowedWorkRecord {
-            work_key: new_work_key.clone(),
-            source_id: body.to_source_id.clone(),
-            manga_key: body.to_manga_key.clone(),
-            title,
-            cover_url: body.to_cover_url.clone(),
-            unread_count,
-            latest_chapter: latest,
-            latest_chapter_key: latest_key,
-            known_chapter_keys: known_keys,
-            updated_at: now,
-            last_checked_at: Some(now),
-            health: "healthy".to_string(),
-            last_error: None,
-        });
-    }
-
-    if body.remove_old_follow && !body.from_manga_key.trim().is_empty() {
-        let old_work_key = format!("{}::{}", body.from_source_id, body.from_manga_key);
-        let _ = state.extra_db.delete_followed_work(&old_work_key);
-    }
-
+    };
     state.sse.emit(
         "library_changed",
         serde_json::json!({
             "reason": "source_migrated",
-            "from_source_id": body.from_source_id,
-            "to_source_id": body.to_source_id,
-            "migrated_chapters": migrated_count,
+            "from_source_id": result.preview.from_source_id,
+            "to_source_id": result.preview.to_source_id,
+            "migrated_chapters": result.migrated_chapters,
         }),
     );
-
-    ok_json(&serde_json::json!({
-        "ok": true,
-        "preview": preview,
-        "migrated_chapters": migrated_count,
-        "preserved_unmatched": preserved_unmatched,
-    }))
+    ok_json(&result)
 }
 
 async fn resolve_migration_inputs(
@@ -1907,6 +1947,13 @@ async fn resolve_migration_inputs(
         explicit.clone()
     } else {
         collect_local_old_chapters(state, &body.from_source_id, &body.from_manga_key)
+            .map_err(|_| {
+                error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "migration_read_failed",
+                    "无法读取原作品的阅读记录，请重试。",
+                )
+            })?
     };
 
     let new_chapters = if let Some(explicit) = &body.new_chapters {
@@ -1947,35 +1994,30 @@ fn collect_local_old_chapters(
     state: &AppState,
     from_source_id: &str,
     from_manga_key: &str,
-) -> Vec<MigrationChapterInput> {
+) -> anyhow::Result<Vec<MigrationChapterInput>> {
     let work_key = format!("{from_source_id}::{from_manga_key}");
-    let read_states: HashMap<String, ChapterReadState> = state
+    let read_states: BTreeMap<String, ChapterReadState> = state
         .extra_db
-        .list_chapter_read_states(&work_key)
-        .unwrap_or_default()
+        .list_chapter_read_states(&work_key)?
         .into_iter()
         .map(|s| (s.chapter_key.clone(), s))
         .collect();
-    let extras = state.extra_db.list_all_book_extras().unwrap_or_default();
-    let links = state.library.list_chapter_links().unwrap_or_default();
+    let extras = state.extra_db.list_all_book_extras()?;
+    // Aliases identify a chapter, not the primary CBZ's progress.
+    let primary = state.library.list_chapter_links()?;
+    let secondary = state.library.list_chapter_aliases()?;
 
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
-    for link in links {
+    for (link, alias) in primary.into_iter().map(|l| (l,false)).chain(secondary.into_iter().map(|l| (l,true))) {
         if link.metadata.source_id == from_source_id && link.metadata.manga_id == from_manga_key {
-            let book = state.library.get_book(&link.book_id).ok();
-            let extra = extras.get(&link.book_id);
+            let book = state.library.get_book(&link.book_id)?;
+            let extra = if alias {None} else {extras.get(&link.book_id)};
             let rs = read_states.get(&link.metadata.chapter_id);
 
-            let current_page = rs
-                .map(|r| r.current_page)
-                .or_else(|| book.as_ref().map(|b| b.current_page))
-                .unwrap_or(0);
-            let page_count = rs
-                .map(|r| r.page_count)
-                .or_else(|| book.as_ref().map(|b| b.page_count))
-                .unwrap_or(0);
+            let current_page = rs.map(|r| r.current_page).unwrap_or(if alias {0} else {book.current_page});
+            let page_count = rs.map(|r| r.page_count).unwrap_or(book.page_count);
             let completed = rs
                 .map(|r| r.completed)
                 .or_else(|| extra.map(|e| e.completed))
@@ -2015,7 +2057,7 @@ fn collect_local_old_chapters(
         });
     }
 
-    out
+    Ok(out)
 }
 
 fn sanitize_suwayomi_server(s: &SuwayomiServerConfig) -> serde_json::Value {

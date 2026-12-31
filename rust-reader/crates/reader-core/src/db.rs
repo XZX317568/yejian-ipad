@@ -72,6 +72,19 @@ pub(crate) fn migrate(connection: &Connection) -> Result<()> {
              );
              CREATE INDEX IF NOT EXISTS chapter_links_order
                  ON chapter_links(source_id, manga_id, volume_number, chapter_number);
+             CREATE TABLE IF NOT EXISTS chapter_aliases (
+                 book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+                 source_id TEXT NOT NULL,
+                 manga_id TEXT NOT NULL,
+                 manga_title TEXT NOT NULL,
+                 chapter_id TEXT NOT NULL,
+                 chapter_title TEXT NOT NULL,
+                 chapter_number REAL,
+                 volume_number REAL,
+                 linked_at INTEGER NOT NULL,
+                 PRIMARY KEY(source_id, manga_id, chapter_id)
+             );
+             CREATE INDEX IF NOT EXISTS chapter_aliases_book ON chapter_aliases(book_id);
              CREATE TABLE IF NOT EXISTS pages (
                  book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
                  page_index INTEGER NOT NULL,

@@ -19,7 +19,7 @@ library.save_position(&book.id, 0, 0.42, false)?;       // 页内 42% 处（长�
 library.set_category(&book.id, "收藏")?;
 library.remove_from_library(&book.id)?;
 
-// 章节身份来自源，不靠标题猜测；一本书只有一个章节关联
+// 章节身份来自源，不靠标题猜测；一本书可有一个主关联和多个下载别名
 let metadata = ChapterMetadata {
     source_id: "source".into(),
     manga_id: "manga".into(),
@@ -98,11 +98,12 @@ pub struct ChapterLink { pub book_id: String, pub metadata: ChapterMetadata }
 ```
 
 - `source_id`、`manga_id`、`chapter_id` 去掉首尾空白后必须非空；其余字段原样保存（只去首尾空白）。
-- 一个 `book_id` 只有一个关联；重复关联同一本书会更新它自己的记录（用于重新下载后纠正），不会产生重复行。
+- 一个 `book_id` 最多有一个主关联。`link_chapter()` 显式纠正主关联；若选中本书已有别名，就把它提升为主关联。
+- 下载完成用 `link_downloaded_chapter()`：无主关联时写主关联，其他章节复用相同原卷时追加别名，重复补录不覆盖已有元信息。
 - `(source_id, manga_id, chapter_id)` 唯一。若该章节已属于**另一本书**，调用直接报错并指出已有 `book_id`，不覆盖、不合并、不丢数据。不同源的同名作品不会互相合并。
-- `list_chapter_links()` 只返回可见书的关联，按源 → 作品标题（自然顺序）→ 卷号 → 章节号排序。缺卷号的章节归入本作品**首个明确卷组**（最小卷号）；本作品完全没有任何卷号时，所有章节同属一个无卷组。同一组内有编号章节在前、按数值升序，`2.5` 这类小数落在 2 和 3 之间；缺编号的章节排在编号章节之后，按 `chapter_title` 自然顺序稳定兜底。
+- `list_chapter_links()` 只取主关联，`list_chapter_aliases()` 只取别名，`list_all_chapter_links()` 合并两者。三者只返回可见书，按源 → 作品标题（自然顺序）→ 卷号 → 章节号排序。缺卷号的章节归入本作品**首个明确卷组**（最小卷号）；本作品完全没有任何卷号时，所有章节同属一个无卷组。同一组内有编号章节在前、按数值升序，`2.5` 这类小数落在 2 和 3 之间；缺编号的章节排在编号章节之后，按 `chapter_title` 自然顺序稳定兜底。
 - 隐藏（`remove_from_library`）的书不出现在列表里，但关联行保留；再次导入同一内容会恢复这本书和它的关联。
-- 关联不进入 `list_books()` 的含义，也不进入双端进度同步；只有原生备份会携带它。
+- 关联不进入 `list_books()` 的含义，也不进入双端进度同步；原生 ZIP v1 在 `links` 外可选携带 `chapter_aliases`。二者共用书籍排除和元信息过滤规则，恢复只接受本次核实媒体的绑定；失败逐条计入 `link_failures`。
 
 ## 导入与页面
 
@@ -153,9 +154,9 @@ archives/<book-id>.<ext>       # 或 archives/<book-id>/<relative>
 covers/<book-id>.jpg
 ```
 
-`manifest.json` 带 `format = "yejian-library-backup"`、版本、书元数据、阅读状态（含 `page_fraction`）、章节关联（`links`）和全部设置。`page_fraction` 与 `links` 是后加的可选字段：旧备份没有它们时仍可恢复。恢复时每本书独立处理，坏条目进入 `failures`，其他书继续；已有书只有在备份更新时间不旧于本地时才覆盖阅读状态，否则进入 `skipped` 并保留本地进度。设置按备份内容恢复。
+`manifest.json` 带 `format = "yejian-library-backup"`、版本、书元数据、阅读状态（含 `page_fraction`）、主关联（`links`）、下载别名（`chapter_aliases`）和设置。`page_fraction`、`links` 与 `chapter_aliases` 是后加的可选字段：旧备份没有它们时仍可恢复。恢复时每本书独立处理，坏条目进入 `failures`，其他书继续；已有书只有在备份更新时间不旧于本地时才覆盖阅读状态，否则进入 `skipped` 并保留本地进度。设置按备份内容恢复。
 
-旧备份没有 `page_fraction`（而不是显式 0）时：如果备份页与本地页相同，保留本地已有的页内位置；如果页不同，位置落在该页页顶。这样用旧备份恢复不会把用户较新的页内阅读位置冲掉。章节关联只在目标书没有关联、或关联的是同一章节时写入；如果目标书已经关联到另一章节，会保留本地关联并把原因放进 `link_failures`/`summary.link_failures`，不会静默改写。
+旧备份没有 `page_fraction`（而不是显式 0）时：如果备份页与本地页相同，保留本地已有的页内位置；如果页不同，位置落在该页页顶。这样用旧备份恢复不会把用户较新的页内阅读位置冲掉。主关联只在目标书没有主关联、或主关联是同一章节时恢复；如果已有不同的主关联，或待恢复的主关联、别名属于其他书，会保留本地关联并把原因放进 `link_failures`/`summary.link_failures`，不会静默改写。
 
 ## 旧 Mangayomi 备份迁移
 

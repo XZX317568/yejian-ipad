@@ -240,3 +240,37 @@ fn missing_notification_export_is_unimplemented() {
         "{error}"
     );
 }
+
+#[test]
+fn image_call_errors_release_input_and_scratch_descriptors() {
+    // Keep a canvas alive on every trap. If a single input or scratch object is
+    // leaked, the next call sees an unexpected response descriptor.
+    let source = r#"(module
+        (import "canvas" "new_context" (func $ctx (param f32 f32) (result i32)))
+        (memory (export "memory") 1)
+        (data (i32.const 32) "\09\00\00\00\00\00\00\00\02")
+        (func (export "process_page_image") (param $r i32) (param $c i32) (result i32)
+          (drop (call $ctx (f32.const 1) (f32.const 1)))
+          (if (i32.lt_s (local.get $c) (i32.const 0)) (then unreachable))
+          (if (i32.ne (local.get $r) (i32.const 2)) (then unreachable))
+          (i32.const 32)))"#;
+    let e=engine("test.clean",wat::parse_str(source).unwrap());
+    for _ in 0..8 {
+        assert!(pollster::block_on(e.process_page_image(fixture_png(),None)).is_err());
+    }
+    let bytes = pollster::block_on(e.process_page_image(fixture_png(),Some(vec![])))
+        .unwrap().unwrap();
+    assert_eq!(image::load_from_memory(&bytes).unwrap().width(),2);
+}
+
+#[test]
+fn missing_request_is_not_an_undeclared_export() {
+    for result in ["(i32.const -6)", "(i32.const 32)", "unreachable"] {
+        let source = format!(r#"(module
+            (memory (export "memory") 1)
+            (data (i32.const 32) "\09\00\00\00\00\00\00\00\1e")
+            (func (export "get_image_request") (param i32 i32) (result i32) {result}))"#);
+        let e=engine("test.req",wat::parse_str(&source).unwrap());
+        assert!(pollster::block_on(e.image_request("https://example.test",None)).is_err());
+    }
+}

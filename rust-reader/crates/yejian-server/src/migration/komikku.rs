@@ -1,4 +1,7 @@
-//! Android Komikku, after gzip decompression (.tachibk) or raw protobuf.
+//! Android Mihon / Komikku, after gzip decompression (.tachibk, .proto.gz) or raw protobuf.
+//! Mihon v0.21.3 models/Backup{,Manga,History,Chapter,Source,Category}.kt:
+//! common field numbers, including i64 sourceId and seconds in favoriteModifiedAt.
+//! Neither wire format has a mandatory application discriminator.
 //! https://github.com/komikku-app/komikku/tree/d8119342ea88d3f6fc3269d6e90460c4c40f1dfc/app/src/main/java/eu/kanade/tachiyomi/data/backup
 //! See models/Backup*.kt, create/creators/MangaBackupCreator.kt and BackupDecoder.kt.
 //! Only the default reading mode and extension index URLs are preview hints.

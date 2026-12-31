@@ -215,6 +215,20 @@ export const bridge = {
   isAndroidNative,
   hasNativeAppIcon,
 
+  async getUiSystem() {
+    const native = getAndroidNativeBridge();
+    if (typeof native?.getUiSystem === 'function') return native.getUiSystem();
+    if (isIosNative()) return (await postNative('getUiSystem', {}, true))?.value;
+    return null;
+  },
+
+  async setUiSystem(value) {
+    if (value !== 'apple' && value !== 'google') return;
+    const native = getAndroidNativeBridge();
+    if (typeof native?.setUiSystem === 'function') native.setUiSystem(value);
+    else if (isIosNative()) await postNative('setUiSystem', { value }, true);
+  },
+
   async getAppIcon() {
     const android = getAndroidIconBridge();
     if (android) {

@@ -34,6 +34,18 @@
   display: none !important;
 }
 
+:root[data-ui-system="google"] .detail-hero-card { background: var(--ui-panel); border-radius: var(--ui-radius); box-shadow: none; }
+.detail-view .detail-title { font-family: var(--ui-display); }
+.sumi-updates .update-open-btn { min-height: var(--ui-hit); }
+.sumi-updates .has-unread .update-open-btn { background: var(--ui-active); color: var(--ink); }
+.sumi-updates .update-cover .book-cover { border-radius: var(--ui-cover-radius); }
+@media (max-width: 540px) {
+  .sumi-updates .update-group-card { padding: 12px; }
+  .sumi-updates .update-row-top { gap: 10px; }
+  .sumi-updates .update-title { white-space: normal; overflow-wrap: anywhere; }
+  .sumi-updates .update-meta { display: flex; flex-direction: column; align-items: start; gap: 3px; }
+}
+
 .hero-resume:hover {
   box-shadow: var(--shadow-card-hover);
 }
@@ -724,31 +736,28 @@
 
 @media (max-width: 720px) {
   .detail-hero-inner {
-    grid-template-columns: 1fr;
-    gap: 18px;
-    padding: 20px;
+    grid-template-columns: minmax(88px, 35%) minmax(0, 1fr);
+    gap: 16px; align-items: start; padding: 16px;
   }
-
-  .detail-hero-inner .detail-cover-col {
-    flex-direction: row;
-    align-items: flex-end;
-    gap: 16px;
+  .detail-hero-inner .detail-cover-col, .detail-hero-inner .detail-meta-col { display: contents; }
+  .detail-hero-inner .detail-cover-box { grid-row: 1 / 5; width: 100%; align-self: start; }
+  .detail-hero-inner .detail-title { grid-row: 1; overflow-wrap: anywhere; font-size: 1.35rem; }
+  .detail-hero-inner .detail-author { grid-row: 2; }
+  .detail-hero-inner .detail-meta-pills { grid-row: 3; }
+  .detail-hero-inner .detail-cover-progress { grid-row: 4; max-width: none; width: 100%; padding-bottom: 0; }
+  .detail-hero-inner :is(.detail-title, .detail-author, .detail-meta-pills, .detail-cover-progress) {
+    grid-column: 2; min-width: 0; margin: 0;
   }
-
-  .detail-hero-inner .detail-cover-box {
-    width: min(116px, 34vw);
-    flex-shrink: 0;
+  .detail-hero-inner { row-gap: 8px; }
+  .detail-hero-inner .detail-meta-col > :not(.detail-title, .detail-author, .detail-meta-pills) { grid-column: 1 / -1; }
+  .detail-hero-inner .detail-actions {
+    display: grid; grid-template-columns: minmax(0, 1fr) var(--ui-hit) var(--ui-hit); gap: 8px;
+    margin-top: 6px; padding-top: 0;
   }
-
-  .detail-hero-inner .detail-cover-progress {
-    flex: 1 1 auto;
-    max-width: none;
-    padding-bottom: 4px;
-  }
-
-  .detail-read-cta {
-    flex: 1 1 168px;
-  }
+  .detail-hero-inner .detail-actions > button { width: 100%; min-height: var(--ui-hit); min-width: 0; }
+  .detail-hero-inner .detail-read-cta { padding-inline: 6px; white-space: normal; }
+  .detail-section-title { flex-wrap: wrap; }
+  .detail-progress-meta { flex-wrap: wrap; }
 }
 
 @media (max-width: 420px) {
@@ -762,7 +771,7 @@
   }
 
   .detail-hero-inner .detail-cover-box {
-    width: min(104px, 32vw);
+    width: 100%;
   }
 }
 
@@ -1199,13 +1208,15 @@
   border: 1px solid var(--border-hairline);
 }
 
+.update-period {
+  margin: 22px 0 10px; font: 650 1.125rem/1.35 var(--ui-body); color: var(--ink);
+}
 .update-groups {
   display: flex;
   flex-direction: column;
-  border-radius: 20px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-hairline);
-  box-shadow: var(--sumi-shadow, var(--shadow-card)), inset 0 1px 0 var(--glass-highlight);
+  border-radius: var(--ui-radius);
+  background: var(--ui-panel);
+  box-shadow: var(--ui-shadow);
   overflow: hidden;
 }
 
@@ -1264,10 +1275,10 @@
 }
 
 .update-title {
-  font-size: 15.5px;
+  font-size: 0.97rem;
   font-weight: 650;
   color: var(--ink);
-  letter-spacing: -0.01em;
+  letter-spacing: 0;
   line-height: 1.35;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1278,7 +1289,7 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 12.5px;
+  font-size: 0.8125rem;
   color: var(--ink-3);
   margin-top: 4px;
   min-width: 0;
@@ -1318,12 +1329,21 @@
   flex-wrap: wrap;
 }
 
+.update-byline {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  color: var(--ink-2);
+  font-size: 0.8125rem;
+  font-weight: 500;
+}
+
 .update-pill {
   display: inline-flex;
   align-items: center;
   padding: 2px 9px;
   border-radius: var(--r-pill);
-  font-size: 11px;
+  font-size: 0.75rem;
   font-weight: 650;
   line-height: 1.45;
   box-shadow: inset 0 0 0 0.5px var(--border-subtle);
@@ -1394,6 +1414,53 @@
 .update-open-btn.is-secondary:hover {
   background: var(--fill-2);
   box-shadow: inset 0 0 0 1px var(--sep);
+}
+
+/* Keep the newest chapter informational. The two actions have different
+   destinations, so keep a visible directory control even on small screens. */
+.sumi-updates .update-direct { flex-wrap: wrap; }
+.update-direct .update-body { flex: 1 1 12rem; }
+.update-direct .update-meta { flex-wrap: wrap; row-gap: 2px; }
+.update-direct .update-meta-chapter { flex-basis: 100%; }
+.update-direct :is(.update-title,.update-meta-chapter,.update-meta-sub) {
+  white-space: normal; overflow-wrap: anywhere;
+}
+.update-direct .update-meta-sub::before { content: none; }
+.update-direct .update-actions { max-width: 100%; gap: 8px; flex-wrap: wrap; }
+.sumi-updates .update-direct .update-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 16px;
+  min-height: var(--ui-hit);
+  min-width: var(--ui-hit);
+  font: 650 var(--ui-label)/1.4 var(--ui-body);
+  border-radius: var(--r-pill);
+  background: transparent;
+  border: 1px solid var(--border-hairline);
+  color: var(--ink);
+  box-shadow: none;
+  cursor: pointer;
+}
+.sumi-updates .update-direct button.update-read {
+  background: var(--ui-action);
+  color: var(--ui-on-action);
+  border-color: transparent;
+}
+.update-read .icon { width: 1.15em; height: 1.15em; }
+.update-read[aria-busy] .icon { display: none; }
+.update-group-card [data-read-notice] {
+  color: var(--ink-2); font-size: var(--ui-label); margin: 10px 0 0; overflow-wrap: anywhere;
+}
+@media (max-width: 679px) {
+  .update-direct .update-body { flex-basis: 0; }
+  .update-direct .update-actions { flex: 1 0 100%; }
+  .update-direct .update-actions button {
+    flex: 1 0 auto;
+    scroll-margin-bottom: calc(var(--safe-bottom) + 80px + 2rem);
+  }
+  .update-direct .update-actions button.update-read { flex-grow: 2; }
 }
 
 @media (max-width: 679px) {
@@ -3544,3 +3611,24 @@
   .reader-bottombar .migration-reader-actions [data-rd="switch-source"] > span { display: inline; }
   .reader-bottombar .migration-reader-actions [data-rd="switch-source"] { min-height: 44px; }
 }
+
+.migration-dialects {
+  margin: 14px 0 10px;
+  border-block: 1px solid var(--border-hairline);
+  overflow-wrap: anywhere;
+}
+.migration-dialects div {
+  display: flex; flex-wrap: wrap; gap: 4px 12px;
+  justify-content: space-between; align-items: baseline;
+  padding-block: 12px;
+}
+.migration-dialects div + div { border-top: 1px solid var(--border-hairline); }
+.migration-dialects dt { font-size: var(--text-body); font-weight: 600; }
+.migration-dialects dd { margin: 0; color: var(--ink-2); font-size: var(--ui-label); }
+.migration .migration-file, .migration .migration-plan {
+  border-radius: var(--ui-radius);
+  padding: 14px;
+}
+.migration .migration-plan { background: var(--ui-active); }
+.migration .migration-file { background: var(--ui-muted); border: 0; }
+.migration :is(.btn, .migration-help summary) { min-height: var(--ui-hit); }

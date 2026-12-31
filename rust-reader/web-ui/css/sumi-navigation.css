@@ -43,6 +43,13 @@
     inset 0 0 0 0.5px var(--border-hairline);
 }
 
+@media (prefers-reduced-transparency: reduce) {
+  :root #sidebar-nav, :root #sidebar-links, :root #bottom-nav {
+    background: var(--ui-chrome);
+    -webkit-backdrop-filter: none; backdrop-filter: none;
+  }
+}
+
 /* Top iPad/desktop bar: whisper-frosted glass from scroll=0, deepening smoothly on scroll without a hard divider. */
 #sidebar-nav {
   padding-block: calc(var(--safe-top) + 10px) 10px;
@@ -110,8 +117,8 @@
   padding: 4px;
   gap: 2px;
   background: color-mix(in srgb, var(--sumi-panel) 86%, transparent);
-  backdrop-filter: blur(22px) saturate(170%);
-  -webkit-backdrop-filter: blur(22px) saturate(170%);
+  backdrop-filter: var(--ui-blur);
+  -webkit-backdrop-filter: var(--ui-blur);
   box-shadow:
     inset 0 1px 0 var(--glass-highlight),
     inset 0 0 0 1px var(--glass-border),
@@ -193,7 +200,7 @@
 #main-viewport { padding-top: calc(var(--safe-top) + 85px); }
 #view-root .sumi-heading-row { margin-block: 0 24px; }
 #view-root .sumi-heading-row .page-title {
-  font-size: clamp(32px, 3.25vw, 40px);
+  font-size: var(--ui-size-title);
   font-weight: 700;
   letter-spacing: -0.035em;
   line-height: 1.32;
@@ -234,6 +241,54 @@
   #sidebar-nav { column-gap: 4px; }
 }
 
+/* System-specific navigation uses the same tab buttons, not a second router. */
+:root[data-ui-system="google"] :is(#sidebar-nav, #sidebar-links, #bottom-nav) {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: var(--ui-chrome);
+  box-shadow: none;
+  transition: none;
+}
+:root[data-ui-system="google"] #sidebar-nav::after,
+:root[data-ui-system="google"] .nav-liquid-pill { display: none; }
+:root[data-ui-system="google"] #sidebar-links .sidebar-item.active {
+  background: var(--ui-active);
+  color: var(--ink);
+}
+:root[data-ui-system="google"] #sidebar-nav :is(.sidebar-item, .sidebar-footer button, .sumi-command),
+:root[data-ui-system="google"] #view-root .sumi-actions :is(button:not(.sumi-done), .sumi-picker summary) {
+  min-width: var(--ui-hit);
+  min-height: var(--ui-hit);
+}
+:root[data-ui-system="google"] #view-root .sumi-heading-row .page-title { letter-spacing: -.02em; }
+:root[data-ui-system="google"] #view-root .sumi-actions .sumi-done {
+  background: var(--ui-action); color: var(--ui-on-action); box-shadow: none;
+  min-height: var(--ui-hit);
+}
+:root[data-ui-system="google"] #view-root .sumi-actions { gap: 0; }
+:root[data-ui-system="google"] #view-root .sumi-actions :is(button, summary):active {
+  background: var(--ui-active); transform: var(--ui-pressure);
+}
+@media (max-width: 679px) {
+  :root[data-ui-system="google"] #bottom-nav {
+    width: 100%; bottom: 0; border-radius: 0;
+    padding: 8px calc(6px + var(--safe-right)) calc(9px + var(--safe-bottom)) calc(6px + var(--safe-left));
+  }
+  :root[data-ui-system="google"] #bottom-nav .bottom-nav-item {
+    min-height: 54px; gap: 3px; font-size: .75rem; font-weight: 550;
+    border-radius: 18px; color: var(--ink-2);
+  }
+  :root[data-ui-system="google"] #bottom-nav .bottom-nav-item .icon {
+    box-sizing: content-box; padding: 5px 15px; border-radius: var(--r-pill);
+  }
+  :root[data-ui-system="google"] #bottom-nav .bottom-nav-item.active {
+    font-weight: 700; color: var(--ink);
+  }
+  :root[data-ui-system="google"] #bottom-nav .bottom-nav-item:is(:active, .active) .icon {
+    background: var(--ui-active); color: var(--ink); transform: none;
+  }
+}
+
 /* Mobile floating liquid-glass dock */
 @media (max-width: 679px) {
   /* Leave room for the floating tab bar on focus and scroll-to-result. */
@@ -258,7 +313,7 @@
   #bottom-nav .bottom-nav-item {
     min-height: 50px;
     gap: 2px;
-    font-size: 11px;
+    font-size: .75rem;
     letter-spacing: 0.01em;
     color: var(--ink-2);
     transition: color 180ms var(--ease-apple), transform 140ms var(--ease-spring);
@@ -286,7 +341,7 @@
   #view-root .sumi-actions > button:not(.sumi-done):not(.discover-add-btn):not(.updates-check-btn):active {
     background: var(--fill);
   }
-  #view-root .sumi-heading-row .page-title { font-size: 30px; }
+  #view-root .sumi-heading-row .page-title { font-size: var(--ui-size-title); }
   #view-root .is-vault-mode .page-title-group { flex-basis: 100%; }
   .sumi-heading-row #sumi-lookup { scroll-margin-top: calc(10px + var(--safe-top)); }
 }

@@ -11,9 +11,7 @@ use std::collections::HashSet;
 use once_cell::sync::Lazy;
 use regex::Regex;
 
-use super::models::{
-    MigrationChapterInput, MigrationMatchItem, MigrationPreview, UnifiedChapter,
-};
+use super::models::{MigrationChapterInput, MigrationMatchItem, MigrationPreview, UnifiedChapter};
 
 const NUM_EPSILON: f64 = 1e-6;
 const FUZZY_THRESHOLD: f64 = 0.72;
@@ -26,20 +24,21 @@ static RE_VOL_CH: Lazy<Regex> = Lazy::new(|| {
 });
 
 static RE_VOL_ONLY: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(?:(?:vol(?:ume)?\.?\s*|v)(\d+(?:\.\d+)?)|第\s*(\d+(?:\.\d+)?)\s*(?:卷|册|部))")
-        .expect("valid RE_VOL_ONLY regex")
+    Regex::new(
+        r"(?i)(?:(?:vol(?:ume)?\.?\s*|v\.?\s*)(\d+(?:\.\d+)?)|第\s*(\d+(?:\.\d+)?)\s*(?:卷|册|部))",
+    )
+    .expect("valid RE_VOL_ONLY regex")
 });
 
 static RE_CH_ONLY: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"(?i)(?:(?:ch(?:apter)?\.?\s*|ep(?:isode)?\.?\s*|#)(\d+(?:\.\d+)?)|第\s*(\d+(?:\.\d+)?)\s*(?:话|話|章|回|节|節))",
+        r"(?i)(?:(?:ch(?:apter)?\.?\s*|ep(?:isode)?\.?\s*|#)\s*(\d+(?:\.\d+)?)|第\s*(\d+(?:\.\d+)?)\s*(?:话|話|章|回|节|節))",
     )
     .expect("valid RE_CH_ONLY regex")
 });
 
 static RE_BRACKET_TAG: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(\[[^\]]*\]|\([^)]*\)|【[^】]*】|（[^）]*）)")
-        .expect("valid RE_BRACKET_TAG regex")
+    Regex::new(r"(\[[^\]]*\]|\([^)]*\)|【[^】]*】|（[^）]*）)").expect("valid RE_BRACKET_TAG regex")
 });
 
 static RE_NUMBER_TOKEN: Lazy<Regex> =
@@ -50,7 +49,7 @@ static RE_NUMBER_TOKEN: Lazy<Regex> =
 /// Match precedence:
 /// 1. `exact_number` (exact chapter number match without conflicting volume)
 /// 2. `volume_chapter` (volume + chapter pair match from metadata or parsed title)
-/// 3. `title_fuzzy` (normalized title similarity, guarded against conflicting chapter numbers)
+/// 3. `title_fuzzy` (ambiguous numbering or title-only suggestion, never auto-applied)
 /// 4. `unmatched` (original record preserved with warning)
 pub fn preview_migration(
     from_source_id: &str,
@@ -79,140 +78,78 @@ pub fn preview_migration(
 
         let mut matched: Option<(usize, &'static str, Option<String>)> = None;
 
-        // 1. Exact chapter number match (metadata chapter_number).
-        if let Some(och) = old_ch_explicit {
-            let candidates: Vec<usize> = new_parsed
-                .iter()
-                .enumerate()
-                .filter(|(idx, nc)| {
-                    !used_new.contains(idx)
-                        && nc
-                            .explicit_ch
-                            .is_some_and(|nch| approx_eq(och, nch))
-                })
-                .map(|(idx, _)| idx)
-                .collect();
-
-            if candidates.len() == 1 {
-                let idx = candidates[0];
-                let nc = &new_parsed[idx];
-                let vol_conflicts = match (old_vol_explicit, nc.explicit_vol) {
-                    (Some(ov), Some(nv)) => !approx_eq(ov, nv),
-                    _ => false,
+        // Resolve every numbered match in one pass. Filtering *after* ranking lets
+        // a title tie or parsed-number fallback reintroduce a different volume.
+        let mut numbered = Vec::new();
+        let mut same_volume = Vec::new();
+        let mut has_number = false;
+        let mut conflicting_volume = false;
+        if let Some(och) = old_ch_eff {
+            for (idx, nc) in new_parsed.iter().enumerate() {
+                if !nc.effective_ch().is_some_and(|n| approx_eq(och, n)) {
+                    continue;
+                }
+                has_number = true;
+                if let (Some(ov), Some(nv)) = (old_vol_eff, nc.effective_vol()) {
+                    if !approx_eq(ov, nv) {
+                        conflicting_volume = true;
+                        continue;
+                    }
+                    same_volume.push(idx);
+                }
+                numbered.push(idx);
+            }
+        }
+        let candidates = if same_volume.is_empty() {
+            &numbered
+        } else {
+            &same_volume
+        };
+        // A previous suggestion must not turn an ambiguous set into an exact match.
+        if let [idx] = candidates.as_slice() {
+            if !used_new.contains(idx) {
+                matched = if !same_volume.is_empty() {
+                    Some((*idx, "volume_chapter", None))
+                } else if conflicting_volume {
+                    Some((
+                        *idx,
+                        "title_fuzzy",
+                        Some("同章号存在不同卷，候选缺少卷号，请核对后再迁移。".into()),
+                    ))
+                } else {
+                    Some((*idx, "exact_number", None))
                 };
-                if !vol_conflicts {
-                    let warning = if preserve_read_state == "in_progress" {
-                        Some(format!(
-                            "保留半读进度（第 {} / {} 页），不会误标为已读",
-                            old.current_page,
-                            old.page_count.max(old.current_page)
-                        ))
-                    } else {
-                        None
-                    };
-                    matched = Some((idx, "exact_number", warning));
-                }
-            } else if candidates.len() > 1 {
-                // Multiple candidates share the exact chapter number (e.g., per-volume numbering
-                // or multiple scanlators). First try disambiguating via volume_number.
-                if let Some(ov) = old_vol_eff {
-                    let vol_matches: Vec<usize> = candidates
-                        .iter()
-                        .copied()
-                        .filter(|&idx| {
-                            new_parsed[idx]
-                                .effective_vol()
-                                .is_some_and(|nv| approx_eq(ov, nv))
-                        })
-                        .collect();
-                    if let Some(best) = pick_best_title_candidate(&old_norm_title, &vol_matches, &new_parsed) {
-                        let warn = if vol_matches.len() > 1 {
-                            Some("目标源存在多个同卷同章译本，已按标题最接近项匹配".into())
-                        } else {
-                            None
-                        };
-                        matched = Some((best, "volume_chapter", warn));
-                    }
-                }
-                if matched.is_none() {
-                    if let Some(best) = pick_best_title_candidate(&old_norm_title, &candidates, &new_parsed) {
-                        matched = Some((
-                            best,
-                            "exact_number",
-                            Some("目标源存在多个相同章节号条目，已按标题相似度择优匹配".into()),
-                        ));
-                    }
-                }
+            }
+        } else if !candidates.is_empty() {
+            let available: Vec<_> = candidates
+                .iter()
+                .copied()
+                .filter(|idx| !used_new.contains(idx))
+                .collect();
+            // Prefer an unnumbered volume as a suggestion for a source without
+            // volume metadata, but don't treat its missing number as proof.
+            let unscoped: Vec<_> = available
+                .iter()
+                .copied()
+                .filter(|&idx| new_parsed[idx].effective_vol().is_none())
+                .collect();
+            let suggestions = if unscoped.is_empty() {
+                &available
+            } else {
+                &unscoped
+            };
+            if let Some(best) = pick_best_title_candidate(&old_norm_title, suggestions, &new_parsed)
+            {
+                matched = Some((
+                    best,
+                    "title_fuzzy",
+                    Some("同一章号有多个候选，请核对卷号和译本，不自动迁移。".into()),
+                ));
             }
         }
 
-        // 2. Volume + Chapter pair match (handles missing metadata numbers or title-encoded Vol+Ch).
-        if matched.is_none() {
-            if let (Some(ov), Some(och)) = (old_vol_eff, old_ch_eff) {
-                let candidates: Vec<usize> = new_parsed
-                    .iter()
-                    .enumerate()
-                    .filter(|(idx, nc)| {
-                        !used_new.contains(idx)
-                            && nc.effective_vol().is_some_and(|nv| approx_eq(ov, nv))
-                            && nc.effective_ch().is_some_and(|nch| approx_eq(och, nch))
-                    })
-                    .map(|(idx, _)| idx)
-                    .collect();
-
-                if let Some(best) = pick_best_title_candidate(&old_norm_title, &candidates, &new_parsed) {
-                    matched = Some((best, "volume_chapter", None));
-                }
-            }
-        }
-
-        // 2b. Parsed chapter number fallback when metadata chapter_number was absent on either side.
-        if matched.is_none() {
-            if let Some(och) = old_ch_eff {
-                let candidates: Vec<usize> = new_parsed
-                    .iter()
-                    .enumerate()
-                    .filter(|(idx, nc)| {
-                        if used_new.contains(idx) {
-                            return false;
-                        }
-                        let Some(nch) = nc.effective_ch() else {
-                            return false;
-                        };
-                        if !approx_eq(och, nch) {
-                            return false;
-                        }
-                        match (old_vol_eff, nc.effective_vol()) {
-                            (Some(ov), Some(nv)) => approx_eq(ov, nv),
-                            _ => true,
-                        }
-                    })
-                    .map(|(idx, _)| idx)
-                    .collect();
-
-                if candidates.len() == 1 {
-                    let idx = candidates[0];
-                    let kind = if old_vol_eff.is_some() && new_parsed[idx].effective_vol().is_some()
-                    {
-                        "volume_chapter"
-                    } else {
-                        "exact_number"
-                    };
-                    matched = Some((idx, kind, None));
-                } else if candidates.len() > 1 {
-                    if let Some(best) = pick_best_title_candidate(&old_norm_title, &candidates, &new_parsed) {
-                        matched = Some((
-                            best,
-                            "exact_number",
-                            Some("按标题解析出的章节号匹配到多个候选，已择优关联".into()),
-                        ));
-                    }
-                }
-            }
-        }
-
-        // 3. Normalized title fuzzy matching (strictly rejecting conflicting chapter numbers).
-        if matched.is_none() && !old_norm_title.is_empty() {
+        // If the number exists but is incompatible, don't fall back to an unrelated title.
+        if !has_number && !old_norm_title.is_empty() {
             let mut best: Option<(usize, f64)> = None;
             for (idx, nc) in new_parsed.iter().enumerate() {
                 if used_new.contains(&idx) || nc.norm_title.is_empty() {
@@ -262,8 +199,23 @@ pub fn preview_migration(
 
         match matched {
             Some((idx, kind, mut warning)) => {
-                used_new.insert(idx);
+                if kind != "title_fuzzy" {
+                    used_new.insert(idx);
+                }
                 matched_count += 1;
+                if preserve_read_state == "in_progress" {
+                    let page = old.current_page.saturating_add(1);
+                    let position = if old.page_count >= page {
+                        format!("第 {page} / {} 页", old.page_count)
+                    } else {
+                        format!("第 {page} 页")
+                    };
+                    let message = format!("原作读到{position}，请在目标版本重新确认画面。");
+                    warning = Some(match warning {
+                        Some(reason) => format!("{reason} {message}"),
+                        None => message,
+                    });
+                }
                 if preserve_read_state == "explicitly_unread" && warning.is_none() {
                     warning = Some("保留用户手动标记的未读状态".into());
                 }
@@ -444,14 +396,11 @@ fn pick_best_title_candidate(
     if candidates.len() == 1 || old_norm.is_empty() {
         return Some(candidates[0]);
     }
-    candidates
-        .iter()
-        .copied()
-        .max_by(|&a, &b| {
-            let sa = title_similarity(old_norm, &new_parsed[a].norm_title);
-            let sb = title_similarity(old_norm, &new_parsed[b].norm_title);
-            sa.total_cmp(&sb)
-        })
+    candidates.iter().copied().max_by(|&a, &b| {
+        let sa = title_similarity(old_norm, &new_parsed[a].norm_title);
+        let sb = title_similarity(old_norm, &new_parsed[b].norm_title);
+        sa.total_cmp(&sb)
+    })
 }
 
 /// Combines character-bigram Dice coefficient (strong for CJK titles) and

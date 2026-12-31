@@ -1,17 +1,21 @@
 /* ==========================================================================
    页间 v6 · 主应用路由、自适应导航壳层、SSE 实时联动与拖拽导入编排
-   - 平板顶部导航，窄屏底部五项导航
+   - 平板侧栏，窄屏底部五项导航；classic=1 保留原顶栏
    - 独立临时夜读快捷按钮（绝不覆盖日间主题，根治 E22）
    - 全局多文件拖拽导入（单文件损坏绝不中断其余导入，根治 E02）
    ========================================================================== */
 
 import { api, initAuthToken, setApiErrorNotifier } from './api.js';
+import { afterProgress } from './online-writes.js';
 import { sse } from './sse.js';
 import { bridge } from './bridge.js';
 import { iconHtml } from './icons.js';
 import { playMugiIntro, signalIntroReady, milkFrogMark, pulseHeaderFrog } from './mugi.js';
 import { initAppIcon } from './app-icons.js';
+import { initializeVault } from './views/library-vault.js';
 import { watchMigrationProgress } from './views/migration-progress.js';
+import { renderFolioHome } from './views/folio-home.js';
+import { shelfView } from './views/folio-shelf-filter.js';
 import { prepareHomeShelf } from './views/library-resume.js?sumi=3';
 import { detachLibraryHeader } from './views/library-controls.js?sumi=3';
 import {
@@ -45,6 +49,7 @@ import {
   store,
   VALID_THEMES,
   applyThemeDom,
+  restoreUiSystem,
   updateAppSettings,
   setLibraryViewMode,
   setLibrarySort,
@@ -72,11 +77,12 @@ import {
   getShortcutLabel,
 } from './views/command-palette.js';
 
+const classic = new URLSearchParams(location.search).get('classic') === '1';
 const NAV_ITEMS = [
-  { id: 'home', label: '首页', icon: 'book-open', activeIcon: 'book-open' },
+  { id: 'home', label: classic ? '首页' : '书架', icon: 'book-open', activeIcon: 'book-open' },
   { id: 'library', label: '书库', icon: 'library', activeIcon: 'library-fill' },
   { id: 'updates', label: '追更', icon: 'updates', activeIcon: 'updates-fill' },
-  { id: 'discover', label: '探索', icon: 'compass', activeIcon: 'compass-fill' },
+  { id: 'discover', label: classic ? '探索' : '发现', icon: 'compass', activeIcon: 'compass-fill' },
   { id: 'settings', label: '设置', icon: 'settings', activeIcon: 'settings-fill' },
 ];
 
@@ -157,7 +163,7 @@ function bounceBadge(el) {
  */
 let indicatorFrame = 0;
 function syncLiquidNavIndicators() {
-  if (indicatorFrame) return;
+  if (!classic || store.uiSystem !== 'apple' || indicatorFrame) return;
   indicatorFrame = requestAnimationFrame(() => {
     indicatorFrame = 0;
     for (const id of ['sidebar-links', 'bottom-nav']) {
@@ -172,7 +178,10 @@ function syncLiquidNavIndicators() {
 // Store positions only while navigating into a book. A fresh tab visit
 // should show its top, whereas Back should land on the same cover.
 let shelfPosition;
+// Only this visit: reader refresh and Back keep scope, a different tab does not.
+let homeView = shelfView();
 function rememberShelf(container, from, to) {
+  if (to !== 'detail' && to !== 'home') homeView = shelfView();
   if (to === 'detail' && (from === 'home' || from === 'library')) {
     shelfPosition = { from, y: window.scrollY, x: container.querySelector('.sumi-arrivals')?.scrollLeft || 0 };
   } else if (from !== 'detail') shelfPosition = null;
@@ -191,10 +200,52 @@ function getUnreadUpdatesTotal() {
   return (store.updates || []).reduce((sum, g) => sum + (Number(g.unread_count) || 0), 0);
 }
 
+function mountFolioNav() {
+  document.documentElement.dataset.entry = 'folio';
+  const side = document.getElementById('sidebar-nav');
+  side.id = 'folio-side';
+  side.className = 'folio-side';
+  side.querySelector('.sidebar-brand').className = 'folio-logo';
+  const links = document.getElementById('sidebar-links');
+  links.className = 'folio-links';
+  links.setAttribute('aria-orientation', 'vertical');
+  document.getElementById('bottom-nav').className = 'folio-dock';
+  side.querySelector('.sidebar-footer').outerHTML = `
+    <div class="folio-tools">
+      <div class="folio-connection" id="sidebar-sse-status" role="status"><span class="status-text"></span></div>
+      <button type="button" data-cmd-open>${iconHtml('search')}搜索</button>
+      <button type="button" data-nav="downloads">${iconHtml('download')}下载</button>
+      <button type="button" id="sidebar-night-toggle"></button>
+    </div>`;
+}
+
+function renderFolioNav(activeTab, badgeText) {
+  const tabs = NAV_ITEMS.map(({ id, label, icon, activeIcon }) => {
+    const selected = id === activeTab;
+    const badge = id === 'updates' && badgeText
+      ? `<span class="folio-badge">${badgeText}</span>` : '';
+    return `<button type="button" class="folio-tab" data-nav="${id}" role="tab" aria-selected="${selected}">
+      <span class="folio-glyph">${iconHtml(selected ? activeIcon : icon)}${badge}</span>${label}
+    </button>`;
+  }).join('');
+  for (const id of ['sidebar-links', 'bottom-nav']) {
+    const bar = document.getElementById(id);
+    const focused = bar.contains(document.activeElement) && document.activeElement.dataset.nav;
+    bar.innerHTML = tabs;
+    if (focused) bar.querySelector(`[data-nav="${focused}"]`)?.focus({ preventScroll: true });
+  }
+  const night = document.getElementById('sidebar-night-toggle');
+  const on = Boolean(store.appSettings.night_override);
+  night.setAttribute('aria-pressed', String(on));
+  night.innerHTML = iconHtml(on ? 'sun' : 'moon') + (on ? '恢复日间' : '临时夜读');
+}
+
 function renderNavigation() {
   const activeTab = store.route === 'detail' ? (store.previousRoute || 'library') : store.route;
   const unreadCount = getUnreadUpdatesTotal();
   const badgeText = unreadCount > 99 ? '99+' : (unreadCount > 0 ? String(unreadCount) : '');
+
+  if (!classic) return renderFolioNav(activeTab, badgeText);
 
   const sidebarLinks = document.getElementById('sidebar-links');
   if (sidebarLinks) {
@@ -324,6 +375,9 @@ async function renderActiveView({ skipFetch = false } = {}) {
   try {
     switch (store.route) {
       case 'home':
+        if (classic) await renderLibraryView(container, actions, { skipFetch });
+        else await renderFolioHome(container, actions, { skipFetch, view: homeView, isCurrent: () => seq === renderSeq });
+        break;
       case 'library':
         await renderLibraryView(container, actions, { skipFetch });
         break;
@@ -339,6 +393,10 @@ async function renderActiveView({ skipFetch = false } = {}) {
         break;
       case 'settings':
         await renderSettingsView(container, actions);
+        if (seq === renderSeq && store.routeParams?.pane === 'storage') {
+          delete store.routeParams.pane;
+          container.querySelector('[data-open-pane="storage"]')?.click();
+        }
         break;
       default:
         store.route = 'library';
@@ -362,7 +420,7 @@ async function renderActiveView({ skipFetch = false } = {}) {
 
   // ── v7.5 U3 · 新视图主卡片错峰入场 + 分段控件自动液态指示 ──
   if (seq !== renderSeq) return;
-  if (targetRoute === 'home') prepareHomeShelf(container);
+  if (classic && targetRoute === 'home') prepareHomeShelf(container);
   if (routeChanged) restoreShelf(container, prevRoute, targetRoute);
   if (canChoreograph && targetRoute === 'detail') {
     staggerIn(container, STAGGER_SELECTOR, { dy: 12, step: 28, maxItems: 12, duration: 260 });
@@ -580,8 +638,8 @@ const actions = {
   openMigrationModal(opts) {
     return openMigrationModal(opts);
   },
-  openOnlineMangaModal(sourceId, mangaSummary) {
-    return openOnlineMangaModal(sourceId, mangaSummary, actions);
+  openOnlineMangaModal(sourceId, mangaSummary, options) {
+    return openOnlineMangaModal(sourceId, mangaSummary, actions, options);
   },
   openWebVerifyDialog(diag, sourceId, onDone) {
     return openWebVerifyDialog(diag, sourceId, onDone);
@@ -601,8 +659,18 @@ function bindShellEvents() {
   // 只在真正从阅读器返回列表时刷新进度，保持当前滚动位置。
   const reader = document.getElementById('reader-root');
   if (reader) new MutationObserver(() => {
+    if (reader.hidden && store.route === 'updates') {
+      const seq = renderSeq;
+      // Saving the final page emits library_changed, not updates_changed.
+      // Read the projected group counters only after the last write settles.
+      afterProgress().then(() => {
+        if (seq === renderSeq && store.route === 'updates' && !isReaderOpen()) renderActiveView();
+      });
+      return;
+    }
     if (reader.hidden && ['library', 'home'].includes(store.route)) {
-      renderActiveView({ skipFetch: true });
+      // Per-source progress callbacks do not contain the projected cross-edition shelf.
+      renderActiveView({ skipFetch: classic });
     }
   }).observe(reader, { attributes: true, attributeFilter: ['hidden'] });
 
@@ -630,6 +698,7 @@ function bindShellEvents() {
     if (!btn) return;
     const target = btn.dataset.nav;
     haptic('light');
+    if (target === 'downloads') return navigate('settings', { pane: 'storage' });
     if (target === store.route) {
       if (target === 'home' || target === 'library') {
         window.scrollTo({ top: 0, behavior: prefersReducedMotion() ? 'instant' : 'smooth' });
@@ -642,11 +711,13 @@ function bindShellEvents() {
   };
 
   document.querySelector('.sidebar-brand')?.addEventListener('click', onNavClick);
-  document.getElementById('sidebar-links')?.addEventListener('click', onNavClick);
+  document.getElementById(classic ? 'sidebar-links' : 'folio-side')?.addEventListener('click', onNavClick);
   window.addEventListener('resize', syncLiquidNavIndicators, { passive: true });
-  const updateEdge = () => document.documentElement.classList.toggle('sumi-scrolled', window.scrollY > 8);
-  updateEdge();
-  window.addEventListener('scroll', updateEdge, { passive: true });
+  if (classic) {
+    const updateEdge = () => document.documentElement.classList.toggle('sumi-scrolled', window.scrollY > 8);
+    updateEdge();
+    window.addEventListener('scroll', updateEdge, { passive: true });
+  }
 
   document.querySelector('.sumi-settings')?.addEventListener('click', onNavClick);
   document.getElementById('bottom-nav')?.addEventListener('click', onNavClick);
@@ -662,6 +733,16 @@ function bindShellEvents() {
     if (topic === 'route') {
       captureHeroForRouteExit();
       renderActiveView();
+    } else if (topic === 'update-count') {
+      renderNavigation();
+    } else if (topic === 'incognito') {
+      homeView = shelfView();
+      if (store.route !== 'home') return;
+      if (store.incognito) {
+        document.querySelectorAll('.position-notice, .position-status').forEach(node => node.remove());
+      } else if (!isReaderOpen()) {
+        renderActiveView();
+      }
     } else if (topic === 'theme') {
       renderNavigation();
       pulseHeaderFrog('wink');
@@ -720,7 +801,7 @@ function bindSseEvents() {
     try {
       await refreshLibraryData();
       if (['library', 'home'].includes(store.route) && !isReaderOpen()) {
-        await renderActiveView({ skipFetch: true });
+        await renderActiveView({ skipFetch: classic });
       }
     } catch { /* ignore */ }
   });
@@ -728,7 +809,6 @@ function bindSseEvents() {
   const syncUpdatesFromSse = async () => {
     try {
       await refreshUpdatesData();
-      renderNavigation();
       if (store.route === 'updates' && !isReaderOpen()) {
         await renderActiveView({ skipFetch: true });
       }
@@ -782,7 +862,7 @@ async function hydrateAppSettings() {
         syncIncognitoBanner();
       }
       const brand = document.querySelector('.sidebar-brand');
-      if (brand) brand.title = 'Sumi';
+      if (brand) brand.title = '页间';
     }
     if (appCfg && typeof appCfg === 'object') {
       const patch = {};
@@ -811,15 +891,26 @@ async function hydrateAppSettings() {
   }
 
   // 静默拉取追更未读数角标
-  refreshUpdatesData().then(() => renderNavigation()).catch(() => {});
+  refreshUpdatesData().catch(() => {});
 }
 
 async function bootstrap() {
   initAuthToken();
   setApiErrorNotifier(showToast);
   applyThemeDom();
+  // Do not briefly render a private cover while the library changes origin.
+  try {
+    await initializeVault();
+  } catch {
+    const root = document.getElementById('view-root');
+    root.innerHTML = '<section class="shelf-loading" role="alert"><p>暂时无法核对私密书房，书架已隐藏。</p><button class="btn btn-primary" type="button">重新加载</button></section>';
+    root.querySelector('button').onclick = () => window.location.reload();
+    return;
+  }
+  void restoreUiSystem();
   initAppIcon();
-  playMugiIntro();
+  if (classic) playMugiIntro();
+  else mountFolioNav();
   bindShellEvents();
   installSegmentedViewWatcher();
   renderNavigation();
@@ -829,7 +920,7 @@ async function bootstrap() {
   // 先并行拉取应用设置与首屏书库，做到毫秒级呈现
   await Promise.all([
     hydrateAppSettings(),
-    renderActiveView().finally(() => signalIntroReady()),
+    renderActiveView().finally(() => { if (classic) signalIntroReady(); }),
   ]);
 }
 

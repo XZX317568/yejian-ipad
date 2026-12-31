@@ -10,7 +10,7 @@
 [CmdletBinding()]
 param(
     [ValidateSet('debug', 'release')][string]$Profile = 'debug',
-    [ValidateSet('arm64-v8a')][string]$Abi = 'arm64-v8a',
+    [ValidateSet('arm64-v8a','x86_64')][string]$Abi = 'arm64-v8a',
     [ValidateRange(24, 24)][int]$ApiLevel = 24,
     [string]$AndroidSdk = '',
     [string]$NdkVersion = '28.2.13676358',
@@ -26,6 +26,10 @@ $platform = Join-Path $rustRoot 'platform\android'
 $Profile = $Profile.ToLowerInvariant()
 $Abi = $Abi.ToLowerInvariant()
 $triple = 'aarch64-linux-android'
+if ($Abi -eq 'x86_64') {
+    if (!$SkipGradle -or $Profile -ne 'debug') { throw 'Use build-folio-preview.ps1 -Emulator for x86_64 validation.' }
+    $triple = 'x86_64-linux-android'
+}
 if (!$AndroidSdk) { $AndroidSdk = $env:ANDROID_HOME }
 if (!$AndroidSdk) { $AndroidSdk = Join-Path $env:LOCALAPPDATA 'Android\Sdk' }
 $env:ANDROID_HOME = (Resolve-Path -LiteralPath $AndroidSdk).Path
@@ -51,7 +55,8 @@ if (!$SkipRust) {
 }
 if (!(Test-Path -LiteralPath $StaticLib -PathType Leaf)) { throw "缺少 $Profile 的 libyejian_server.a。" }
 $jni = Join-Path $rustRoot 'crates\yejian-server\android\yejian_jni.c'
-$outDir = Join-Path $platform "app\build\generated\yejianJni\$Profile\$Abi"
+$build = if ($Abi -eq 'x86_64') { 'app\build\folio-emulator' } else { 'app\build' }
+$outDir = Join-Path $platform "$build\generated\yejianJni\$Profile\$Abi"
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 $so = Join-Path $outDir 'libyejian_android.so'
 $link = @(

@@ -87,6 +87,7 @@ pub async fn handle_reader_pages(state: Arc<AppState>, book_id: &str) -> Respons
         "page_count": book.page_count,
         "current_page": book.current_page,
         "page_fraction": book.page_fraction,
+        "last_read_at": book.last_read_at,
         "completed": extra.as_ref().map(|e| e.completed).unwrap_or(false),
         "explicitly_unread": extra.as_ref().map(|e| e.explicitly_unread).unwrap_or(false),
         "pages": pages,
@@ -293,6 +294,10 @@ struct SaveProgressRequest {
     #[serde(default)]
     page_fraction: Option<f32>,
     #[serde(default)]
+    passive_open: bool,
+    #[serde(default)]
+    opened_at: Option<i64>,
+    #[serde(default)]
     private: bool,
     #[serde(default)]
     completed: Option<bool>,
@@ -326,15 +331,21 @@ pub async fn handle_save_progress(
         }));
     }
 
-    if let Err(err) = state
-        .library
-        .save_position(book_id, body.page, fraction, body.private)
-    {
-        return error_response(
+    let saved = if body.passive_open && !body.private {
+        state.library.touch_position_if_current(book_id, body.page, fraction, body.opened_at)
+    } else {
+        state.library.save_position(book_id, body.page, fraction, body.private).map(|_| true)
+    };
+    match saved {
+        Ok(true) => {}
+        Ok(false) => return ok_json(&serde_json::json!({
+            "ok": true, "recorded": false, "position_changed": true, "book_id": book_id,
+        })),
+        Err(err) => return error_response(
             StatusCode::BAD_REQUEST,
             "progress_save_failed",
             format!("{err:#}"),
-        );
+        ),
     }
 
     let mut extra = state.extra_db.get_book_extra(book_id).unwrap_or_else(|_| BookExtra {
@@ -343,6 +354,7 @@ pub async fn handle_save_progress(
     });
 
     if !body.private {
+        state.continuity.wake();
         let mut touched = false;
         if let Some(done) = body.completed {
             extra.completed = done;

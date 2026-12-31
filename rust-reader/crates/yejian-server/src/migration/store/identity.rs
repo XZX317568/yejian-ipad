@@ -105,6 +105,9 @@ impl Origin {
     }
 
     fn work_key(&self) -> &str {
+        if self.format == "Aidoku" {
+            return &self.key;
+        }
         if self.key.is_empty() {
             &self.url
         } else {
@@ -181,7 +184,11 @@ impl Identity {
             format: format.to_owned(),
             source: locator(&entry.source),
             source_id: locator(&entry.source_id),
-            key: locator(&entry.key),
+            key: if format == "Aidoku" {
+                entry.key.clone()
+            } else {
+                locator(&entry.key)
+            },
             url: locator(&entry.url),
         };
         let key = origin.work_key();
@@ -190,7 +197,9 @@ impl Identity {
             // Numeric source IDs belong to each app's private namespace.
             strong.push(token(&["source", format, origin.source_key(), key]));
         }
-        if let Some((host, path)) = origin.site() {
+        if format != "Aidoku"
+            && let Some((host, path)) = origin.site()
+        {
             strong.push(token(&["site", &host, &path]));
         }
         let names: BTreeSet<_> = entry
@@ -199,7 +208,7 @@ impl Identity {
             .map(|a| normalized(a))
             .filter(|a| known_author(a))
             .collect();
-        let authors = if title.is_empty() {
+        let authors = if title.is_empty() || format == "Aidoku" {
             Vec::new()
         } else {
             names
@@ -209,15 +218,21 @@ impl Identity {
         };
         // Even a weak record can be replayed without granting its title alone
         // the power to absorb another source's entry.
-        let id = token(&[
-            "entry",
-            format,
-            origin.source_key(),
-            key,
-            &origin.url,
-            &title,
-            &serde_json::to_string(&names)?,
-        ]);
+        // An extension's own identifiers are opaque. A renamed manga is
+        // still the same book; a similarly named sibling is not.
+        let id = if format == "Aidoku" {
+            token(&["aidoku-work", origin.source_key(), key])
+        } else {
+            token(&[
+                "entry",
+                format,
+                origin.source_key(),
+                key,
+                &origin.url,
+                &title,
+                &serde_json::to_string(&names)?,
+            ])
+        };
         Ok(Self {
             origin,
             id,
@@ -249,6 +264,13 @@ impl Identity {
     // locator. An exact 1.0 entry alias still wins for replay. For other matches
     // check the evidence before attaching a new alias to an existing work.
     fn compatible(&self, work: &Work, textual: bool) -> bool {
+        if self.origin.format == "Aidoku" {
+            return work.origins.iter().any(|old| {
+                old.format == "Aidoku"
+                    && old.source_id == self.origin.source_id
+                    && old.key == self.origin.key
+            });
+        }
         let site = self.origin.site();
         for old in &work.origins {
             let same_catalogue = old.format == self.origin.format

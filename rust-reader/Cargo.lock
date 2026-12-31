@@ -5735,6 +5735,7 @@ dependencies = [
  "hyper-util",
  "image",
  "log",
+ "mangayomi_sync_host",
  "once_cell",
  "parking_lot",
  "percent-encoding",

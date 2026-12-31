@@ -1,12 +1,13 @@
 /* ==========================================================================
    页间 v6.6 · 私密书房（Private Vault · Panels / TachiyomiSY 风格）
-   - 纯前端本地存储（localStorage），零外部依赖
+   - 私密清单按本机书库保存；仅升级时读取同一 Origin 的旧记录
    - 4 位数字 PIN 码：优先 Web Crypto SHA-256 加盐哈希，降级轻量同步哈希，绝不明文存储
    - 会话解锁态仅存于内存（刷新页面或点击「立即上锁」立刻重新锁定隐藏）
    - Apple 风格毛玻璃 PIN 码设置 / 解锁 / 修改弹窗（支持触控数字键盘与物理键盘输入）
    ========================================================================== */
 
 import { bridge } from '../bridge.js';
+import { api } from '../api.js';
 import { iconHtml } from '../icons.js';
 import { openModal, showToast, esc } from '../state.js';
 import { haptic } from '../motion.js';
@@ -20,40 +21,85 @@ const PIN_SALT = 'yejian-private-vault-v1:';
 let vaultUnlocked = false;
 let vaultViewActive = false;
 
-function readStoredIds() {
+let shelf;
+let sessionProof = null;
+let writing = null;
+let unavailable = false;
+
+function acceptShelf(data) {
+  if (!Number.isSafeInteger(data?.revision) || !Array.isArray(data.ids)
+    || !data.ids.every(id => typeof id === 'string' && id.trim())
+    || typeof data.review_required !== 'boolean' || ![null,'fb64','sha256'].includes(data.lock)) {
+    throw new Error('私密书房清单不可用');
+  }
+  shelf = { ...data, ids: new Set(data.ids) };
+}
+
+export async function initializeVault() {
+  const current = await api.privateShelf({action:'load'});
+  if (current?.review_required && current.revision === 0) {
+    const ids = Array.from(readStoredIds(true));
+    const verifier = window.localStorage.getItem(VAULT_PIN_HASH_KEY) || null;
+    if (ids.length || verifier) {
+      acceptShelf(await api.privateShelf({action:'adopt',ids,verifier}));
+      return;
+    }
+  }
+  acceptShelf(current);
+}
+
+export const vaultNeedsReview = () => Boolean(shelf?.review_required);
+
+export async function confirmVaultReview() {
+  if (writing || unavailable || !shelf?.review_required) throw new Error('请重新核对私密书房');
+  acceptShelf(await api.privateShelf({action:'confirm',revision:shelf.revision}));
+}
+
+function readStoredIds(strict = false, localRead = false) {
+  if (shelf) {
+    if (strict && (writing || unavailable || (!localRead && shelf.review_required))) throw new Error('请先核对私密书房');
+    return new Set(shelf.ids);
+  }
   try {
     const raw = window.localStorage.getItem(VAULT_IDS_KEY);
-    if (!raw) return new Set();
+    if (raw == null) return new Set();
     const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return new Set();
+    if (!Array.isArray(parsed) || (strict && !parsed.every(id =>
+      (typeof id === 'string' && id.trim()) || Number.isSafeInteger(id)))) {
+      throw new Error('私密书房清单异常');
+    }
     return new Set(parsed.map((x) => String(x)).filter(Boolean));
   } catch {
+    if (strict) throw new Error('私密书房清单不可用');
     return new Set();
   }
 }
 
-function writeStoredIds(idSet) {
-  try {
-    window.localStorage.setItem(VAULT_IDS_KEY, JSON.stringify(Array.from(idSet)));
-  } catch {
-    // 忽略隐私模式或配额异常
-  }
+function writeStoredIds(ids) {
+  if (!shelf || writing || unavailable) return false;
+  const prior = shelf.ids;
+  // Hide additions immediately; never reveal removals before the write succeeds.
+  shelf.ids = new Set([...prior, ...ids]);
+  writing = api.privateShelf({action:'edit', ids:[...ids], revision:shelf.revision, previous:sessionProof})
+    .then(data => { acceptShelf(data); return true; })
+    .catch(() => {
+      unavailable = true;
+      showToast('私密清单未能确认。请重新打开应用核对，暂不能导出。', 'error');
+      return false;
+    })
+    .finally(() => { writing = null; });
+  return true;
 }
 
-function readStoredPinHash() {
-  try {
-    return window.localStorage.getItem(VAULT_PIN_HASH_KEY) || '';
-  } catch {
-    return '';
-  }
+export async function vaultSaved() {
+  if (writing) return writing;
+  return Boolean(shelf && !unavailable);
 }
 
-function writeStoredPinHash(hashStr) {
-  try {
-    window.localStorage.setItem(VAULT_PIN_HASH_KEY, String(hashStr || ''));
-  } catch {
-    // 忽略隐私模式或配额异常
-  }
+async function writeStoredPinHash(verifier, previous) {
+  if (!shelf || writing || unavailable) throw new Error('未能更新私密书房');
+  acceptShelf(await api.privateShelf({action:'set_lock', verifier, previous, revision:shelf.revision}));
+  sessionProof = verifier;
 }
 
 /**
@@ -104,20 +150,15 @@ async function hashPin(pin) {
 }
 
 async function verifyPin(pin) {
-  const stored = readStoredPinHash();
-  if (!stored) return false;
-  if (stored.startsWith('sha256:')) {
-    const sha = await sha256HashPin(pin);
-    return sha === stored;
-  }
-  if (stored.startsWith('fb64:')) {
-    return fallbackHashPin(pin) === stored;
-  }
-  return false;
+  if (!shelf?.lock || unavailable) return null;
+  const verifier = shelf.lock === 'sha256' ? await sha256HashPin(pin) : fallbackHashPin(pin);
+  if (!verifier) return null;
+  const result = await api.privateShelf({action:'check', verifier});
+  return result?.verified === true ? verifier : null;
 }
 
-export function getVaultBookIds() {
-  return readStoredIds();
+export function getVaultBookIds(options) {
+  return readStoredIds(options?.strict === true, options?.localRead === true);
 }
 
 export function isBookInVault(bookId) {
@@ -130,7 +171,7 @@ export function getVaultCount() {
 }
 
 export function hasVaultPin() {
-  return Boolean(readStoredPinHash());
+  return Boolean(shelf?.lock);
 }
 
 export function isVaultUnlocked() {
@@ -146,6 +187,7 @@ export function setVaultViewActive(active) {
 }
 
 export function lockVault() {
+  sessionProof = null;
   vaultUnlocked = false;
   vaultViewActive = false;
 }
@@ -161,7 +203,7 @@ export function addBooksToVault(ids) {
       added += 1;
     }
   }
-  if (added > 0) writeStoredIds(set);
+  if (added > 0 && !writeStoredIds(set)) return 0;
   return added;
 }
 
@@ -175,7 +217,7 @@ export function removeBooksFromVault(ids) {
       removed += 1;
     }
   }
-  if (removed > 0) writeStoredIds(set);
+  if (removed > 0 && !writeStoredIds(set)) return 0;
   return removed;
 }
 
@@ -206,6 +248,7 @@ export function openVaultPinModal({ mode = 'unlock', onSuccess } = {}) {
     : (resolvedMode === 'setup' ? 'enter-new' : 'unlock');
   let buffer = '';
   let firstNewPin = '';
+  let previousProof = null;
   let busy = false;
 
   const modalTitle = resolvedMode === 'setup'
@@ -312,6 +355,7 @@ export function openVaultPinModal({ mode = 'unlock', onSuccess } = {}) {
               triggerError('PIN 码不正确，请重试');
               return;
             }
+            sessionProof = ok;
             vaultUnlocked = true;
             vaultViewActive = true;
             haptic('light');
@@ -327,6 +371,7 @@ export function openVaultPinModal({ mode = 'unlock', onSuccess } = {}) {
               triggerError('当前 PIN 码不正确');
               return;
             }
+            previousProof = ok;
             step = 'enter-new';
             buffer = '';
             renderState('');
@@ -349,7 +394,8 @@ export function openVaultPinModal({ mode = 'unlock', onSuccess } = {}) {
               return;
             }
             const hashed = await hashPin(pin);
-            writeStoredPinHash(hashed);
+            await writeStoredPinHash(hashed, previousProof);
+            previousProof = null;
             vaultUnlocked = true;
             if (resolvedMode === 'setup') {
               vaultViewActive = true;
@@ -359,6 +405,8 @@ export function openVaultPinModal({ mode = 'unlock', onSuccess } = {}) {
             showToast(resolvedMode === 'change' ? 'PIN 码已更新' : '私密书房 PIN 已设置', 'success');
             if (typeof onSuccess === 'function') onSuccess();
           }
+        } catch {
+          triggerError('未能核对私密书房，请重新打开应用后再试');
         } finally {
           busy = false;
         }

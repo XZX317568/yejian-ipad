@@ -322,9 +322,11 @@ export async function renderDetailView(container, actions, bookId) {
 
   const isCompleted = Boolean(readingState.completed || book.completed);
   const isExplicitUnread = Boolean(readingState.explicitly_unread);
-  const primaryReadText = (Number(book.current_page) > 0 && !isCompleted)
-    ? `继续阅读（第 ${Number(book.current_page) + 1} 页）`
-    : (isCompleted ? '重新阅读' : '开始阅读');
+  const currentPage = Math.min((Number(book.current_page) || 0) + 1, Number(book.page_count) || 1);
+  const continuing = currentPage > 1 && !isCompleted && !isExplicitUnread;
+  const primaryReadText = continuing ? '继续阅读' : isCompleted ? '重新阅读' : '开始阅读';
+  const readLabel = continuing ? `继续阅读（第 ${currentPage} 页）` : primaryReadText;
+
   const sourceLabel = sourceId ? sourceId : '本地归档';
   const hasTagStrip = isCompleted || isExplicitUnread || tags.length > 0;
   const descText = typeof book.description === 'string' ? book.description.trim() : '';
@@ -357,7 +359,7 @@ export async function renderDetailView(container, actions, bookId) {
                 <div class="progress-fill ${isCompleted || pct >= 100 ? 'is-done' : ''}" style="width:${pct}%"></div>
               </div>
               <div class="hero-progress-text detail-progress-meta">
-                <span>${book.page_count ? `共 ${book.page_count} 页` : '阅读进度'}</span>
+                <span>${continuing ? `${currentPage} / ${book.page_count} 页` : book.page_count ? `共 ${book.page_count} 页` : '阅读进度'}</span>
                 <span class="detail-progress-pct">${pct}%</span>
               </div>
             </div>
@@ -410,7 +412,7 @@ export async function renderDetailView(container, actions, bookId) {
             ` : ''}
 
             <div class="detail-actions">
-              <button type="button" class="btn btn-primary detail-read-cta" data-action="read-now">
+              <button type="button" class="btn btn-primary detail-read-cta" data-action="read-now" aria-label="${esc(readLabel)}">
                 ${iconHtml('book-open', 'icon-sm')}<span>${esc(primaryReadText)}</span>
               </button>
               <button type="button" class="icon-btn detail-fav-btn ${book.favorite ? 'is-fav' : ''}"
@@ -430,9 +432,6 @@ export async function renderDetailView(container, actions, bookId) {
       </div>
 
       <div class="detail-body">
-        <div class="detail-archive-slot" id="detail-archive-slot"></div>
-        <div id="detail-comicinfo-slot"></div>
-
         <div class="detail-section-title">
           <span class="detail-section-heading">章节与卷册<span class="detail-section-count" id="detail-chapter-count">${chapters.length}</span></span>
           <div class="page-actions detail-section-actions">
@@ -482,6 +481,9 @@ export async function renderDetailView(container, actions, bookId) {
             `;
           }).join('')}
         </div>
+
+        <div id="detail-comicinfo-slot"></div>
+        <div class="detail-archive-slot" id="detail-archive-slot"></div>
 
         ${bookmarks.length ? `
           <div class="detail-section-title">

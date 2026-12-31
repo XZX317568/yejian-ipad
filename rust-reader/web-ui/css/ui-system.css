@@ -1,0 +1,49 @@
+/* System is independent of the selected paper. These roles inherit the current
+   palette (including temporary night reading); the ink never uses sampled art. */
+:root {
+  --ui-hit: 44px;
+  --ui-radius: 20px;
+  --ui-cover-radius: 6px;
+  --ui-panel: var(--bg-elevated);
+  --ui-muted: var(--bg-secondary);
+  --ui-active: var(--accent-soft);
+  --ui-action: var(--cta-bg);
+  --ui-on-action: var(--cta-ink);
+  --ui-chrome: var(--glass-thick);
+  --ui-blur: blur(22px) saturate(150%);
+  --ui-shadow: var(--shadow-sm);
+  --ui-body: var(--font-sans);
+  --ui-display: 'New York', 'Songti SC', 'STSong', 'Noto Serif CJK SC', 'Source Han Serif SC', 'SimSun', Georgia, serif;
+  --ui-size-title: clamp(28px, calc(1.15rem + 2.4vw), 42px);
+  --ui-label: .875rem;
+  --ui-note: .8125rem;
+  --ui-pressure: scale(.976);
+}
+:root[data-ui-system="google"] {
+  --ui-hit: 48px;
+  --ui-radius: 24px;
+  --ui-cover-radius: 12px;
+  --ui-panel: var(--bg-secondary);
+  --ui-muted: var(--bg-tertiary);
+  --ui-action: var(--accent);
+  --ui-on-action: var(--accent-ink);
+  --ui-chrome: var(--ui-panel);
+  --ui-blur: none;
+  --ui-shadow: none;
+  --ui-body: Roboto, 'Noto Sans SC', 'Microsoft YaHei', system-ui, sans-serif;
+  --ui-display: var(--ui-body);
+  --ui-pressure: scale(.99);
+}
+@supports (background: color-mix(in srgb, red, blue)) {
+  :root[data-ui-system="google"] {
+    --ui-panel: color-mix(in srgb, var(--bg) 93%, var(--accent));
+    --ui-muted: color-mix(in srgb, var(--bg) 89%, var(--accent));
+    --ui-active: color-mix(in srgb, var(--bg) 80%, var(--accent));
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  :root { --ui-chrome: var(--bg-elevated); --ui-blur: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  :root, :root[data-ui-system] { --ui-pressure: none; }
+}

@@ -7,6 +7,31 @@
   margin-inline: auto;
 }
 
+/* Keep search and its source filter together above the first result. */
+.sumi-discover .discover-search-shell {
+  gap: 8px; margin-bottom: 10px; border: 0; box-shadow: none; background: transparent; padding: 0;
+}
+.sumi-discover .discover-search-field {
+  min-width: 0; flex: 1; background: var(--ui-panel); min-height: var(--ui-hit);
+  box-shadow: inset 0 0 0 1px var(--border-subtle); border-radius: var(--ui-radius);
+}
+.sumi-discover .discover-search-field input { min-width: 0; font-size: 1rem; }
+.sumi-discover .discover-search-field:focus-within { box-shadow: inset 0 0 0 2px var(--accent); }
+.sumi-discover .discover-search-submit {
+  min-height: var(--ui-hit); background: var(--ui-action); color: var(--ui-on-action);
+  border-radius: var(--ui-radius); box-shadow: none;
+}
+.sumi-discover .eco-tabs-scroll { margin-block: 6px 16px; }
+.sumi-discover .eco-tab { min-height: var(--ui-hit); font-size: var(--ui-label); }
+.sumi-discover .eco-tab.active { background: var(--ui-active); color: var(--ink); box-shadow: none; }
+.sumi-discover .discover-section-title { font: 650 1.125rem/1.3 var(--ui-body); }
+@media (max-width: 540px) {
+  .sumi-discover .discover-header, .sumi-updates .updates-header { flex-wrap: wrap; }
+  .sumi-discover .discover-header .page-title-group, .sumi-updates .updates-header .page-title-group { flex-basis: auto; }
+  .sumi-discover .discover-search-field { padding-inline: 12px; }
+  .sumi-discover .discover-search-submit { padding-inline: 16px; }
+}
+
 /* ── 头部：对齐首页/书库 sumi-heading-row 衬线大标题 + 轻量化操作 ── */
 .discover-header {
   margin-bottom: 18px !important;
@@ -1526,6 +1551,20 @@
    ========================================================================== */
 
 /* v7.4 网络中心：真分段浮起胶囊 + 镜面发丝描边，浅色 / OLED 双端原生质感 */
+.net-presets-label {
+  margin: 0 0 6px;
+  font-size: var(--ui-label);
+}
+.chip-row.net-presets {
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.net-presets .chip {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .net-center-tabs {
   display: flex;
   align-items: center;

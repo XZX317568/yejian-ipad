@@ -32,6 +32,9 @@ struct Record {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     visited: bool,
     aliases: Vec<String>,
+    // Present for opaque Aidoku IDs. Never compare these as normalized URLs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    aidoku: Option<(String, String)>,
 }
 
 // Only the current Venera history row has a timestamp and a generated
@@ -96,6 +99,7 @@ impl Record {
             old.total = old.total.max(next.total);
         }
         old.number = old.number.or(next.number);
+        old.volume = old.volume.or(next.volume);
         if old.title.is_empty()
             || (!next.title.is_empty()
                 && (next.title.len(), &next.title) > (old.title.len(), &old.title))
@@ -194,6 +198,39 @@ impl Index {
 }
 
 impl Chapters {
+    // Pre-release rows lack the explicit Aidoku scope. Upgrade only when the
+    // original chapter key and its unique source are recoverable. Never try to
+    // split a legacy record combining two aliases or guess lost query order.
+    pub(super) fn adopt_legacy_aidoku(&mut self, work: &Work) -> Result<bool> {
+        let mut originals = work.origins.iter().filter(|o| o.format == "Aidoku");
+        let Some(origin) = originals.next() else { return Ok(false) };
+        ensure!(originals.next().is_none(), "ambiguous legacy Aidoku origin");
+        let mut changed = false;
+        let mut seen = std::collections::HashSet::new();
+        for row in &mut self.0 {
+            if let Some((s, m)) = &row.aidoku {
+                if s == &origin.source_id && m == &origin.key {
+                    ensure!(seen.insert(&row.chapter.key), "ambiguous Aidoku chapter");
+                }
+                continue;
+            }
+            if row.device && !work.binding.as_ref().is_some_and(|b|
+                b.source_id.strip_prefix("aidoku:") == Some(&origin.source_id)
+                    && b.manga_key == origin.key)
+            {
+                continue;
+            }
+            let key = &row.chapter.key;
+            ensure!(work.origins.len() == 1 && !key.is_empty()
+                && !key.contains('?') && !origin.key.contains('?')
+                && row.aliases.len() == 1 && row.aliases[0].strip_prefix("key:") == Some(key)
+                && seen.insert(key), "ambiguous legacy Aidoku chapter");
+            row.aidoku = Some((origin.source_id.clone(), origin.key.clone()));
+            changed = true;
+        }
+        Ok(changed)
+    }
+
     pub(super) fn latest_device_ms(&self) -> Option<i64> {
         self.0
             .iter()
@@ -202,14 +239,30 @@ impl Chapters {
             .max()
     }
 
-    pub(super) fn add(&mut self, chapters: &[Chapter], format: Option<&str>, keep_position: bool) -> Result<bool> {
+    pub(super) fn add(
+        &mut self,
+        chapters: &[Chapter],
+        format: Option<&str>,
+        keep_position: bool,
+        aidoku: Option<(&str, &str)>,
+    ) -> Result<bool> {
         let device = format.is_none();
         if chapters.is_empty() {
             return Ok(false);
         }
         let mut index = Index::default();
+        let mut originals = HashMap::<String, usize>::new();
         for (i, row) in self.0.iter().enumerate() {
-            index.insert(i, row);
+            if let Some((source, manga)) = &row.aidoku {
+                if aidoku == Some((source.as_str(), manga.as_str())) {
+                    ensure!(
+                        originals.insert(row.chapter.key.clone(), i).is_none(),
+                        "duplicate Aidoku identity"
+                    );
+                }
+            } else if aidoku.is_none() {
+                index.insert(i, row);
+            }
         }
         let mut counts = HashMap::new();
         for coord in chapters.iter().filter_map(coordinate) {
@@ -222,7 +275,11 @@ impl Chapters {
                 c.number.is_none_or(f64::is_finite) && c.volume.is_none_or(f64::is_finite),
                 "invalid chapter number"
             );
-            c.key = locator(&c.key);
+            if aidoku.is_some() {
+                super::super::aidoku::validate_identifier(&c.key)?;
+            } else {
+                c.key = locator(&c.key);
+            }
             c.title = c.title.trim().to_owned();
             c.updated_ms = c.updated_ms.max(0);
             if c.total > 0 {
@@ -237,18 +294,34 @@ impl Chapters {
                 format!("title:{}", normalized(&c.title))
             };
             let key = (c.volume.map(f64::to_bits), alias.clone());
-            let matched = index.by_key(key, &c, &self.0).or_else(|| {
-                let coord = coordinate(&c)?;
-                if counts[&coord] != 1 {
-                    return None;
+            let matched = if aidoku.is_some() {
+                let found = originals.get(&c.key).copied();
+                if let Some(i) = found {
+                    let old = &self.0[i].chapter;
+                    ensure!(
+                        old.volume.zip(c.volume).is_none_or(|(a, b)| a == b)
+                            && old.number.zip(c.number).is_none_or(|(a, b)| a == b),
+                        "conflicting Aidoku chapter metadata"
+                    );
                 }
-                index.numbers.get(&coord).copied().flatten()
-            });
+                found
+            } else {
+                index.by_key(key, &c, &self.0).or_else(|| {
+                    let coord = coordinate(&c)?;
+                    if counts[&coord] != 1 {
+                        return None;
+                    }
+                    index.numbers.get(&coord).copied().flatten()
+                })
+            };
             // Preserve the winning timestamp's provenance in the stored record,
             // including after a replay of an older, metadata-only backup.
             let visited = std::mem::take(&mut c.visited)
-                || (format == Some("VeneraNext") && c.updated_ms > 0 && (c.page > 0 || first_page("VeneraNext", &c)));
-            let first_page = (visited && c.page == 0) || format.is_some_and(|name| first_page(name, &c));
+                || (format == Some("VeneraNext")
+                    && c.updated_ms > 0
+                    && (c.page > 0 || first_page("VeneraNext", &c)));
+            let first_page =
+                (visited && c.page == 0) || format.is_some_and(|name| first_page(name, &c));
             let incoming = Record {
                 active: device || first_page || c.read || c.page > 0,
                 first_page,
@@ -256,6 +329,7 @@ impl Chapters {
                 chapter: c,
                 device,
                 aliases: vec![alias],
+                aidoku: aidoku.map(|(s, m)| (s.to_owned(), m.to_owned())),
             };
             if let Some(i) = matched {
                 let row = &mut self.0[i];
@@ -267,11 +341,17 @@ impl Chapters {
                 let before = row.clone();
                 row.absorb(incoming);
                 if *row != before {
-                    index.insert(i, row);
+                    if aidoku.is_none() {
+                        index.insert(i, row);
+                    }
                     changed = true;
                 }
             } else {
-                index.insert(self.0.len(), &incoming);
+                if aidoku.is_some() {
+                    originals.insert(incoming.chapter.key.clone(), self.0.len());
+                } else {
+                    index.insert(self.0.len(), &incoming);
+                }
                 self.0.push(incoming);
                 changed = true;
             }
@@ -297,11 +377,15 @@ impl Chapters {
     }
 
     pub(super) fn into_history(self) -> Vec<HistoryItem> {
-        self.0.into_iter().map(|row| HistoryItem {
-            has_position: row.has_position(),
-            last_read_ms: ((row.device || row.visited || row.first_page) && row.chapter.updated_ms > 0)
-                .then_some(row.chapter.updated_ms),
-            chapter: row.chapter,
-        }).collect()
+        self.0
+            .into_iter()
+            .map(|row| HistoryItem {
+                has_position: row.has_position(),
+                last_read_ms: ((row.device || row.visited || row.first_page)
+                    && row.chapter.updated_ms > 0)
+                    .then_some(row.chapter.updated_ms),
+                chapter: row.chapter,
+            })
+            .collect()
     }
 }

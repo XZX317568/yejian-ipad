@@ -51,7 +51,7 @@ export function libraryHeader({ title, home, vault, selecting, empty, filters, c
   return `<header class="page-header sumi-heading-row">
     <div class="page-title-group">
       <div class="sumi-title-with-frog">
-        ${!vault && !selecting ? headerFrogBadge() : ''}
+        ${!home && !vault && !selecting ? headerFrogBadge() : ''}
         <h1 class="page-title">${esc(title)}</h1>
       </div>
       ${subtitle ? `<p class="page-subtitle">${esc(subtitle)}</p>` : ''}

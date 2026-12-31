@@ -277,6 +277,7 @@ mod tests {
             let engine = Engine::default();
             let module = Module::new(&engine, wat::parse_str(WAT).unwrap().as_slice()).unwrap();
             let state = HostState {
+                defaults: None,
                 store: GlobalStore::new(),
                 memory: None,
                 source_key: "test.source".into(),

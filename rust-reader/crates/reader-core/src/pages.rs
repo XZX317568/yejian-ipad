@@ -23,7 +23,7 @@ use crate::util::{
 pub const MAX_PAGE_BYTES: u64 = 64 * 1024 * 1024;
 /// Largest decoded cover source considered during import.
 pub const MAX_COVER_BYTES: u64 = 32 * 1024 * 1024;
-/// Largest pixel count accepted by the cover decoder.
+/// Largest pixel count accepted for a cover or a downloaded page.
 pub const MAX_IMAGE_PIXELS: u64 = 120_000_000;
 /// Largest number of archive entries inspected during import.
 pub const MAX_ARCHIVE_ENTRIES: usize = 20_000;
@@ -492,31 +492,44 @@ pub(crate) fn build_cover(kind: SourceKind, path: &Path, pages: &[ScannedPage]) 
     )
 }
 
-pub(crate) fn thumbnail_jpeg(bytes: &[u8]) -> Result<Vec<u8>> {
+/// Check new download bytes with the library's actual codecs and limits.
+/// The original encoded image, not the decoded pixels, goes into the CBZ.
+pub fn validate_page_image(bytes: &[u8]) -> Result<()> {
+    if bytes.len() as u64 > MAX_PAGE_BYTES {
+        bail!("page exceeds the {MAX_PAGE_BYTES} byte limit");
+    }
+    decode_image(bytes, "page").map(drop)
+}
+
+fn decode_image(bytes: &[u8], kind: &str) -> Result<DynamicImage> {
     ensure_supported_image(bytes)?;
     let dimensions = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
-        .context("guess cover image format")?
+        .with_context(|| format!("guess {kind} image format"))?
         .into_dimensions()
-        .context("read cover image dimensions")?;
+        .with_context(|| format!("read {kind} image dimensions"))?;
     if dimensions.0 == 0 || dimensions.1 == 0 {
-        bail!("cover image is empty");
+        bail!("{kind} image is empty");
     }
     let pixels = u64::from(dimensions.0) * u64::from(dimensions.1);
     if pixels > MAX_IMAGE_PIXELS {
         bail!(
-            "cover image is {}x{}, above the {} pixel limit",
+            "{kind} image is {}x{}, above the {} pixel limit",
             dimensions.0,
             dimensions.1,
             MAX_IMAGE_PIXELS
         );
     }
 
-    let image = ImageReader::new(Cursor::new(bytes))
+    ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
-        .context("guess cover image format")?
+        .with_context(|| format!("guess {kind} image format"))?
         .decode()
-        .context("decode cover image")?;
+        .with_context(|| format!("decode {kind} image"))
+}
+
+pub(crate) fn thumbnail_jpeg(bytes: &[u8]) -> Result<Vec<u8>> {
+    let image = decode_image(bytes, "cover")?;
     let thumbnail = image.thumbnail(COVER_MAX_WIDTH, COVER_MAX_HEIGHT).to_rgb8();
     let mut output = Vec::new();
     JpegEncoder::new_with_quality(&mut output, 82)

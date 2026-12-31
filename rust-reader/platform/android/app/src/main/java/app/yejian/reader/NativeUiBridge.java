@@ -91,6 +91,24 @@ final class NativeUiBridge {
         });
     }
 
+    // Origin ports change between launches. Keep this single UI choice in
+    // private app preferences, not the library or a general-purpose KV bridge.
+    @JavascriptInterface
+    public String getUiSystem() {
+        return activity.getPreferences(android.content.Context.MODE_PRIVATE)
+                .getString("reader.uiSystem", "");
+    }
+
+    @JavascriptInterface
+    public void setUiSystem(String value) {
+        if (!"apple".equals(value) && !"google".equals(value)) return;
+        activity.runOnUiThread(() -> {
+            if (activity.isClosedOrDestroyed() || !activity.isOnHomeOrigin()) return;
+            activity.getPreferences(android.content.Context.MODE_PRIVATE).edit()
+                    .putString("reader.uiSystem", value).apply();
+        });
+    }
+
     @JavascriptInterface
     public void setStatusBarHidden(boolean hidden) {
         activity.runOnUiThread(() -> {

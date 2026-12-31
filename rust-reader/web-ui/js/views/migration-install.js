@@ -107,7 +107,7 @@ export async function installationOptions(origins, inventory, api, signal) {
   for (const entry of bundled) {
     const raw = `live.${entry.key}`;
     offer({ kind: 'bundle', id: `js:${raw}`, name: entry.name, key: entry.key }, entry, raw,
-      `Sumi 随包 JS · en · ${site(entry.base_url)}`);
+      `页间随包 JS · en · ${site(entry.base_url)}`);
   }
 
   // 两种仓库均为 URL 字符串数组。现有 POST 在地址相同时刷新索引，不添加新订阅。

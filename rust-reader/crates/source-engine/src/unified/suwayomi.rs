@@ -6,6 +6,11 @@
 //! authentication, image streaming proxy, and structured `SourceDiagnosis`
 //! error mapping.
 
+mod filters;
+mod library;
+mod pages;
+pub use library::{LibraryEntry, LibraryPage, LibraryPosition};
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,12 +32,26 @@ use super::shared_http;
 
 const DEFAULT_TIMEOUT_MS: u64 = 20_000;
 
+/// A mismatched reply must not be handled like temporary missing metadata.
+#[derive(Debug)]
+pub struct MangaIdentityMismatch;
+
+impl std::fmt::Display for MangaIdentityMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("来源返回的作品与所选作品不符")
+    }
+}
+
+impl std::error::Error for MangaIdentityMismatch {}
+
 /// Client for a single Suwayomi-Server instance.
 #[derive(Debug, Clone)]
 pub struct SuwayomiClient {
     config: SuwayomiServerConfig,
     base_url: String,
     prefer_rest: Arc<AtomicBool>,
+    graphql_seen: Arc<AtomicBool>,
+    no_latest: Arc<parking_lot::RwLock<Vec<String>>>,
 }
 
 enum GraphqlOutcome {
@@ -47,6 +66,8 @@ impl SuwayomiClient {
             config,
             base_url,
             prefer_rest: Arc::new(AtomicBool::new(false)),
+            graphql_seen: Arc::new(AtomicBool::new(false)),
+            no_latest: Default::default(),
         })
     }
 
@@ -83,9 +104,7 @@ impl SuwayomiClient {
                         }));
                     }
                 }
-                GraphqlOutcome::FallbackRest => {
-                    self.prefer_rest.store(true, Ordering::Relaxed);
-                }
+                GraphqlOutcome::FallbackRest => {}
             }
         }
 
@@ -112,7 +131,9 @@ impl SuwayomiClient {
 
         if !self.prefer_rest.load(Ordering::Relaxed) {
             let mut response = self.graphql_request(query, json!({}))?;
-            if matches!(response, GraphqlOutcome::FallbackRest) {
+            if matches!(response, GraphqlOutcome::FallbackRest)
+                && !self.prefer_rest.load(Ordering::Relaxed)
+            {
                 // Older servers may not expose the upstream URL. Keep their
                 // original GraphQL API before falling back to REST.
                 response = self.graphql_request(&query.replace(" baseUrl", ""), json!({}))?;
@@ -124,15 +145,11 @@ impl SuwayomiClient {
                         .and_then(|s| s.get("nodes").or(Some(s)))
                         .and_then(Value::as_array);
                     if let Some(nodes) = nodes {
-                        return Ok(nodes
-                            .iter()
-                            .filter_map(|node| self.parse_source_info(node))
-                            .collect());
+                        return self.source_inventory(nodes);
                     }
+                    return Err(SourceDiagnosis::broken("Suwayomi 没有返回来源清单").into());
                 }
-                GraphqlOutcome::FallbackRest => {
-                    self.prefer_rest.store(true, Ordering::Relaxed);
-                }
+                GraphqlOutcome::FallbackRest => {}
             }
         }
 
@@ -142,75 +159,89 @@ impl SuwayomiClient {
                 "Suwayomi /api/v1/source/list did not return a JSON array",
             ))
         })?;
-        Ok(arr
-            .iter()
-            .filter_map(|node| self.parse_source_info(node))
-            .collect())
+        self.source_inventory(arr)
     }
 
-    /// Standard Mihon/Suwayomi source listings.
-    pub fn get_listings(&self, _raw_source_id: &str) -> Result<Vec<UnifiedListing>> {
-        Ok(vec![
-            UnifiedListing {
-                id: "popular".into(),
-                name: "Popular".into(),
-            },
-            UnifiedListing {
+    fn source_inventory(&self, entries: &[Value]) -> Result<Vec<UnifiedSourceInfo>> {
+        let mut seen = std::collections::HashSet::new();
+        let mut unavailable = vec![];
+        let mut sources = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let source = self
+                .parse_source_info(entry)
+                .filter(|source| seen.insert(source.id.clone()))
+                .ok_or_else(|| SourceDiagnosis::broken("Suwayomi 来源清单缺少标识或含有重复项"))?;
+            if entry["supportsLatest"] == false {
+                unavailable.push(source.id.clone());
+            }
+            sources.push(source);
+        }
+        self.set_no_latest(unavailable);
+        Ok(sources)
+    }
+
+    pub(super) fn set_no_latest(&self, ids: Vec<String>) {
+        *self.no_latest.write() = ids;
+    }
+
+    pub(super) fn no_latest(&self) -> Vec<String> {
+        self.no_latest.read().clone()
+    }
+
+    pub fn get_listings(&self, raw_source_id: &str) -> Result<Vec<UnifiedListing>> {
+        let mut out = vec![UnifiedListing {
+            id: "popular".into(),
+            name: "热门".into(),
+        }];
+        let key = format!("mihon:{}:{}", self.config.id, raw_source_id);
+        if !self.no_latest.read().contains(&key) {
+            out.push(UnifiedListing {
                 id: "latest".into(),
-                name: "Latest".into(),
-            },
-        ])
+                name: "最新".into(),
+            });
+        }
+        Ok(out)
     }
 
     /// Fetches dynamic filter definitions for one Suwayomi source.
     pub fn get_filters(&self, raw_source_id: &str) -> Result<Vec<UnifiedFilterSpec>> {
-        let query = r#"query SourceFilters($id: LongString!) {
-            source(id: $id) {
-                id
-                filters {
-                    __typename
-                    ... on TextFilter { name default }
-                    ... on CheckBoxFilter { name default }
-                    ... on TriStateFilter { name default }
-                    ... on SelectFilter { name values default }
-                    ... on SortFilter { name values default { index ascending } }
-                }
-            }
-        }"#;
+        self.filter_sheet(raw_source_id)
+            .map(|(legacy, _, _)| legacy)
+    }
 
-        if !self.prefer_rest.load(Ordering::Relaxed) {
-            match self.graphql_request(query, json!({ "id": raw_source_id }))? {
-                GraphqlOutcome::Data(data) => {
-                    if let Some(arr) = data
-                        .get("source")
-                        .and_then(|s| s.get("filters"))
-                        .and_then(Value::as_array)
-                    {
-                        return Ok(parse_suwayomi_filters(arr));
-                    }
-                }
-                GraphqlOutcome::FallbackRest => {
-                    self.prefer_rest.store(true, Ordering::Relaxed);
-                }
-            }
+    pub(super) fn filter_sheet(
+        &self,
+        raw_source_id: &str,
+    ) -> Result<(Vec<UnifiedFilterSpec>, Option<Vec<Value>>, bool)> {
+        let controls = |items: &[Value]| {
+            (
+                parse_suwayomi_filters(items),
+                Some(super::controls::suwayomi_controls(items)),
+                false,
+            )
+        };
+        if !self.prefer_rest.load(Ordering::Relaxed)
+            && let GraphqlOutcome::Data(data) =
+                self.graphql_request(&filters::filter_query(), json!({ "id": raw_source_id }))?
+        {
+            let rows = data["source"]["filters"]
+                .as_array()
+                .ok_or_else(|| SourceDiagnosis::broken("来源没有返回有效的筛选列表"))?;
+            return Ok(controls(rows));
         }
-
         let encoded = utf8_percent_encode(raw_source_id, NON_ALPHANUMERIC);
         let path = format!("/api/v1/source/{encoded}/filters");
         match self.rest_get_json(&path) {
-            Ok(Value::Array(arr)) => Ok(parse_suwayomi_filters(&arr)),
-            Ok(_) => Ok(Vec::new()),
-            Err(err) => {
-                // Some Suwayomi versions return 404 when a source exposes no filters.
+            Ok(Value::Array(items)) => Ok(controls(&items)),
+            Ok(_) => Err(SourceDiagnosis::broken("旧版服务的筛选列表格式错误").into()),
+            Err(err)
                 if err
                     .downcast_ref::<SourceDiagnosis>()
-                    .is_some_and(|d| d.kind == "not_found")
-                {
-                    Ok(Vec::new())
-                } else {
-                    Err(err)
-                }
+                    .is_some_and(|d| d.kind == "not_found") =>
+            {
+                Ok(controls(&[]))
             }
+            Err(err) => Err(err),
         }
     }
 
@@ -226,7 +257,11 @@ impl SuwayomiClient {
     ) -> Result<UnifiedMangaPage> {
         let page = page.max(1);
         let trimmed_query = query_text.map(str::trim).filter(|q| !q.is_empty());
-        let mode = if trimmed_query.is_some() {
+        let choices = filters.as_array().filter(|items| !items.is_empty());
+        if filters.as_object().is_some_and(|m| !m.is_empty()) {
+            return Err(SourceDiagnosis::broken("筛选格式不正确，请刷新书源后重试").into());
+        }
+        let mode = if trimmed_query.is_some() || choices.is_some() {
             "SEARCH"
         } else if listing_id.is_some_and(|l| l.eq_ignore_ascii_case("latest")) {
             "LATEST"
@@ -267,17 +302,42 @@ impl SuwayomiClient {
         if !self.prefer_rest.load(Ordering::Relaxed) {
             match self.graphql_request(gql, json!({ "input": Value::Object(input) }))? {
                 GraphqlOutcome::Data(data) => {
-                    if let Some(payload) = data.get("fetchSourceManga") {
-                        return Ok(self.parse_manga_page(full_source_id, payload));
+                    let payload = &data["fetchSourceManga"];
+                    if !payload["mangas"].is_array() && !payload["mangaList"].is_array() {
+                        return Err(SourceDiagnosis::broken("服务未返回有效的检索结果").into());
                     }
+                    return self.parse_manga_page(full_source_id, payload);
                 }
-                GraphqlOutcome::FallbackRest => {
-                    self.prefer_rest.store(true, Ordering::Relaxed);
-                }
+                GraphqlOutcome::FallbackRest => {}
             }
         }
 
         let encoded_src = utf8_percent_encode(raw_source_id, NON_ALPHANUMERIC);
+        if let Some(changes) = choices {
+            let path = format!("/api/v1/source/{encoded_src}/quick-search?pageNum={page}");
+            let changes = changes
+                .iter()
+                .map(filters::rest_change)
+                .collect::<Result<Vec<_>>>()?;
+            let body = serde_json::to_vec(
+                &json!({"searchTerm": trimmed_query.unwrap_or_default(), "filter":changes}),
+            )?;
+            let url = format!("{}{}", self.base_url, path);
+            let resp = self.send_request(
+                "POST",
+                &url,
+                vec![("Content-Type".into(), "application/json".into())],
+                Some(body),
+                true,
+                DEFAULT_TIMEOUT_MS,
+            )?;
+            check_http_response(&url, &resp)?;
+            let payload: Value = serde_json::from_slice(&resp.body)?;
+            if !payload["mangaList"].is_array() && !payload["mangas"].is_array() {
+                return Err(SourceDiagnosis::broken("旧版服务未返回筛选结果").into());
+            }
+            return self.parse_manga_page(full_source_id, &payload);
+        }
         let path = match mode {
             "SEARCH" => {
                 let q = utf8_percent_encode(trimmed_query.unwrap_or_default(), NON_ALPHANUMERIC);
@@ -287,15 +347,11 @@ impl SuwayomiClient {
             _ => format!("/api/v1/source/{encoded_src}/popular/{page}"),
         };
         let val = self.rest_get_json(&path)?;
-        Ok(self.parse_manga_page(full_source_id, &val))
+        self.parse_manga_page(full_source_id, &val)
     }
 
     /// Fetches full manga metadata for a Suwayomi manga ID.
-    pub fn get_manga_details(
-        &self,
-        full_source_id: &str,
-        manga_key: &str,
-    ) -> Result<UnifiedManga> {
+    pub fn get_manga_details(&self, full_source_id: &str, manga_key: &str) -> Result<UnifiedManga> {
         let gql = r#"mutation FetchManga($input: FetchMangaInput!) {
             fetchManga(input: $input) {
                 manga {
@@ -322,19 +378,28 @@ impl SuwayomiClient {
                         .or_else(|| data.get("manga"))
                         .filter(|v| v.is_object())
                     {
-                        return Ok(self.parse_manga(full_source_id, manga_obj));
+                        return self.checked_details(full_source_id, manga_key, manga_obj);
                     }
                 }
-                GraphqlOutcome::FallbackRest => {
-                    self.prefer_rest.store(true, Ordering::Relaxed);
-                }
+                GraphqlOutcome::FallbackRest => {}
             }
         }
 
         let encoded = utf8_percent_encode(manga_key, NON_ALPHANUMERIC);
         let path = format!("/api/v1/manga/{encoded}/?onlineFetch=true");
         let val = self.rest_get_json(&path)?;
-        Ok(self.parse_manga(full_source_id, &val))
+        self.checked_details(full_source_id, manga_key, &val)
+    }
+
+    fn checked_details(&self, source: &str, key: &str, item: &Value) -> Result<UnifiedManga> {
+        let manga = self.parse_manga(source, item);
+        let foreign = item.get("sourceId").and_then(value_to_string).is_some_and(|id| {
+            source != format!("mihon:{}:{id}", self.server_id())
+        });
+        if key.trim().is_empty() || manga.key != key || foreign {
+            return Err(MangaIdentityMismatch.into());
+        }
+        Ok(manga)
     }
 
     /// Fetches chapter list for a Suwayomi manga ID.
@@ -343,7 +408,6 @@ impl SuwayomiClient {
             fetchChapters(input: $input) {
                 chapters {
                     id
-                    index
                     name
                     chapterNumber
                     uploadDate
@@ -363,19 +427,18 @@ impl SuwayomiClient {
                         .or_else(|| data.get("chapters").and_then(|c| c.get("nodes")))
                         .and_then(Value::as_array)
                     {
-                        return Ok(arr
-                            .iter()
-                            .map(|c| self.parse_chapter(c, true))
-                            .collect());
+                        return self.chapter_inventory(manga_key, arr, true);
                     }
+                    return Err(SourceDiagnosis::broken("Suwayomi 未返回章节列表").into());
                 }
-                GraphqlOutcome::FallbackRest => {
-                    self.prefer_rest.store(true, Ordering::Relaxed);
-                }
+                GraphqlOutcome::FallbackRest => {}
             }
         }
 
         let encoded = utf8_percent_encode(manga_key, NON_ALPHANUMERIC);
+        if !self.prefer_rest.load(Ordering::Relaxed) {
+            return Err(SourceDiagnosis::broken("服务不支持按章节标识读取目录").into());
+        }
         let path = format!("/api/v1/manga/{encoded}/chapters?onlineFetch=true");
         let val = self.rest_get_json(&path)?;
         let arr = val.as_array().ok_or_else(|| {
@@ -383,48 +446,107 @@ impl SuwayomiClient {
                 "Suwayomi chapters endpoint did not return a JSON array",
             ))
         })?;
-        Ok(arr.iter().map(|c| self.parse_chapter(c, false)).collect())
+        self.chapter_inventory(manga_key, arr, false)
+    }
+
+    fn chapter_inventory(
+        &self,
+        manga_key: &str,
+        entries: &[Value],
+        graphql: bool,
+    ) -> Result<Vec<UnifiedChapter>> {
+        let mut seen = std::collections::HashSet::new();
+        entries
+            .iter()
+            .map(|entry| {
+                if entry.get("mangaId").and_then(value_to_string).is_some_and(|id| id != manga_key) {
+                    return Err(SourceDiagnosis::broken("章节不属于所选作品").into());
+                }
+                let chapter = self.parse_chapter(entry, graphql);
+                if chapter.key.trim().is_empty()
+                    || (graphql && entry.get("id").and_then(value_to_string).is_none())
+                    || !seen.insert(chapter.key.clone())
+                {
+                    return Err(SourceDiagnosis::broken("Suwayomi 章节缺少标识或含有重复项").into());
+                }
+                Ok(chapter)
+            })
+            .collect()
     }
 
     /// Fetches page image URLs for one chapter.
     pub fn get_pages(&self, manga_key: &str, chapter_key: &str) -> Result<Vec<UnifiedPage>> {
         let gql = r#"mutation FetchChapterPages($input: FetchChapterPagesInput!) {
             fetchChapterPages(input: $input) {
+                chapter { id mangaId pageCount }
                 pages
             }
         }"#;
         let chap_id_val = parse_id_value(chapter_key);
 
         if !self.prefer_rest.load(Ordering::Relaxed) {
-            match self.graphql_request(gql, json!({ "input": { "chapterId": chap_id_val } }))? {
+            let input = json!({ "input": { "chapterId": chap_id_val } });
+            let mut reply = self.graphql_request(gql, input.clone())?;
+            let compatibility = matches!(reply, GraphqlOutcome::FallbackRest)
+                && !self.prefer_rest.load(Ordering::Relaxed);
+            if compatibility {
+                reply = self
+                    .graphql_request(&gql.replace("chapter { id mangaId pageCount }", ""), input)?;
+            }
+            match reply {
                 GraphqlOutcome::Data(data) => {
-                    if let Some(arr) = data
-                        .get("fetchChapterPages")
-                        .and_then(|v| v.get("pages"))
-                        .and_then(Value::as_array)
-                    {
-                        return Ok(self.pages_from_urls(arr));
+                    let result = &data["fetchChapterPages"];
+                    if !compatibility && !result["chapter"].is_object() {
+                        return Err(SourceDiagnosis::broken("服务未确认页表所属章节").into());
                     }
+                    if let Some(ch) = result.get("chapter") {
+                        let id = ch.get("id").and_then(value_to_string);
+                        let manga = ch.get("mangaId").and_then(value_to_string);
+                        if id.as_deref() != Some(chapter_key)
+                            || manga.as_deref() != Some(manga_key)
+                            || ch["pageCount"].as_u64()
+                                != result["pages"].as_array().map(|a| a.len() as u64)
+                        {
+                            return Err(
+                                SourceDiagnosis::broken("返回的章节与作品或页数不符").into()
+                            );
+                        }
+                    }
+                    let arr = result["pages"]
+                        .as_array()
+                        .ok_or_else(|| SourceDiagnosis::broken("服务未返回有效的页表"))?;
+                    return pages::validate(self.pages_from_urls(arr)?, manga_key, None);
                 }
-                GraphqlOutcome::FallbackRest => {
-                    self.prefer_rest.store(true, Ordering::Relaxed);
-                }
+                GraphqlOutcome::FallbackRest => {}
             }
         }
 
+        // A GraphQL id is not a REST chapter index. Refuse a partial protocol
+        // switch instead of requesting a different chapter by coincidence.
+        if !self.prefer_rest.load(Ordering::Relaxed) {
+            return Err(
+                SourceDiagnosis::broken("该服务不支持按章节标识取页，请刷新来源目录").into(),
+            );
+        }
         let enc_manga = utf8_percent_encode(manga_key, NON_ALPHANUMERIC);
         let enc_chap = utf8_percent_encode(chapter_key, NON_ALPHANUMERIC);
         let path = format!("/api/v1/manga/{enc_manga}/chapter/{enc_chap}");
         let val = self.rest_get_json(&path)?;
 
         if let Some(arr) = val.get("pages").and_then(Value::as_array) {
-            return Ok(self.pages_from_urls(arr));
+            if val["pageCount"]
+                .as_u64()
+                .is_some_and(|n| n != arr.len() as u64)
+            {
+                return Err(SourceDiagnosis::broken("旧版服务的页数与页表不一致").into());
+            }
+            return pages::validate(self.pages_from_urls(arr)?, manga_key, Some(chapter_key));
         }
 
-        let page_count = val
-            .get("pageCount")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as usize;
+        let page_count = val.get("pageCount").and_then(Value::as_u64).unwrap_or(0) as usize;
+        if !(1..=100_000).contains(&page_count) {
+            return Err(SourceDiagnosis::broken("无效的章节页数").into());
+        }
         let mut pages = Vec::with_capacity(page_count);
         for idx in 0..page_count {
             let page_url = format!(
@@ -474,9 +596,7 @@ impl SuwayomiClient {
                             .collect());
                     }
                 }
-                GraphqlOutcome::FallbackRest => {
-                    self.prefer_rest.store(true, Ordering::Relaxed);
-                }
+                GraphqlOutcome::FallbackRest => {}
             }
         }
 
@@ -501,6 +621,10 @@ impl SuwayomiClient {
             )));
         }
 
+        // Resolve protocol using a read, never by trying a second write.
+        if !self.prefer_rest.load(Ordering::Relaxed) && !self.graphql_seen.load(Ordering::Relaxed) {
+            self.list_extensions()?;
+        }
         let gql = r#"mutation UpdateExtension($input: UpdateExtensionInput!) {
             updateExtension(input: $input) {
                 extension { pkgName isInstalled }
@@ -513,14 +637,27 @@ impl SuwayomiClient {
         };
 
         if !self.prefer_rest.load(Ordering::Relaxed) {
-            match self.graphql_request(gql, json!({ "input": { "id": pkg_name, "patch": patch } }))? {
+            match self.graphql_exchange(
+                gql,
+                json!({ "input": { "id": pkg_name, "patch": patch } }),
+                true,
+            )? {
                 GraphqlOutcome::Data(data) => {
-                    if data.get("updateExtension").is_some() {
-                        return Ok(());
+                    let extension = &data["updateExtension"]["extension"];
+                    if extension["pkgName"].as_str() != Some(pkg_name)
+                        || extension["isInstalled"].as_bool() != Some(!uninstall)
+                    {
+                        return Err(SourceDiagnosis::broken(
+                            "Suwayomi 没有确认扩展状态，请刷新列表",
+                        )
+                        .into());
                     }
+                    return Ok(());
                 }
                 GraphqlOutcome::FallbackRest => {
-                    self.prefer_rest.store(true, Ordering::Relaxed);
+                    return Err(
+                        SourceDiagnosis::broken("扩展请求未确认，请刷新扩展列表核对").into(),
+                    );
                 }
             }
         }
@@ -529,8 +666,17 @@ impl SuwayomiClient {
         let action = if uninstall { "uninstall" } else { "install" };
         let path = format!("/api/v1/extension/{action}/{enc_pkg}");
         let url = format!("{}{}", self.base_url, path);
-        let resp = self.send_request("GET", &url, Vec::new(), None, true)?;
+        let resp = self.send_mutation("GET", &url, Vec::new(), None)?;
         check_http_response(&url, &resp)?;
+        // A generic 200/HTML response does not confirm the remote operation.
+        let confirmed = self.list_extensions().ok().is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|ext| ext.pkg_name == pkg_name && ext.is_installed != uninstall)
+        });
+        if !confirmed {
+            return Err(SourceDiagnosis::broken("扩展状态未确认，请刷新扩展列表核对").into());
+        }
         Ok(())
     }
 
@@ -540,6 +686,15 @@ impl SuwayomiClient {
         &self,
         url: &str,
         extra_headers: &BTreeMap<String, String>,
+    ) -> Result<(Vec<u8>, String)> {
+        self.fetch_image_for(url, extra_headers, false)
+    }
+
+    pub(super) fn fetch_image_for(
+        &self,
+        url: &str,
+        extra_headers: &BTreeMap<String, String>,
+        page_image: bool,
     ) -> Result<(Vec<u8>, String)> {
         let resolved = self.resolve_url(url).ok_or_else(|| {
             anyhow::Error::new(SourceDiagnosis::broken(format!(
@@ -551,7 +706,23 @@ impl SuwayomiClient {
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        let resp = self.send_request("GET", &resolved, headers, None, attach_auth)?;
+        let timeout_ms = if page_image {
+            pages::image_timeout_ms(&self.base_url, &resolved)
+        } else {
+            DEFAULT_TIMEOUT_MS
+        };
+        let resp = self.send_request("GET", &resolved, headers, None, attach_auth, timeout_ms)?;
+        if timeout_ms > DEFAULT_TIMEOUT_MS
+            && let Some(error) = resp.error.as_deref()
+            && error.contains("timed out")
+        {
+            let message = if error.starts_with("connection timed out") {
+                "连接图片服务器超时"
+            } else {
+                "图片服务器响应超时"
+            };
+            return Err(SourceDiagnosis::network(message).into());
+        }
         check_http_response(&resolved, &resp)?;
         let content_type = resp
             .header("content-type")
@@ -562,6 +733,15 @@ impl SuwayomiClient {
     }
 
     fn graphql_request(&self, query: &str, variables: Value) -> Result<GraphqlOutcome> {
+        self.graphql_exchange(query, variables, false)
+    }
+
+    fn graphql_exchange(
+        &self,
+        query: &str,
+        variables: Value,
+        mutation: bool,
+    ) -> Result<GraphqlOutcome> {
         let url = format!("{}/api/graphql", self.base_url);
         let payload = serde_json::to_vec(&json!({
             "query": query,
@@ -573,7 +753,11 @@ impl SuwayomiClient {
             ("Content-Type".into(), "application/json".into()),
             ("Accept".into(), "application/json".into()),
         ];
-        let resp = self.send_request("POST", &url, headers, Some(payload), true)?;
+        let resp = if mutation {
+            self.send_mutation("POST", &url, headers, Some(payload))?
+        } else {
+            self.send_request("POST", &url, headers, Some(payload), true, DEFAULT_TIMEOUT_MS)?
+        };
 
         if let Some(err) = resp.error.as_deref() {
             return Err(anyhow::Error::new(SourceDiagnosis::network(err)));
@@ -584,33 +768,36 @@ impl SuwayomiClient {
         if super::models::is_cloudflare_response(resp.status_code, &resp.headers, &resp.body)
             || matches!(resp.status_code, 401 | 403 | 429)
         {
-            if let Some(diag) = SourceDiagnosis::from_http_status(
-                resp.status_code,
-                &url,
-                &resp.headers,
-                &resp.body,
-            ) {
+            if let Some(diag) =
+                SourceDiagnosis::from_http_status(resp.status_code, &url, &resp.headers, &resp.body)
+            {
                 return Err(anyhow::Error::new(diag));
             }
         }
 
-        if matches!(resp.status_code, 400 | 404 | 405 | 501) {
+        if matches!(resp.status_code, 404 | 405 | 501) {
+            if mutation || self.graphql_seen.load(Ordering::Relaxed) {
+                return Err(
+                    SourceDiagnosis::network("Suwayomi GraphQL 暂不可用，请稍后重试").into(),
+                );
+            }
+            // Only a missing endpoint is evidence about the entire server.
+            self.prefer_rest.store(true, Ordering::Relaxed);
             return Ok(GraphqlOutcome::FallbackRest);
         }
 
-        if !(200..=299).contains(&resp.status_code) {
-            if let Some(diag) = SourceDiagnosis::from_http_status(
-                resp.status_code,
-                &url,
-                &resp.headers,
-                &resp.body,
-            ) {
+        if resp.status_code != 400 && !(200..=299).contains(&resp.status_code) {
+            if let Some(diag) =
+                SourceDiagnosis::from_http_status(resp.status_code, &url, &resp.headers, &resp.body)
+            {
                 return Err(anyhow::Error::new(diag));
             }
         }
 
         let Ok(parsed) = serde_json::from_slice::<Value>(&resp.body) else {
-            return Ok(GraphqlOutcome::FallbackRest);
+            return Err(
+                SourceDiagnosis::broken("Suwayomi 没有确认请求结果，请刷新列表核对").into(),
+            );
         };
 
         if let Some(errors) = parsed.get("errors").and_then(Value::as_array)
@@ -625,38 +812,94 @@ impl SuwayomiClient {
             if lower.contains("unauthorized")
                 || lower.contains("forbidden")
                 || lower.contains("authentication")
+                || errors.iter().any(|e| {
+                    matches!(
+                        e["extensions"]["code"].as_str(),
+                        Some("UNAUTHENTICATED" | "FORBIDDEN")
+                    )
+                })
             {
-                return Err(anyhow::Error::new(SourceDiagnosis::auth(
-                    if combined.is_empty() {
-                        "Suwayomi GraphQL authentication failed".to_string()
-                    } else {
-                        combined
-                    },
+                return Err(SourceDiagnosis::auth(
+                    "请检查 Suwayomi 登录信息",
                     Some(self.base_url.clone()),
-                )));
+                )
+                .into());
             }
-            // If GraphQL returned no usable data alongside errors, allow REST fallback.
-            if parsed.get("data").is_none_or(Value::is_null) {
+            // A resolver failure must not be retried as another REST operation.
+            // In particular never treat a partial mutation as success.
+            if !mutation
+                && parsed.get("data").is_none_or(Value::is_null)
+                && errors.iter().all(|error| {
+                    if error.get("path").is_some()
+                        || error["extensions"]["classification"]
+                            .as_str()
+                            .is_some_and(|v| v != "ValidationError")
+                        || error["extensions"]["code"]
+                            .as_str()
+                            .is_some_and(|v| v != "GRAPHQL_VALIDATION_FAILED")
+                    {
+                        return false;
+                    }
+                    let reason = error["message"].as_str().unwrap_or("").to_ascii_lowercase();
+                    matches!(
+                        error["extensions"]["code"].as_str(),
+                        Some("GRAPHQL_VALIDATION_FAILED")
+                    ) || error["extensions"]["classification"] == "ValidationError"
+                        || [
+                            "cannot query field",
+                            "validation error",
+                            "unknown type",
+                            "unknown argument",
+                            "field undefined",
+                        ]
+                        .iter()
+                        .any(|marker| reason.contains(marker))
+                })
+            {
                 return Ok(GraphqlOutcome::FallbackRest);
             }
+            return Err(SourceDiagnosis::broken("Suwayomi 无法完成请求，原有数据未被替换").into());
         }
 
         match parsed.get("data") {
-            Some(data) if !data.is_null() => Ok(GraphqlOutcome::Data(data.clone())),
-            _ => Ok(GraphqlOutcome::FallbackRest),
+            Some(data) if data.is_object() && resp.status_code != 400 => {
+                self.graphql_seen.store(true, Ordering::Relaxed);
+                self.prefer_rest.store(false, Ordering::Relaxed);
+                Ok(GraphqlOutcome::Data(data.clone()))
+            }
+            _ => Err(SourceDiagnosis::broken("Suwayomi 返回了无效的数据结构").into()),
         }
     }
 
     fn rest_get_json(&self, path: &str) -> Result<Value> {
         let url = format!("{}{}", self.base_url, path);
         let headers = vec![("Accept".into(), "application/json".into())];
-        let resp = self.send_request("GET", &url, headers, None, true)?;
+        let resp = self.send_request("GET", &url, headers, None, true, DEFAULT_TIMEOUT_MS)?;
         check_http_response(&url, &resp)?;
         serde_json::from_slice(&resp.body).map_err(|e| {
             anyhow::Error::new(SourceDiagnosis::broken(format!(
                 "invalid JSON from Suwayomi {path}: {e}"
             )))
         })
+    }
+
+    fn send_mutation(
+        &self,
+        method: &str,
+        url: &str,
+        mut headers: Vec<(String, String)>,
+        body: Option<Vec<u8>>,
+    ) -> Result<NetResponseData> {
+        if let Some(auth) = self.build_auth_header()? {
+            headers.push(("Authorization".into(), auth));
+        }
+        Ok(shared_http()?.send_mutation(NetRequestData {
+            method: method.to_string(),
+            url: url.to_string(),
+            headers,
+            body,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+        }))
     }
 
     fn send_request(
@@ -666,20 +909,31 @@ impl SuwayomiClient {
         mut headers: Vec<(String, String)>,
         body: Option<Vec<u8>>,
         attach_auth: bool,
+        timeout_ms: u64,
     ) -> Result<NetResponseData> {
-        if attach_auth && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")) {
+        if attach_auth
+            && !headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+        {
             if let Some(auth_val) = self.build_auth_header()? {
                 headers.push(("Authorization".into(), auth_val));
             }
         }
         let http = shared_http()?;
-        Ok(http.send(NetRequestData {
+        let request = NetRequestData {
             method: method.to_string(),
             url: url.to_string(),
             headers,
             body,
-            timeout_ms: DEFAULT_TIMEOUT_MS,
-        }))
+            timeout_ms,
+        };
+        if timeout_ms > DEFAULT_TIMEOUT_MS {
+            return Ok(http.send_page_image(request, |target| {
+                pages::image_timeout_ms(&self.base_url, target)
+            }));
+        }
+        Ok(http.send(request))
     }
 
     fn build_auth_header(&self) -> Result<Option<String>> {
@@ -741,7 +995,7 @@ impl SuwayomiClient {
 
     fn parse_source_info(&self, node: &Value) -> Option<UnifiedSourceInfo> {
         let raw_id = value_to_string(node.get("id")?)?;
-        if raw_id.is_empty() {
+        if raw_id.trim().is_empty() || raw_id.trim() != raw_id {
             return None;
         }
         let name = node
@@ -765,7 +1019,9 @@ impl SuwayomiClient {
             .or_else(|| node.get("base_url"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty() && s.trim_end_matches('/') != self.base_url.trim_end_matches('/'))
+            .filter(|s| {
+                !s.is_empty() && s.trim_end_matches('/') != self.base_url.trim_end_matches('/')
+            })
             .map(str::to_string);
 
         Some(UnifiedSourceInfo {
@@ -786,7 +1042,7 @@ impl SuwayomiClient {
         })
     }
 
-    fn parse_manga_page(&self, full_source_id: &str, payload: &Value) -> UnifiedMangaPage {
+    fn parse_manga_page(&self, full_source_id: &str, payload: &Value) -> Result<UnifiedMangaPage> {
         let has_next_page = payload
             .get("hasNextPage")
             .or_else(|| payload.get("has_next_page"))
@@ -797,18 +1053,19 @@ impl SuwayomiClient {
             .or_else(|| payload.get("mangaList"))
             .or_else(|| payload.get("entries"))
             .and_then(Value::as_array);
-        let entries = list
-            .map(|items| {
-                items
-                    .iter()
-                    .map(|m| self.parse_manga(full_source_id, m))
-                    .collect()
-            })
-            .unwrap_or_default();
-        UnifiedMangaPage {
+        let list = list.ok_or_else(|| SourceDiagnosis::broken("未能读取作品列表"))?;
+        let mut entries = Vec::with_capacity(list.len());
+        for item in list {
+            let manga = self.parse_manga(full_source_id, item);
+            if manga.key.trim().is_empty() {
+                return Err(SourceDiagnosis::broken("来源返回的作品缺少标识，请重试").into());
+            }
+            entries.push(manga);
+        }
+        Ok(UnifiedMangaPage {
             entries,
             has_next_page,
-        }
+        })
     }
 
     fn parse_manga(&self, full_source_id: &str, item: &Value) -> UnifiedManga {
@@ -925,14 +1182,19 @@ impl SuwayomiClient {
         }
     }
 
-    fn pages_from_urls(&self, arr: &[Value]) -> Vec<UnifiedPage> {
+    fn pages_from_urls(&self, arr: &[Value]) -> Result<Vec<UnifiedPage>> {
+        if arr.is_empty() {
+            return Err(SourceDiagnosis::broken("服务返回了空页表").into());
+        }
         arr.iter()
             .enumerate()
-            .filter_map(|(idx, val)| {
-                let raw = val.as_str()?;
-                let resolved = self.resolve_url(raw)?;
-                Some(UnifiedPage {
-                    index: idx,
+            .map(|(index, val)| {
+                let resolved = val
+                    .as_str()
+                    .and_then(|s| self.resolve_url(s))
+                    .ok_or_else(|| SourceDiagnosis::broken("章节中存在缺失的图片地址"))?;
+                Ok(UnifiedPage {
+                    index,
                     url: Some(resolved),
                     base64_data: None,
                     headers: BTreeMap::new(),
@@ -961,10 +1223,7 @@ impl SuwayomiClient {
             .and_then(Value::as_str)
             .unwrap_or("0")
             .to_string();
-        let version_code = item
-            .get("versionCode")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
+        let version_code = item.get("versionCode").and_then(Value::as_i64).unwrap_or(0);
         let icon_url = item
             .get("iconUrl")
             .and_then(Value::as_str)
@@ -983,10 +1242,7 @@ impl SuwayomiClient {
             .or_else(|| item.get("obsolete"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let is_nsfw = item
-            .get("isNsfw")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let is_nsfw = item.get("isNsfw").and_then(Value::as_bool).unwrap_or(false);
 
         Some(SuwayomiExtensionInfo {
             pkg_name,
@@ -1107,7 +1363,20 @@ fn parse_suwayomi_filters(arr: &[Value]) -> Vec<UnifiedFilterSpec> {
             .or_else(|| item.get("type"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        let inner = item.get("filter").unwrap_or(item);
+        let mut legacy = item.get("filter").unwrap_or(item).clone();
+        for key in [
+            "textDefault",
+            "checkDefault",
+            "triDefault",
+            "sortDefault",
+            "selectDefault",
+        ] {
+            if let Some(value) = legacy.get(key).cloned() {
+                legacy["default"] = value;
+                break;
+            }
+        }
+        let inner = &legacy;
         let name = inner
             .get("name")
             .and_then(Value::as_str)

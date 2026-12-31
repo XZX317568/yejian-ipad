@@ -5,6 +5,7 @@
 //! extensions (`YejianVenera` / `Mangayomi` / `PaperbackSuwatte`) behind
 //! [`UnifiedSourceHub`].
 
+mod controls;
 pub mod hub;
 pub mod js_source;
 pub mod migration;

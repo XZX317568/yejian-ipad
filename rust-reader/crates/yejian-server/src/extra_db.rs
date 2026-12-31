@@ -321,6 +321,7 @@ impl ExtraDb {
         .context("initialize yejian_v6.sqlite3 schema")?;
 
         crate::online_shelf::init_online_works_schema(&conn)?;
+        crate::editions::init(&conn)?;
 
         // Any download that was mid-flight when the process previously exited returns to queued.
         let _ = conn.execute(
@@ -746,7 +747,13 @@ impl ExtraDb {
     // -------------------------------------------------------------------------
 
     pub fn get_followed_work(&self, work_key: &str) -> Result<Option<FollowedWorkRecord>> {
-        let conn = self.lock()?;
+        Self::read_followed_conn(&*self.lock()?, work_key)
+    }
+
+    pub(crate) fn read_followed_conn(
+        conn: &Connection,
+        work_key: &str,
+    ) -> Result<Option<FollowedWorkRecord>> {
         conn.query_row(
             "SELECT work_key, source_id, manga_key, title, cover_url, unread_count,
                     latest_chapter, latest_chapter_key, known_chapters_json,
@@ -822,7 +829,10 @@ impl ExtraDb {
     }
 
     pub fn upsert_followed_work(&self, work: &FollowedWorkRecord) -> Result<()> {
-        let conn = self.lock()?;
+        Self::write_followed_conn(&*self.lock()?, work)
+    }
+
+    pub(crate) fn write_followed_conn(conn: &Connection, work: &FollowedWorkRecord) -> Result<()> {
         let known_json = serde_json::to_string(&work.known_chapter_keys)?;
         conn.execute(
             "INSERT INTO followed_works(

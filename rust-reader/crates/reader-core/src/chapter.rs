@@ -1,9 +1,9 @@
 //! Explicit source/chapter identity for imported books.
 //!
 //! A book is matched to a manga chapter by the ids recorded here, never by its
-//! title. One book carries at most one link, and one chapter of one manga on
-//! one source can point at only one book, so two downloaded copies of the same
-//! chapter are refused instead of silently overwriting each other.
+//! title. Each book has at most one primary link and may carry additional
+//! downloaded chapter identities for identical media. Each identity belongs
+//! to only one book across both tables.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -41,6 +41,20 @@ pub struct ChapterLink {
     pub metadata: ChapterMetadata,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkWrite {
+    ReplacePrimary,
+    Download,
+    RestorePrimary,
+    RestoreAlias,
+}
+
+pub(crate) enum LinkSet {
+    Primary,
+    Aliases,
+    All,
+}
+
 impl Library {
     /// Links one visible book to one source chapter.
     ///
@@ -53,70 +67,122 @@ impl Library {
     /// Non-finite chapter or volume numbers are stored as "no number" so they
     /// cannot break ordering.
     pub fn link_chapter(&self, book_id: &str, metadata: &ChapterMetadata) -> Result<()> {
-        let metadata = sanitized_metadata(metadata)?;
-        let mut connection = self.lock_db()?;
-        db::require_book(&connection, &self.root, book_id, false)?;
+        self.write_chapter(book_id, metadata, LinkWrite::ReplacePrimary)
+    }
 
-        let transaction = connection
+    /// Bind a completed download without displacing another chapter that
+    /// shares the same archive. Replaying a queue entry is a no-op.
+    pub fn link_downloaded_chapter(&self, book_id: &str, metadata: &ChapterMetadata) -> Result<()> {
+        self.write_chapter(book_id, metadata, LinkWrite::Download)
+    }
+
+    pub(crate) fn restore_chapter_link(&self, link: &ChapterLink, alias: bool) -> Result<()> {
+        let mode = if alias {
+            LinkWrite::RestoreAlias
+        } else {
+            LinkWrite::RestorePrimary
+        };
+        self.write_chapter(&link.book_id, &link.metadata, mode)
+    }
+
+    fn write_chapter(
+        &self,
+        book_id: &str,
+        metadata: &ChapterMetadata,
+        mode: LinkWrite,
+    ) -> Result<()> {
+        let m = sanitized_metadata(metadata)?;
+        let mut connection = self.lock_db()?;
+        // Serialize the ownership check and write even across separate Library
+        // instances. Hidden books retain their identities until purged.
+        let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .context("start chapter link")?;
-        let existing: Option<String> = transaction
+        db::require_book(&tx, &self.root, book_id, false)?;
+        let identity = [
+            m.source_id.as_str(),
+            m.manga_id.as_str(),
+            m.chapter_id.as_str(),
+        ];
+        let owner: Option<String> = tx.query_row(
+            "SELECT book_id FROM chapter_links WHERE source_id=?1 AND manga_id=?2 AND chapter_id=?3
+             UNION ALL
+             SELECT book_id FROM chapter_aliases WHERE source_id=?1 AND manga_id=?2 AND chapter_id=?3",
+            identity, |row| row.get(0),
+        ).optional().context("look up chapter owner")?;
+        if let Some(other) = owner.as_deref().filter(|id| *id != book_id) {
+            bail!("chapter is already linked to book {other}; refusing to overwrite it");
+        }
+
+        let primary_matches: Option<bool> = tx
             .query_row(
-                "SELECT book_id FROM chapter_links
-                 WHERE source_id = ?1 AND manga_id = ?2 AND chapter_id = ?3",
-                params![
-                    &metadata.source_id,
-                    &metadata.manga_id,
-                    &metadata.chapter_id
-                ],
+                "SELECT source_id=?2 AND manga_id=?3 AND chapter_id=?4
+             FROM chapter_links WHERE book_id=?1",
+                params![book_id, &m.source_id, &m.manga_id, &m.chapter_id],
                 |row| row.get(0),
             )
             .optional()
-            .context("look up chapter link")?;
-        if let Some(existing) = existing {
-            if existing != book_id {
-                bail!(
-                    "chapter {}/{}/{} is already linked to book {existing}; refusing to overwrite it",
-                    metadata.source_id,
-                    metadata.manga_id,
-                    metadata.chapter_id
-                );
+            .context("look up primary chapter")?;
+        if mode == LinkWrite::RestorePrimary && primary_matches == Some(false) {
+            bail!("the book is already linked to another chapter; kept the local link");
+        }
+        // An exported alias may lack its primary when that identity was
+        // filtered out for privacy. Restore the alias in its original role.
+        let alias = mode == LinkWrite::RestoreAlias
+            || (mode == LinkWrite::Download && primary_matches.is_some());
+        if owner.is_some() {
+            if alias || (primary_matches == Some(true) && mode != LinkWrite::ReplacePrimary) {
+                return Ok(());
+            }
+            if primary_matches != Some(true) {
+                // Promote our own alias atomically, without listing it twice.
+                tx.execute(
+                    "DELETE FROM chapter_aliases
+                     WHERE source_id=?1 AND manga_id=?2 AND chapter_id=?3 AND book_id=?4",
+                    params![&m.source_id, &m.manga_id, &m.chapter_id, book_id],
+                )
+                .context("promote chapter alias")?;
             }
         }
-
-        transaction
-            .execute(
-                "INSERT INTO chapter_links(
-                     book_id, source_id, manga_id, manga_title, chapter_id, chapter_title,
-                     chapter_number, volume_number, linked_at
-                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                 ON CONFLICT(book_id) DO UPDATE SET
-                     source_id = excluded.source_id,
-                     manga_id = excluded.manga_id,
-                     manga_title = excluded.manga_title,
-                     chapter_id = excluded.chapter_id,
-                     chapter_title = excluded.chapter_title,
-                     chapter_number = excluded.chapter_number,
-                     volume_number = excluded.volume_number,
-                     linked_at = excluded.linked_at",
-                params![
-                    book_id,
-                    &metadata.source_id,
-                    &metadata.manga_id,
-                    &metadata.manga_title,
-                    &metadata.chapter_id,
-                    &metadata.chapter_title,
-                    metadata.chapter_number,
-                    metadata.volume_number,
-                    now_millis(),
-                ],
-            )
-            .context("store chapter link")?;
-        transaction.commit().context("commit chapter link")?;
-        Ok(())
+        let sql = if alias {
+            "INSERT INTO chapter_aliases(
+                book_id, source_id, manga_id, manga_title, chapter_id,
+                chapter_title, chapter_number, volume_number, linked_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+        } else {
+            "INSERT INTO chapter_links(
+                book_id, source_id, manga_id, manga_title, chapter_id,
+                chapter_title, chapter_number, volume_number, linked_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(book_id) DO UPDATE SET
+                source_id = excluded.source_id,
+                manga_id = excluded.manga_id,
+                manga_title = excluded.manga_title,
+                chapter_id = excluded.chapter_id,
+                chapter_title = excluded.chapter_title,
+                chapter_number = excluded.chapter_number,
+                volume_number = excluded.volume_number,
+                linked_at = excluded.linked_at"
+        };
+        tx.execute(
+            sql,
+            params![
+                book_id,
+                &m.source_id,
+                &m.manga_id,
+                &m.manga_title,
+                &m.chapter_id,
+                &m.chapter_title,
+                m.chapter_number,
+                m.volume_number,
+                now_millis()
+            ],
+        )
+        .context("store chapter link")?;
+        tx.commit().context("commit chapter link")
     }
 
-    /// Lists chapter links for visible books in reading order.
+    /// Lists only primary chapter links for visible books in reading order.
     ///
     /// Links are ordered by source, then manga title (natural order), then
     /// volume and chapter number. A chapter without a volume belongs to the
@@ -128,24 +194,78 @@ impl Library {
     /// never deletes its link.
     pub fn list_chapter_links(&self) -> Result<Vec<ChapterLink>> {
         let connection = self.lock_db()?;
-        query_links(&connection)
+        query_links(&connection, LinkSet::Primary)
+    }
+
+    /// Additional downloaded identities only, excluding primary links.
+    pub fn list_chapter_aliases(&self) -> Result<Vec<ChapterLink>> {
+        let connection = self.lock_db()?;
+        query_links(&connection, LinkSet::Aliases)
+    }
+
+    /// Return only this volume's visible chapter identities. Used on the
+    /// position-write path; never scan or sort the entire shelf for a page.
+    pub fn chapter_links_for_book(&self, book_id: &str) -> Result<Vec<ChapterLink>> {
+        let connection = self.lock_db()?;
+        query_selected(&connection, LinkSet::All, Some(book_id))
+    }
+
+    /// Include hidden books and aliases as well. An address change must not
+    /// let a replacement server inherit a volume when it is restored later.
+    pub fn uses_source_prefix(&self, prefix: &str) -> Result<bool> {
+        let db = self.lock_db()?;
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chapter_links WHERE instr(source_id, ?1)=1)
+                 OR EXISTS(SELECT 1 FROM chapter_aliases WHERE instr(source_id, ?1)=1)",
+            [prefix], |row| row.get(0),
+        )?)
+    }
+
+    /// All visible identities, sorted together in reading order.
+    pub fn list_all_chapter_links(&self) -> Result<Vec<ChapterLink>> {
+        let connection = self.lock_db()?;
+        query_links(&connection, LinkSet::All)
     }
 }
 
-/// Loads every link of a visible book. Callers must already hold the
-/// connection so this never nests the library mutex.
-pub(crate) fn query_links(connection: &rusqlite::Connection) -> Result<Vec<ChapterLink>> {
-    let mut statement = connection
-        .prepare(
-            "SELECT l.book_id, l.source_id, l.manga_id, l.manga_title, l.chapter_id,
-                    l.chapter_title, l.chapter_number, l.volume_number
-             FROM chapter_links l
-             JOIN books b ON b.id = l.book_id
-             WHERE b.removed = 0",
+pub(crate) fn query_links(
+    connection: &rusqlite::Connection,
+    set: LinkSet,
+) -> Result<Vec<ChapterLink>> {
+    query_selected(connection, set, None)
+}
+
+fn query_selected(
+    connection: &rusqlite::Connection,
+    set: LinkSet,
+    book: Option<&str>,
+) -> Result<Vec<ChapterLink>> {
+    const COLUMNS: &str = "l.book_id, l.source_id, l.manga_id, l.manga_title, l.chapter_id,
+                           l.chapter_title, l.chapter_number, l.volume_number";
+    let select = |table: &str| {
+        let filter = if book.is_some() {
+            " AND l.book_id=?1"
+        } else {
+            ""
+        };
+        format!(
+            "SELECT {COLUMNS} FROM {table} l JOIN books b ON b.id = l.book_id WHERE b.removed = 0{filter}"
         )
+    };
+    let sql = match set {
+        LinkSet::Primary => select("chapter_links"),
+        LinkSet::Aliases => select("chapter_aliases"),
+        LinkSet::All => format!(
+            "{} UNION ALL {}",
+            select("chapter_links"),
+            select("chapter_aliases")
+        ),
+    };
+    let mut statement = connection
+        .prepare(&sql)
         .context("prepare chapter link list")?;
     let links = statement
-        .query_map([], |row| {
+        .query_map(rusqlite::params_from_iter(book), |row| {
             Ok(ChapterLink {
                 book_id: row.get(0)?,
                 metadata: ChapterMetadata {

@@ -15,7 +15,7 @@ import java.util.List;
 
 /** Temporary read grants for one generated image or one named server backup. */
 public class FileShareProvider extends ContentProvider {
-    static final String AUTHORITY = "app.yejian.reader.mobile.files";
+    static final String AUTHORITY = app.yejian.reader.mobile.BuildConfig.APPLICATION_ID + ".files";
     static boolean isBackup(String name) {
         return name.matches("yejian-backup-[0-9]{8}-[0-9]{6}-[0-9a-f]{4}[.]zip");
     }

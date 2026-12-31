@@ -112,6 +112,14 @@ impl SourceEngine {
         source: &InstalledSource,
         options: EngineOptions,
     ) -> Result<Self, SourceError> {
+        Self::load_configured(source, options, None)
+    }
+
+    pub(crate) fn load_configured(
+        source: &InstalledSource,
+        options: EngineOptions,
+        defaults: Option<host_defaults::LocalDefaults>,
+    ) -> Result<Self, SourceError> {
         let wasm = source
             .wasm_bytes()
             .map_err(|e| SourceError::Load(e.to_string()))?;
@@ -137,6 +145,7 @@ impl SourceEngine {
             options,
             settings,
             static_filters,
+            defaults,
         )
     }
 
@@ -147,7 +156,7 @@ impl SourceEngine {
         wasm: Vec<u8>,
         options: EngineOptions,
     ) -> Result<Self, SourceError> {
-        Self::spawn(manifest, wasm, options, None, None)
+        Self::spawn(manifest, wasm, options, None, None, None)
     }
 
     fn spawn(
@@ -156,6 +165,7 @@ impl SourceEngine {
         options: EngineOptions,
         settings_json: Option<String>,
         static_filters: Option<Result<Vec<crate::wasm::models::Filter>, SourceError>>,
+        mut defaults: Option<host_defaults::LocalDefaults>,
     ) -> Result<Self, SourceError> {
         if wasm.len() < 4 || !wasm.starts_with(b"\0asm") {
             return Err(SourceError::Load(
@@ -192,7 +202,13 @@ impl SourceEngine {
             .spawn(move || {
                 let init = init_context.run(|| {
                     catch_unwind(AssertUnwindSafe(|| {
-                        seed_defaults(&worker_manifest, settings_json.as_deref());
+                        seed_defaults(&worker_manifest, settings_json.as_deref(), |key, value| {
+                            if let Some(values) = defaults.as_mut() {
+                                values.entry(key.to_string()).or_insert(value);
+                            } else {
+                                host_defaults::seed_value(&worker_manifest.id, key, value);
+                            }
+                        });
                         let interpreter = AidokuInterpreter::create(
                             &wasm,
                             worker_manifest.id.clone(),
@@ -200,6 +216,7 @@ impl SourceEngine {
                             print_handler,
                             partial_handler,
                             worker_fuel,
+                            defaults,
                         )?;
                         let features: SourceFeatures = interpreter.features.into();
                         Ok::<_, SourceError>((interpreter, features))
@@ -417,6 +434,39 @@ impl SourceEngine {
         self.submit(move |state| state.interpreter.get_page_list(&manga, &chapter))
     }
 
+    /// The persistent queue has keys, not the extension's chapter URL and
+    /// metadata. Rehydrate inside the same worker job as get_page_list.
+    pub(crate) fn download_pages_for(
+        &self,
+        manga_id: &str,
+        chapter_id: &str,
+    ) -> BoxFuture<Result<Vec<Page>, SourceError>> {
+        let key = (manga_id.to_owned(), chapter_id.to_owned());
+        self.submit(move |state| {
+            // The per-key cache collapses duplicates. Check the full list on
+            // both cold starts and retries, never the last colliding item.
+            let mut manga = state.cached_manga(&key.0);
+            if manga.chapters.is_none() || !state.chapters.contains_key(&key) {
+                match state.chapters(&key.0) {
+                    Ok(chapters) => {
+                        manga = state.cached_manga(&key.0);
+                        manga.chapters = Some(chapters);
+                    }
+                    // Page-only sources supported by the original key API
+                    // have no directory. A failed or mismatched list is not
+                    // equivalent to a missing export.
+                    Err(SourceError::Unimplemented(_)) => return state.pages_for(&key.0, &key.1),
+                    Err(err) => return Err(err),
+                }
+            }
+            let mut matches = manga.chapters.iter().flatten().filter(|ch| ch.key == key.1);
+            match (matches.next(), matches.next()) {
+                (Some(chapter), None) => state.interpreter.get_page_list(&manga, chapter),
+                _ => Err(SourceError::UnknownChapter(key.1)),
+            }
+        })
+    }
+
     pub fn listings(&self) -> BoxFuture<Result<Vec<Listing>, SourceError>> {
         self.submit(|state| state.listings())
     }
@@ -499,11 +549,39 @@ impl SourceEngine {
         url: &str,
         context: Option<Vec<(String, String)>>,
     ) -> BoxFuture<Result<Option<ImageRequest>, SourceError>> {
-        let url = url.to_string();
+        let pending = self.resolve_image_request(url, context);
+        Box::pin(async move {
+            Ok(pending.await?.map(|r| ImageRequest {
+                url: r.url,
+                headers: r.headers,
+                body: r.body,
+            }))
+        })
+    }
+
+    /// The unified reader needs the actual HTTP method and timeout as well.
+    pub(crate) fn resolve_image_request(
+        &self,
+        url: &str,
+        context: Option<crate::PageContext>,
+    ) -> BoxFuture<Result<Option<NetRequestData>, SourceError>> {
+        let url = url.to_owned();
         self.submit(move |state| {
-            let context: Option<HashMap<String, String>> =
-                context.map(|pairs| pairs.into_iter().collect());
-            state.interpreter.get_image_request(&url, context.as_ref())
+            state.interpreter.get_image_request(&url, context.as_deref())
+        })
+    }
+
+    /// The hub checks which export exists before sending the body to the worker.
+    pub(crate) fn render_image(
+        &self,
+        cover: bool,
+        bytes: Vec<u8>,
+        context: Option<crate::PageContext>,
+        response: crate::wasm::models::AidokuResponse,
+    ) -> BoxFuture<Result<Vec<u8>, SourceError>> {
+        self.submit(move |state| {
+            let export = if cover { "process_cover_image" } else { "process_page_image" };
+            state.interpreter.process_image(export, &bytes, context.as_deref(), Some(response))
         })
     }
 
@@ -597,9 +675,9 @@ struct WorkerState {
     static_filters: Option<Result<Vec<Filter>, SourceError>>,
     mangas: HashMap<String, Manga>,
     manga_order: VecDeque<String>,
-    chapters: HashMap<String, Chapter>,
+    chapters: HashMap<(String, String), Chapter>,
     chapter_manga: HashMap<String, String>,
-    chapter_order: VecDeque<String>,
+    chapter_order: VecDeque<(String, String)>,
     poisoned: Arc<AtomicBool>,
 }
 
@@ -661,18 +739,19 @@ impl WorkerState {
             if chapter.key.is_empty() {
                 continue;
             }
+            // Legacy pages(chapter) uses the most recently observed owner.
+            // Explicit pages_for(manga, chapter) must never inherit that choice.
             self.chapter_manga
                 .insert(chapter.key.clone(), manga_id.to_string());
-            if self
-                .chapters
-                .insert(chapter.key.clone(), chapter.clone())
-                .is_none()
-            {
-                self.chapter_order.push_back(chapter.key.clone());
+            let key = (manga_id.to_owned(), chapter.key.clone());
+            if self.chapters.insert(key.clone(), chapter.clone()).is_none() {
+                self.chapter_order.push_back(key);
                 while self.chapter_order.len() > MAX_CACHED_CHAPTERS {
                     if let Some(oldest) = self.chapter_order.pop_front() {
                         self.chapters.remove(&oldest);
-                        self.chapter_manga.remove(&oldest);
+                        if self.chapter_manga.get(&oldest.1) == Some(&oldest.0) {
+                            self.chapter_manga.remove(&oldest.1);
+                        }
                     }
                 }
             }
@@ -738,6 +817,9 @@ impl WorkerState {
     fn chapters(&mut self, manga_id: &str) -> Result<Vec<Chapter>, SourceError> {
         let base = self.cached_manga(manga_id);
         let update = self.interpreter.get_manga_update(&base, false, true)?;
+        if !update.key.is_empty() && update.key != manga_id {
+            return Err(SourceError::Message("来源返回了其他作品的目录".into()));
+        }
         let chapters = update.chapters.clone().unwrap_or_default();
         let mut merged = merge_manga(base, update);
         merged.source_key = self.source_id.clone();
@@ -748,25 +830,19 @@ impl WorkerState {
     }
 
     fn pages(&mut self, chapter_id: &str) -> Result<Vec<Page>, SourceError> {
-        let chapter = self
-            .chapters
-            .get(chapter_id)
-            .cloned()
-            .ok_or_else(|| SourceError::UnknownChapter(chapter_id.to_string()))?;
         let manga_id = self
             .chapter_manga
             .get(chapter_id)
             .cloned()
-            .unwrap_or_default();
-        let manga = self.cached_manga(&manga_id);
-        self.interpreter.get_page_list(&manga, &chapter)
+            .ok_or_else(|| SourceError::UnknownChapter(chapter_id.to_string()))?;
+        self.pages_for(&manga_id, chapter_id)
     }
 
     fn pages_for(&mut self, manga_id: &str, chapter_id: &str) -> Result<Vec<Page>, SourceError> {
         let manga = self.cached_manga(manga_id);
         let chapter = self
             .chapters
-            .get(chapter_id)
+            .get(&(manga_id.to_owned(), chapter_id.to_owned()))
             .cloned()
             .unwrap_or_else(|| Chapter {
                 key: chapter_id.to_string(),
@@ -823,17 +899,15 @@ fn merge_manga(base: Manga, update: Manga) -> Manga {
     }
 }
 
-fn seed_defaults(manifest: &SourceManifest, settings_json: Option<&str>) {
+fn seed_defaults(manifest: &SourceManifest, settings_json: Option<&str>, mut seed: impl FnMut(&str, DefaultValue)) {
     if manifest.languages.len() > 1 {
-        host_defaults::seed_value(
-            &manifest.id,
+        seed(
             "languages",
             DefaultValue::StrList(manifest.languages.clone()),
         );
     }
     if manifest.allows_base_url_select && manifest.urls.len() > 1 {
-        host_defaults::seed_value(
-            &manifest.id,
+        seed(
             "url",
             DefaultValue::Str(manifest.urls[0].clone()),
         );
@@ -844,20 +918,20 @@ fn seed_defaults(manifest: &SourceManifest, settings_json: Option<&str>) {
     let Ok(value) = serde_json::from_str::<Value>(settings) else {
         return;
     };
-    seed_settings_value(&manifest.id, &value);
+    seed_settings_value(&value, &mut seed);
 }
 
-fn seed_settings_value(source_id: &str, value: &Value) {
+fn seed_settings_value(value: &Value, seed: &mut impl FnMut(&str, DefaultValue)) {
     match value {
         Value::Array(items) => {
             for item in items {
-                seed_settings_value(source_id, item);
+                seed_settings_value(item, seed);
             }
         }
         Value::Object(map) => {
             if let Some(items) = map.get("items").and_then(Value::as_array) {
                 for item in items {
-                    seed_settings_value(source_id, item);
+                    seed_settings_value(item, seed);
                 }
             }
             let Some(key) = map
@@ -895,7 +969,7 @@ fn seed_settings_value(source_id: &str, value: &Value) {
                 _ => None,
             };
             if let Some(seeded) = seeded {
-                host_defaults::seed_value(source_id, key, seeded);
+                seed(key, seeded);
             }
         }
         _ => {}
@@ -1017,6 +1091,7 @@ mod tests {
             None,
             None,
             Arc::new(AtomicU64::new(0)),
+            None,
         )
         .unwrap();
         let page = interpreter
@@ -1119,6 +1194,7 @@ mod tests {
             None,
             None,
             Arc::new(AtomicU64::new(0)),
+            None,
         )
         .unwrap();
         let error = interpreter
@@ -1142,6 +1218,7 @@ mod tests {
             None,
             None,
             Arc::new(AtomicU64::new(50_000)),
+            None,
         )
         .unwrap();
         let error = interpreter
@@ -1165,6 +1242,52 @@ mod tests {
         buffer.extend_from_slice(&[0u8; 4]);
         buffer.extend_from_slice(&payload);
         buffer
+    }
+
+    #[test]
+    fn download_pages_only_use_an_unambiguous_chapter_of_the_requested_work() {
+        for (owner, keys, accepted) in [
+            ("A", vec!["left", "right"], true),
+            ("A", vec!["right", "right"], false),
+            ("A", vec!["left"], false),
+            ("B", vec!["right"], false),
+            ("", vec![], true), // no directory export
+        ] {
+            let manga = Manga {
+                key: owner.into(),
+                chapters: Some(
+                    keys.into_iter()
+                        .map(|key| Chapter {
+                            key: key.into(),
+                            chapter_number: Some(2.0),
+                            ..Default::default()
+                        })
+                        .collect(),
+                ),
+                ..Default::default()
+            };
+            let update = if owner.is_empty() {
+                ""
+            } else {
+                r#"(func (export "get_manga_update") (param i32 i32 i32) (result i32) i32.const 1024)"#
+            };
+            let module = wat::parse_str(format!(
+                r#"(module (memory (export "memory") 1)
+                (data (i32.const 1024) "{}")
+                (data (i32.const 4096) "{}")
+                {update}
+                (func (export "get_page_list") (param i32 i32) (result i32) i32.const 4096))"#,
+                wat_escape(&result_block(manga.to_postcard_bytes())),
+                wat_escape(&result_block(vec![0])),
+            ))
+            .unwrap();
+            let engine =
+                SourceEngine::load_wasm(manifest(), module, EngineOptions::default()).unwrap();
+            for _ in 0..2 {
+                let result = pollster::block_on(engine.download_pages_for("A", "right"));
+                assert_eq!(result.is_ok(), accepted, "{owner} {result:?}");
+            }
+        }
     }
 
     fn page_result(key: &str) -> Vec<u8> {

@@ -17,6 +17,8 @@
 //! * cookies persist for the lifetime of one [`NativeHttp`] instance, which is
 //!   one installed source.
 
+mod page_redirect;
+
 use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
@@ -266,6 +268,7 @@ impl NetResponseData {
 #[derive(Clone)]
 pub struct NativeHttp {
     client: Arc<Client>,
+    page_client: Arc<once_cell::sync::OnceCell<Arc<Client>>>,
     user_agent: Arc<str>,
     share_jar: bool,
     max_body_bytes: usize,
@@ -305,6 +308,7 @@ impl NativeHttp {
         let client = build_client_with_proxy(user_agent, None, jar.is_some())?;
         Ok(Self {
             client: Arc::new(client),
+            page_client: Default::default(),
             user_agent: Arc::from(user_agent),
             share_jar: jar.is_some(),
             max_body_bytes,
@@ -320,7 +324,32 @@ impl NativeHttp {
     ///    and transparent retry,
     /// 4. Per-source EMA latency and reliability telemetry.
     pub fn send(&self, request: NetRequestData) -> NetResponseData {
-        match self.try_send(request) {
+        self.send_with_policy(request, false, None)
+    }
+
+    /// A longer image deadline must not be inherited by a redirect to
+    /// another deployment. Keep ordinary traffic on its existing clients.
+    pub(crate) fn send_page_image(
+        &self,
+        request: NetRequestData,
+        budget_ms: impl Fn(&str) -> u64,
+    ) -> NetResponseData {
+        self.send_with_policy(request, false, Some(&budget_ms))
+    }
+
+    /// Some legacy APIs use GET for writes. A failed response can still mean
+    /// that the upstream has committed the operation; never replay it.
+    pub(crate) fn send_mutation(&self, request: NetRequestData) -> NetResponseData {
+        self.send_with_policy(request, true, None)
+    }
+
+    fn send_with_policy(
+        &self,
+        request: NetRequestData,
+        once: bool,
+        page_budget: Option<&dyn Fn(&str) -> u64>,
+    ) -> NetResponseData {
+        match self.try_send(request, once, page_budget) {
             Ok(response) => response,
             Err(message) => NetResponseData {
                 error: Some(message),
@@ -337,6 +366,7 @@ impl NativeHttp {
         request: &NetRequestData,
         timeout_ms_override: Option<u64>,
         route: &str,
+        page_budget: Option<&dyn Fn(&str) -> u64>,
     ) -> Result<NetResponseData, String> {
         let mut builder: RequestBuilder = client.request(method, parsed.clone());
         for (name, value) in &request.headers {
@@ -378,9 +408,11 @@ impl NativeHttp {
         let mut outgoing = builder.build().map_err(|e| describe_transport_error(&e))?;
         let timeout = Duration::from_millis(timeout_ms);
         *outgoing.timeout_mut() = Some(network::begin_attempt(route, timeout)?);
-        let response = client
-            .execute(outgoing)
-            .map_err(|e| describe_transport_error(&e))?;
+        let response = if let Some(budget) = page_budget {
+            page_redirect::execute(client, outgoing, budget)?
+        } else {
+            client.execute(outgoing).map_err(|e| describe_transport_error(&e))?
+        };
         let status_code = response.status().as_u16();
         let final_url = Some(response.url().to_string());
         let headers: Vec<(String, String)> = response
@@ -414,7 +446,12 @@ impl NativeHttp {
         })
     }
 
-    fn try_send(&self, request: NetRequestData) -> Result<NetResponseData, String> {
+    fn try_send(
+        &self,
+        request: NetRequestData,
+        once: bool,
+        page_budget: Option<&dyn Fn(&str) -> u64>,
+    ) -> Result<NetResponseData, String> {
         let parsed = url::Url::parse(&request.url)
             .map_err(|e| format!("invalid request URL \"{}\": {e}", request.url))?;
         if !matches!(parsed.scheme(), "http" | "https") {
@@ -439,6 +476,8 @@ impl NativeHttp {
         let (plan, winner) = network::request_plan(source_id.as_deref(), &parsed);
         let started = std::time::Instant::now();
         let probing = network::probing();
+        // Probes already have a shorter (<=8s) deadline and stricter redirects.
+        let page_budget = page_budget.filter(|_| !probing);
         let invalidate = || {
             if let (Some(winner), Some(id)) = (&winner, source_id.as_deref()) {
                 winner.invalidate(id);
@@ -447,12 +486,29 @@ impl NativeHttp {
         // Probe clients have a stricter redirect policy, even if NativeHttp was
         // created before this scope. Never place them in the daily pool.
         let client_for = |proxy: Option<&network::ProxyProfile>| {
-            if probing {
+            if page_budget.is_some() {
+                // As for write requests, disable implicit redirects. A GET
+                // follows them explicitly, on the same selected route.
+                let make = || build_client(
+                    &self.user_agent,
+                    proxy.map(|p| (p.url.as_str(), p.username.as_deref(), p.password.as_deref())),
+                    self.share_jar,
+                    false,
+                    true,
+                ).map(Arc::new).map_err(|e| e.to_string());
+                return if proxy.is_none() {
+                    self.page_client.get_or_try_init(make).cloned()
+                } else {
+                    make().inspect_err(|_| invalidate())
+                };
+            }
+            if probing || once {
                 return build_client(
                     &self.user_agent,
                     proxy.map(|p| (p.url.as_str(), p.username.as_deref(), p.password.as_deref())),
                     self.share_jar,
-                    true,
+                    probing,
+                    once,
                 )
                 .map(Arc::new)
                 .map_err(|e| e.to_string());
@@ -463,7 +519,7 @@ impl NativeHttp {
             }
         };
         let send = |client: &Client, timeout, label: &str| {
-            self.execute_once(client, &parsed, method.clone(), &request, timeout, label)
+            self.execute_once(client, &parsed, method.clone(), &request, timeout, label, page_budget)
         };
         let (active_client, active_proxy, route_label, result) = match plan {
             RoutePlan::Blocked(reason) => return Err(reason.into()),
@@ -477,6 +533,11 @@ impl NativeHttp {
                 let label = format!("proxy:{}", profile.id);
                 let res = send(&pclient, None, &label);
                 (pclient, Some(profile), label, res)
+            }
+            RoutePlan::AutoFallback { .. } if once => {
+                let direct = client_for(None)?;
+                let res = send(&direct, None, "direct");
+                (direct, None, "direct".to_string(), res)
             }
             RoutePlan::AutoFallback {
                 proxy,
@@ -499,7 +560,7 @@ impl NativeHttp {
         };
 
         // No daily telemetry, route mutation, retry or challenge handling.
-        if probing {
+        if probing || once {
             return result;
         }
         if result.is_err() {
@@ -618,7 +679,7 @@ pub(crate) fn build_client_with_proxy(
     proxy: Option<(&str, Option<&str>, Option<&str>)>,
     share_jar: bool,
 ) -> Result<Client, crate::SourceError> {
-    build_client(user_agent, proxy, share_jar, false)
+    build_client(user_agent, proxy, share_jar, false, false)
 }
 
 fn build_client(
@@ -626,10 +687,13 @@ fn build_client(
     proxy: Option<(&str, Option<&str>, Option<&str>)>,
     share_jar: bool,
     probe: bool,
+    once: bool,
 ) -> Result<Client, crate::SourceError> {
     // reqwest redirects run on its own executor, outside our TLS. Never
     // carry a probe route to another host (including private destinations).
-    let redirects = if probe {
+    let redirects = if once {
+        reqwest::redirect::Policy::none()
+    } else if probe {
         reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 10
                 || attempt.previous().first().and_then(url::Url::host_str)
@@ -648,6 +712,9 @@ fn build_client(
         .tls_backend_preconfigured(build_tls_config()?)
         .redirect(redirects)
         .connect_timeout(Duration::from_secs(if probe { 8 } else { 20 }));
+    if once {
+        builder = builder.retry(reqwest::retry::never());
+    }
     builder = match proxy {
         Some((proxy_url, user, pass)) => {
             let mut p = reqwest::Proxy::all(proxy_url).map_err(|e| {
@@ -686,7 +753,9 @@ pub fn send_isolated(request: NetRequestData) -> NetResponseData {
 }
 
 fn describe_transport_error(error: &reqwest::Error) -> String {
-    if error.is_timeout() {
+    if error.is_timeout() && error.is_connect() {
+        "connection timed out".into()
+    } else if error.is_timeout() {
         format!("request timed out: {error}")
     } else if error.is_connect() {
         format!("connection failed: {error}")

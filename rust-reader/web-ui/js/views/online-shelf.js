@@ -6,6 +6,10 @@
    ========================================================================== */
 
 import { api } from '../api.js';
+import { linkedReaderOptions } from './folio-links.js';
+import { offlineChapters, localEditions } from './folio-offline.js';
+import { groupRows, groupWork } from './reading-group.js';
+import { getVaultBookIds } from './library-vault.js';
 import { iconHtml } from '../icons.js';
 import { store, openModal, showToast, esc } from '../state.js';
 import { haptic } from '../motion.js';
@@ -20,21 +24,40 @@ export function isOnlineShelfBook(book) {
   return Boolean(book && (book.is_online || String(book.id || '').startsWith(ONLINE_BOOK_ID_PREFIX)));
 }
 
+// Mirrors updates/catalog.rs. Compare only complete columns; a null number
+// must never be treated as chapter zero. Keep source order when tied.
+function chapterOrder(rows) {
+  const columns = ['volume_number', 'chapter_number', 'date_uploaded'].filter(key =>
+    rows.every(row => row?.[key] != null && row[key] !== '' && Number.isFinite(Number(row[key]))
+      && (key !== 'date_uploaded' || Number(row[key]) > 0)));
+  return (a, b) => {
+    for (const key of columns) {
+      const delta = Number(a[key]) - Number(b[key]);
+      if (delta) return delta;
+    }
+    return 0;
+  };
+}
+
+export function latestChapter(rows) {
+  if (!rows?.length) return null;
+  const compare = chapterOrder(rows);
+  return rows.reduce((best, row) => compare(row, best) > 0 ? row : best);
+}
+
 /**
  * 智能判断章节列表的「第 1 话」索引：
  * 多数漫画源为倒序（最新话在 index 0），但部分源（如 xkcd/OPDS）为正序。
  */
 export function pickFirstChapterIndex(chapters) {
   if (!Array.isArray(chapters) || chapters.length <= 1) return 0;
-  const firstNum = Number(chapters[0]?.chapter_number);
-  const lastNum = Number(chapters[chapters.length - 1]?.chapter_number);
-  if (Number.isFinite(firstNum) && Number.isFinite(lastNum) && firstNum !== lastNum) {
-    return firstNum > lastNum ? chapters.length - 1 : 0;
-  }
-  const firstDate = Number(chapters[0]?.date_uploaded) || 0;
-  const lastDate = Number(chapters[chapters.length - 1]?.date_uploaded) || 0;
-  if (firstDate > 0 && lastDate > 0 && firstDate !== lastDate) {
-    return firstDate > lastDate ? chapters.length - 1 : 0;
+  // Local rows are already sorted by volume, decimal chapter, then title.
+  if (chapters.every(ch => ch?.localBookId)) return 0;
+  const compare = chapterOrder(chapters);
+  // The first different pair also handles an equal-number translation at each end.
+  for (let i = 1; i < chapters.length; i++) {
+    const order = compare(chapters[0], chapters[i]);
+    if (order) return order < 0 ? 0 : chapters.length - 1;
   }
   return chapters.length - 1;
 }
@@ -103,8 +126,8 @@ export function resolveOnlineResumeTarget(chapters, work, chapterStates = {}) {
           mode: 'reread',
         };
       }
-      const savedPage = Math.max(0, Number(st?.current_page ?? work?.last_page) || 0);
-      const savedFrac = Number(work?.last_page_fraction) || 0;
+      const savedPage = st?.explicitly_unread ? 0 : Math.max(0, Number(st?.current_page ?? work?.last_page) || 0);
+      const savedFrac = st?.explicitly_unread ? 0 : Number(work?.last_page_fraction) || 0;
       return {
         index: idx,
         chapter: chapters[idx],
@@ -168,7 +191,7 @@ export function onlineWorkToShelfBook(work, apiClient = api) {
     || (work.last_chapter_number != null ? `第 ${work.last_chapter_number} 话` : '');
 
   return {
-    id: `${ONLINE_BOOK_ID_PREFIX}${workKey}`,
+    id: `${ONLINE_BOOK_ID_PREFIX}${work.links?.stable_key || workKey}`,
     is_online: true,
     work_key: workKey,
     source_id: work.source_id,
@@ -322,27 +345,56 @@ export async function resumeOnlineWork(bookOrWork, actions = {}) {
   const mangaKey = work.manga_key;
   const title = work.title || mangaKey;
 
-  showToast(`正在打开「${title}」…`, 'info', 1400);
+  const opening = setTimeout(()=>showToast('正在读取章节…', 'info', 1000), 900);
   try {
-    const [chaptersRes, stateRes] = await Promise.all([
-      api.getSourceChapters(sourceId, mangaKey, { silent: true }),
+    const [downloads, stateRes] = await Promise.all([
+      new URLSearchParams(globalThis.location?.search).get('classic')==='1' ? null :
+        localEditions(api).catch(()=>null),
       typeof api.getOnlineWorkState === 'function'
         ? api.getOnlineWorkState(sourceId, mangaKey, { silent: true }).catch(() => null)
         : Promise.resolve(null),
     ]);
-    const rows = chaptersRes?.chapters ?? chaptersRes;
-    const chapters = Array.isArray(rows) ? rows.filter((c) => String(c?.key ?? '').trim()) : [];
-    if (!chapters.length) {
-      throw new Error('该来源暂未返回章节列表');
+    if (!stateRes && typeof api.getOnlineWorkState === 'function') {
+      throw new Error('无法核对译组和阅读进度');
     }
     const latestWork = stateRes?.work || work;
+    const unverified = !stateRes && !!latestWork.last_chapter_key;
+    const group = stateRes?.reading_group;
+    const local = groupRows(offlineChapters(downloads,getVaultBookIds(),sourceId,mangaKey), group);
+    const last = group
+      ? groupWork(group.chapter_keys.map(key => ({key})), latestWork, stateRes.chapters).last_chapter_key
+      : latestWork.last_chapter_key;
+    const hasCurrent = local.some(ch=>ch.key===last);
+    const canResume = hasCurrent && !stateRes?.chapters?.[last]?.completed;
+    const directory = canResume ? {value:local} :
+      await api.getSourceChapters(sourceId,mangaKey,{silent:true})
+        .then(value=>({value}),error=>({error,value:local}));
+    clearTimeout(opening);
+    const options = linkedReaderOptions(work,stateRes?.links || work.links);
+    const rows = directory.value?.chapters ?? directory.value;
+    let chapters = Array.isArray(rows) ? rows.filter((c) => String(c?.key ?? '').trim()) : [];
+    if (last && !chapters.some(c=>c.key===last)) {
+      if (group) throw directory.error || new Error('该译组的上次阅读章节已不可用');
+      if (!options.backupCandidates.length) throw directory.error || new Error('上次阅读的章节已不可用');
+      // The directory may be offline while its saved chapter is still accessible.
+      // Keep the original anchor and let the reader request a verified replacement.
+      chapters = [{key:latestWork.last_chapter_key, title:latestWork.last_chapter_title,
+        chapter_number:latestWork.last_chapter_number}];
+    }
+    if (!chapters.length) throw directory.error || new Error('该来源暂未返回章节列表');
     const chapterStates = stateRes?.chapters || {};
-    const target = resolveOnlineResumeTarget(chapters, latestWork, chapterStates);
+    const reading = groupRows(chapters,group);
+    if (!reading.length) throw new Error('所选译组暂时没有章节');
+    const target = resolveOnlineResumeTarget(reading, group ? groupWork(reading, latestWork, chapterStates) : latestWork, chapterStates);
     if (!target) throw new Error('未能定位可阅读章节');
 
     const ch = target.chapter;
-    const ordered = normalizeChaptersForReading(chapters, target.index);
+    const offlineOnly = Boolean(ch.localBookId);
+    const ordered = offlineOnly ? {chapters:reading, chapterIndex:target.index} :
+      normalizeChaptersForReading(reading, target.index);
     actions.openReader?.({
+      ...options,
+      ...(offlineOnly ? {offlineOnly:true,localBookId:ch.localBookId,backupCandidates:[]} : {}),
       online: true,
       sourceId,
       mangaKey,
@@ -357,12 +409,17 @@ export async function resumeOnlineWork(bookOrWork, actions = {}) {
       chapters: ordered.chapters,
       chapterIndex: ordered.chapterIndex,
       startPage: target.startPage,
+      visualAnchor: unverified ? 'unverified' :
+        target.mode==='reread' || chapterStates[ch.key]?.explicitly_unread ? null : chapterStates[ch.key]?.visual_anchor,
+      expectedPageCount: chapterStates[ch.key]?.page_count ||
+        (ch.key === latestWork.last_chapter_key ? latestWork.last_page_count : 0),
       pageFraction: target.pageFraction,
       viewerHint: latestWork.viewer || '',
-      knownChapterKeys: chapters.map((c) => c.key),
+      knownChapterKeys: offlineOnly ? [] : chapters.map((c) => c.key),
     });
     return true;
   } catch (err) {
+    clearTimeout(opening);
     showToast(err?.message ? `直达失败：${err.message}，正在打开详情…` : '正在打开在线详情…', 'info', 2200);
     if (actions.openOnlineMangaModal) {
       actions.openOnlineMangaModal(sourceId, {

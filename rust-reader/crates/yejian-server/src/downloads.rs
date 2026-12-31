@@ -10,12 +10,12 @@
 //!   never blocks subsequent queued tasks.
 //! - Retrying a failed or paused task resumes from already downloaded temporary page files.
 //! - On completion, packages pages into `data_dir/downloads/<name>.cbz`, imports into
-//!   `yejian_core::Library`, calls `link_chapter`, and emits SSE updates.
+//!   `yejian_core::Library`, persists an exact binding and emits SSE updates.
 
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -26,7 +26,7 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
-use yejian_core::{ChapterMetadata, Library};
+use yejian_core::Library;
 use yejian_sources::unified::{UnifiedPage, UnifiedSourceHub};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -34,6 +34,9 @@ use zip::{CompressionMethod, ZipWriter};
 use crate::extra_db::{DownloadTaskRecord, ExtraDb, FollowedWorkRecord};
 use crate::http_util::{detect_image_mime, now_millis};
 use crate::sse::SseHub;
+
+mod checkpoint;
+use checkpoint::{DecodedPage, SavedPage};
 
 const PAGE_MAX_ATTEMPTS: usize = 3;
 
@@ -62,6 +65,17 @@ pub struct EnqueueDownloadItem {
 struct ActiveControl {
     pause: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
+    // Only changed under the active map lock.
+    committing: bool,
+}
+
+impl ActiveControl {
+    fn check(&self) -> Result<()> {
+        if self.pause.load(Ordering::SeqCst) || self.cancel.load(Ordering::SeqCst) {
+            bail!("下载已中断");
+        }
+        Ok(())
+    }
 }
 
 /// Manages persistent chapter downloads and background execution.
@@ -74,6 +88,7 @@ pub struct DownloadManager {
     notify: Arc<Notify>,
     shutdown: Arc<AtomicBool>,
     active: Arc<Mutex<HashMap<String, ActiveControl>>>,
+    decoder: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl DownloadManager {
@@ -93,6 +108,7 @@ impl DownloadManager {
             notify: Arc::new(Notify::new()),
             shutdown: Arc::new(AtomicBool::new(false)),
             active: Arc::new(Mutex::new(HashMap::new())),
+            decoder: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -130,6 +146,7 @@ impl DownloadManager {
             bail!("source_id, manga_key, and chapter_key are required");
         }
 
+        let _active = self.active.lock();
         let existing_tasks = self.extra_db.list_download_tasks()?;
         if let Some(mut dup) = existing_tasks.into_iter().find(|t| {
             t.source_id == source_id
@@ -227,12 +244,19 @@ impl DownloadManager {
     }
 
     pub fn apply_action(&self, task_id: &str, action: &str) -> Result<Option<DownloadTaskRecord>> {
+        let active = self.active.lock();
         let Some(mut task) = self.extra_db.get_download_task(task_id)? else {
             return Ok(None);
         };
+        if matches!(action, "pause" | "cancel")
+            && task.status == "downloading"
+            && active.get(task_id).is_some_and(|ctl| ctl.committing)
+        {
+            bail!("本话已下载，正在入库");
+        }
         match action {
             "pause" => {
-                if let Some(ctl) = self.active.lock().get(task_id) {
+                if let Some(ctl) = active.get(task_id) {
                     ctl.pause.store(true, Ordering::SeqCst);
                 }
                 if matches!(task.status.as_str(), "queued" | "downloading") {
@@ -269,7 +293,7 @@ impl DownloadManager {
                 Ok(Some(task))
             }
             "cancel" => {
-                if let Some(ctl) = self.active.lock().get(task_id) {
+                if let Some(ctl) = active.get(task_id) {
                     ctl.cancel.store(true, Ordering::SeqCst);
                 }
                 if task.status != "completed" {
@@ -287,7 +311,14 @@ impl DownloadManager {
     }
 
     pub fn remove_task(&self, task_id: &str) -> Result<bool> {
-        if let Some(ctl) = self.active.lock().get(task_id) {
+        let active = self.active.lock();
+        let Some(task) = self.extra_db.get_download_task(task_id)? else {
+            return Ok(false);
+        };
+        if let Some(ctl) = active.get(task_id) {
+            if ctl.committing && task.status == "downloading" {
+                bail!("本话正在入库，请稍后再移除记录");
+            }
             ctl.cancel.store(true, Ordering::SeqCst);
         }
         let work_dir = self.work_dir_for(task_id);
@@ -337,49 +368,69 @@ impl DownloadManager {
         let control = ActiveControl {
             pause: Arc::new(AtomicBool::new(false)),
             cancel: Arc::new(AtomicBool::new(false)),
+            committing: false,
         };
-        self.active.lock().insert(task.id.clone(), control.clone());
-
-        task.status = "downloading".to_string();
-        task.failed_pages = 0;
-        task.error = None;
-        task.updated_at = now_millis();
-        let _ = self.extra_db.update_download_task(&task);
-        self.emit_task(&task);
+        {
+            // Serialize a claim with user actions, not with network or disk I/O.
+            let mut active = self.active.lock();
+            let Ok(Some(current)) = self.extra_db.get_download_task(&task.id) else {
+                return;
+            };
+            if current.status != "queued" || self.shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            task = current;
+            task.status = "downloading".into();
+            task.failed_pages = 0;
+            task.error = None;
+            task.updated_at = now_millis();
+            if self.extra_db.update_download_task(&task).is_err() {
+                return;
+            }
+            active.insert(task.id.clone(), control.clone());
+            self.emit_task(&task);
+        }
 
         let result = self.run_task_pipeline(&mut task, &control).await;
-        self.active.lock().remove(&task.id);
-
+        let mut active = self.active.lock();
+        active.remove(&task.id);
         if let Err(err) = result {
-            // If user paused/cancelled or server is shutting down, honor that state instead of failing.
+            // An explicit pause, cancel or immediate resume has already written
+            // its own state. A late response must not replace it, even at exit.
+            let Ok(Some(current)) = self.extra_db.get_download_task(&task.id) else {
+                return;
+            };
+            if current.status != "downloading" {
+                return;
+            }
+            task.priority = current.priority;
             if self.shutdown.load(Ordering::SeqCst) {
-                task.status = "queued".to_string();
-                task.updated_at = now_millis();
-                let _ = self.extra_db.update_download_task(&task);
-                return;
+                task.status = "queued".into();
+            } else {
+                task.status = "failed".into();
+                task.error = Some(format!("{err:#}"));
             }
-            if control.cancel.load(Ordering::SeqCst) {
-                task.status = "cancelled".to_string();
-                task.updated_at = now_millis();
-                let _ = self.extra_db.update_download_task(&task);
-                let _ = std::fs::remove_dir_all(self.work_dir_for(&task.id));
-                self.emit_task(&task);
-                return;
-            }
-            if control.pause.load(Ordering::SeqCst) {
-                task.status = "paused".to_string();
-                task.updated_at = now_millis();
-                let _ = self.extra_db.update_download_task(&task);
-                self.emit_task(&task);
-                return;
-            }
-            // Broken chapter: mark failed so subsequent queued tasks continue uninterrupted (E12).
-            task.status = "failed".to_string();
-            task.error = Some(format!("{err:#}"));
             task.updated_at = now_millis();
             let _ = self.extra_db.update_download_task(&task);
             self.emit_task(&task);
         }
+    }
+
+    fn save_progress(&self, task: &mut DownloadTaskRecord, control: &ActiveControl) -> Result<()> {
+        let _active = self.active.lock();
+        if task.status != "completed" {
+            control.check()?;
+        }
+        let current = self
+            .extra_db
+            .get_download_task(&task.id)?
+            .filter(|t| t.status == "downloading")
+            .context("下载状态已变化")?;
+        task.priority = current.priority;
+        task.updated_at = now_millis();
+        self.extra_db.update_download_task(task)?;
+        self.emit_task(task);
+        Ok(())
     }
 
     async fn run_task_pipeline(
@@ -387,186 +438,128 @@ impl DownloadManager {
         task: &mut DownloadTaskRecord,
         control: &ActiveControl,
     ) -> Result<()> {
+        // Publish a fresh count only after checking the current manifest.
+        // If it is unavailable, don't claim last run's bytes are verified.
+        task.completed_pages = 0;
         // Step 1: Fetch chapter page manifest via blocking threadpool.
         let hub = self.sources.clone();
         let sid = task.source_id.clone();
         let mkey = task.manga_key.clone();
         let ckey = task.chapter_key.clone();
-        let pages: Vec<UnifiedPage> =
-            tokio::task::spawn_blocking(move || hub.get_pages(&sid, &mkey, &ckey))
-                .await
-                .context("page manifest task join failed")??;
+        let pages = tokio::task::spawn_blocking(move || hub.download_pages(&sid, &mkey, &ckey))
+            .await
+            .context("page manifest task join failed")??;
 
         if pages.is_empty() {
             bail!("章节未返回任何有效图片页");
         }
 
         let work_dir = self.work_dir_for(&task.id);
+        control.check()?;
         std::fs::create_dir_all(&work_dir)
             .with_context(|| format!("create download work dir {}", work_dir.display()))?;
 
-        task.total_pages = pages.len();
-        task.completed_pages = 0;
+        let manifest_len = pages.len();
         task.failed_pages = 0;
-        task.updated_at = now_millis();
-        let _ = self.extra_db.update_download_task(task);
-        self.emit_task(task);
-
-        // Step 2: Fetch missing pages with bounded 4-way concurrency + automatic
-        // per-page retry (2 retries with short backoff) while preserving pause,
-        // cancel, and exact resume from already-cached disk pages.
-        let mut downloaded_files: Vec<(usize, PathBuf)> = Vec::new();
         let mut first_page_error: Option<String> = None;
-        let mut pending: Vec<(usize, UnifiedPage)> = Vec::new();
-
-        for (idx, page) in pages.iter().enumerate() {
-            if self.shutdown.load(Ordering::SeqCst) {
-                bail!("server shutting down");
+        // Validate receipts off the async runtime. Do not flash 0/N before
+        // the recovered count is known, or keep using a changed page by index.
+        let dir = work_dir.clone();
+        let ctl = control.clone();
+        let (mut downloaded_files, pending) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut ready = Vec::new();
+            let mut pending = Vec::new();
+            for (idx, (page, stamp)) in pages.into_iter().enumerate() {
+                ctl.check()?;
+                if let Some(saved) = SavedPage::load(&dir, idx, stamp) {
+                    ready.push(saved);
+                } else {
+                    pending.push((idx, page, stamp));
+                }
             }
-            if control.cancel.load(Ordering::SeqCst) {
-                bail!("download cancelled");
-            }
-            if control.pause.load(Ordering::SeqCst) {
-                bail!("download paused");
-            }
-            if let Some(existing) = find_cached_page(&work_dir, idx) {
-                downloaded_files.push((idx, existing));
-                task.completed_pages += 1;
-            } else {
-                pending.push((idx, page.clone()));
-            }
+            Ok((ready, pending))
+        })
+        .await
+        .context("校验下载断点失败")??;
+        task.completed_pages = downloaded_files.len();
+        if task.total_pages > manifest_len {
+            bail!(
+                "页表从 {} 页缩短到 {} 页，已保留下载，请稍后重试",
+                task.total_pages,
+                manifest_len
+            );
         }
-        if task.completed_pages > 0 {
-            task.updated_at = now_millis();
-            let _ = self.extra_db.update_download_task(task);
-            self.emit_task(task);
-        }
+        task.total_pages = manifest_len;
+        self.save_progress(task, control)?;
 
         if !pending.is_empty() {
-            use futures_util::stream::{FuturesUnordered, StreamExt};
+            use futures_util::stream::{self, StreamExt};
             const MAX_CONCURRENT_PAGES: usize = 4;
-            let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PAGES));
-            let mut futs = FuturesUnordered::new();
+            let source_id = task.source_id.clone();
+            let source_id = &source_id;
+            let mut transfers = stream::iter(pending)
+                .map(|(idx, page, stamp)| async move {
+                    let result = self.fetch_single_page(source_id, &page, control).await;
+                    (idx, stamp, result)
+                })
+                .buffer_unordered(MAX_CONCURRENT_PAGES);
 
-            for (idx, page) in pending {
-                let source_id = task.source_id.clone();
-                let work_dir_c = work_dir.clone();
-                let ctl = control.clone();
-                let sem_c = Arc::clone(&sem);
-
-                futs.push(async move {
-                    let _permit = sem_c
-                        .acquire_owned()
+            // A dropped stream can detach a network call, never a file
+            // writer. An immediate resume cannot race a previous .part.
+            while let Some((idx, stamp, result)) = transfers.next().await {
+                control.check()?;
+                let res = match result {
+                    Ok(bytes) => {
+                        let dir = work_dir.clone();
+                        tokio::task::spawn_blocking(move || {
+                            SavedPage::save(&dir, idx, stamp, &bytes)
+                        })
                         .await
-                        .map_err(|_| (idx, anyhow::anyhow!("download semaphore closed")))?;
-                    if self.shutdown.load(Ordering::SeqCst) {
-                        return Err((idx, anyhow::anyhow!("server shutting down")));
+                        .context("保存下载页失败")?
                     }
-                    if ctl.cancel.load(Ordering::SeqCst) {
-                        return Err((idx, anyhow::anyhow!("download cancelled")));
-                    }
-                    if ctl.pause.load(Ordering::SeqCst) {
-                        return Err((idx, anyhow::anyhow!("download paused")));
-                    }
-
-                    // Up to 2 automatic retries with short backoff for flaky CDNs.
-                    let mut last_err: Option<anyhow::Error> = None;
-                    for attempt in 0..3u8 {
-                        if attempt > 0 {
-                            let delay = if attempt == 1 { 350 } else { 900 };
-                            tokio::time::sleep(Duration::from_millis(delay)).await;
-                            if self.shutdown.load(Ordering::SeqCst) {
-                                return Err((idx, anyhow::anyhow!("server shutting down")));
-                            }
-                            if ctl.cancel.load(Ordering::SeqCst) {
-                                return Err((idx, anyhow::anyhow!("download cancelled")));
-                            }
-                            if ctl.pause.load(Ordering::SeqCst) {
-                                return Err((idx, anyhow::anyhow!("download paused")));
-                            }
-                        }
-                        match self.fetch_single_page(&source_id, &page, &ctl).await {
-                            Ok(bytes) => {
-                                let ext = image_ext_for_bytes(&bytes);
-                                let target = work_dir_c.join(format!("page_{idx:05}.{ext}"));
-                                if let Err(werr) = std::fs::write(&target, &bytes)
-                                    .with_context(|| format!("write downloaded page {idx}"))
-                                {
-                                    return Err((idx, werr));
-                                }
-                                return Ok((idx, target));
-                            }
-                            Err(err) => {
-                                if self.shutdown.load(Ordering::SeqCst)
-                                    || ctl.cancel.load(Ordering::SeqCst)
-                                    || ctl.pause.load(Ordering::SeqCst)
-                                {
-                                    return Err((idx, err));
-                                }
-                                last_err = Some(err);
-                            }
-                        }
-                    }
-                    Err((
-                        idx,
-                        last_err.unwrap_or_else(|| anyhow::anyhow!("page download failed")),
-                    ))
-                });
-            }
-
-            while let Some(res) = futs.next().await {
+                    Err(err) => Err(err),
+                };
                 match res {
-                    Ok((idx, target)) => {
-                        downloaded_files.push((idx, target));
+                    Ok(saved) => {
+                        downloaded_files.push(saved);
                         task.completed_pages += 1;
                     }
-                    Err((idx, err)) => {
-                        if self.shutdown.load(Ordering::SeqCst)
-                            || control.cancel.load(Ordering::SeqCst)
-                            || control.pause.load(Ordering::SeqCst)
-                        {
-                            return Err(err);
-                        }
+                    Err(err) => {
                         task.failed_pages += 1;
                         if first_page_error.is_none() {
                             first_page_error = Some(format!("第 {} 页失败: {err:#}", idx + 1));
                         }
                     }
                 }
-                task.updated_at = now_millis();
-                let _ = self.extra_db.update_download_task(task);
-                self.emit_task(task);
+                self.save_progress(task, control)?;
             }
         }
 
         // Strict completeness guard: never fabricate completion when pages are missing.
-        if task.failed_pages > 0 || downloaded_files.len() < pages.len() {
+        if task.failed_pages > 0 || downloaded_files.len() < task.total_pages {
             let reason = first_page_error.unwrap_or_else(|| "部分图片页缺失".to_string());
             bail!(
                 "共 {} 页中有 {} 页下载失败（已完成 {} 页，可重试断点续传）：{}",
-                pages.len(),
-                task.failed_pages.max(pages.len().saturating_sub(downloaded_files.len())),
+                task.total_pages,
+                task.failed_pages
+                    .max(task.total_pages.saturating_sub(downloaded_files.len())),
                 downloaded_files.len(),
                 reason
             );
         }
 
         // Step 3: Pack into CBZ under data_dir/downloads, import into Library, and link chapter.
-        downloaded_files.sort_by_key(|(idx, _)| *idx);
+        downloaded_files.sort_by_key(|page| page.index);
         let downloads_dir = self.data_dir.join("downloads");
         let cbz_name = build_cbz_filename(task);
         let cbz_path = downloads_dir.join(cbz_name);
         let lib = Arc::clone(&self.library);
-        let metadata = ChapterMetadata {
-            source_id: task.source_id.clone(),
-            manga_id: task.manga_key.clone(),
-            manga_title: task.manga_title.clone(),
-            chapter_id: task.chapter_key.clone(),
-            chapter_title: task.chapter_title.clone(),
-            chapter_number: task.chapter_number,
-            volume_number: task.volume_number,
-        };
-        let work_dir_cleanup = work_dir.clone();
+        let metadata = crate::offline::metadata(task);
+        let expected_pages = task.total_pages;
+        let active = Arc::clone(&self.active);
+        let task_id = task.id.clone();
+        let ctl = control.clone();
+        ctl.check()?;
 
         let book_id = tokio::task::spawn_blocking(move || -> Result<String> {
             std::fs::create_dir_all(&downloads_dir)?;
@@ -575,31 +568,45 @@ impl DownloadManager {
                 let file = File::create(&tmp_cbz)
                     .with_context(|| format!("create archive {}", tmp_cbz.display()))?;
                 let mut writer = ZipWriter::new(file);
-                let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-                for (i, (_, page_path)) in downloaded_files.iter().enumerate() {
-                    let ext = page_path
+                let opts =
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+                for (i, page) in downloaded_files.iter().enumerate() {
+                    ctl.check()?;
+                    let ext = page
+                        .path
                         .extension()
                         .and_then(|e| e.to_str())
                         .unwrap_or("jpg");
                     let entry_name = format!("{:04}.{ext}", i + 1);
-                    let raw = std::fs::read(page_path)?;
+                    let raw = page.read()?;
                     writer.start_file(entry_name, opts)?;
                     writer.write_all(&raw)?;
                 }
                 writer.finish()?;
             }
-            if cbz_path.exists() {
-                let _ = std::fs::remove_file(&cbz_path);
+            // Pause is available until the last page is packed. Only the
+            // final publish and import are indivisible. Release the queue
+            // lock before doing any library I/O.
+            {
+                let mut active = active.lock();
+                ctl.check()?;
+                active.get_mut(&task_id).context("下载已移除")?.committing = true;
             }
+            // A prior attempt may already have imported its archive.
+            let cbz_path = if cbz_path.exists() {
+                downloads_dir.join(format!("retry-{:016x}.cbz", rand::random::<u64>()))
+            } else {
+                cbz_path
+            };
             std::fs::rename(&tmp_cbz, &cbz_path)
                 .with_context(|| format!("finalize archive {}", cbz_path.display()))?;
 
             let book = lib.import(&cbz_path).context("import downloaded CBZ")?;
-            // Link chapter metadata; ignore conflict only if already linked to the same chapter.
-            if let Err(link_err) = lib.link_chapter(&book.id, &metadata) {
-                log::warn!("link_chapter skipped for {}: {link_err:#}", book.id);
+            if book.page_count != expected_pages {
+                bail!("入库页数与下载目录不一致，未标记完成");
             }
-            let _ = std::fs::remove_dir_all(&work_dir_cleanup);
+            lib.link_downloaded_chapter(&book.id, &metadata)
+                .map_err(|_| anyhow::anyhow!("章节关联冲突，保留已有副本，请核对原卷"))?;
             Ok(book.id)
         })
         .await
@@ -608,9 +615,8 @@ impl DownloadManager {
         task.status = "completed".to_string();
         task.book_id = Some(book_id.clone());
         task.error = None;
-        task.updated_at = now_millis();
-        let _ = self.extra_db.update_download_task(task);
-        self.emit_task(task);
+        self.save_progress(task, control)?;
+        let _ = std::fs::remove_dir_all(&work_dir);
         self.sse.emit(
             "library_changed",
             serde_json::json!({
@@ -622,13 +628,30 @@ impl DownloadManager {
         Ok(())
     }
 
+    async fn verify_page(&self, bytes: Vec<u8>) -> Result<DecodedPage> {
+        // Four transfers may overlap; only one full bitmap is decoded at a
+        // time. Keep the permit even if a pause detaches the blocking job.
+        let permit = self.decoder.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            DecodedPage::new(bytes)
+        })
+        .await
+        .context("下载页解码任务失败")?
+    }
+
     async fn fetch_single_page(
         &self,
         source_id: &str,
         page: &UnifiedPage,
         control: &ActiveControl,
-    ) -> Result<Vec<u8>> {
-        if let Some(b64) = page.base64_data.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    ) -> Result<DecodedPage> {
+        if let Some(b64) = page
+            .base64_data
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let stripped = b64
                 .split_once("base64,")
                 .map(|(_, rest)| rest)
@@ -636,8 +659,7 @@ impl DownloadManager {
             let decoded = STANDARD
                 .decode(stripped)
                 .context("decode base64 page data")?;
-            validate_page_bytes(&decoded)?;
-            return Ok(decoded);
+            return self.verify_page(decoded).await;
         }
 
         let Some(url) = page.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
@@ -661,16 +683,13 @@ impl DownloadManager {
             let u = url.to_string();
             let headers = page.headers.clone();
             let attempt_res =
-                tokio::task::spawn_blocking(move || hub.fetch_image(&sid, &u, &headers)).await;
+                tokio::task::spawn_blocking(move || hub.fetch_page_image(&sid, &u, &headers)).await;
 
             match attempt_res {
-                Ok(Ok((bytes, _mime))) => {
-                    if let Err(val_err) = validate_page_bytes(&bytes) {
-                        last_err = val_err;
-                    } else {
-                        return Ok(bytes);
-                    }
-                }
+                Ok(Ok((bytes, _mime))) => match self.verify_page(bytes).await {
+                    Ok(page) => return Ok(page),
+                    Err(err) => last_err = err,
+                },
                 Ok(Err(err)) => {
                     last_err = err;
                 }
@@ -687,20 +706,6 @@ impl DownloadManager {
     }
 }
 
-fn find_cached_page(work_dir: &Path, idx: usize) -> Option<PathBuf> {
-    for ext in ["jpg", "png", "webp", "gif", "avif", "bin"] {
-        let candidate = work_dir.join(format!("page_{idx:05}.{ext}"));
-        if candidate.is_file() {
-            if let Ok(meta) = std::fs::metadata(&candidate) {
-                if meta.len() >= 16 {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    None
-}
-
 fn validate_page_bytes(bytes: &[u8]) -> Result<()> {
     if bytes.len() < 16 {
         bail!("downloaded payload too small ({} bytes)", bytes.len());
@@ -709,19 +714,24 @@ fn validate_page_bytes(bytes: &[u8]) -> Result<()> {
     if head.contains("<!doctype") || head.contains("<html") {
         bail!("received HTML error/challenge page instead of image");
     }
-    if detect_image_mime(bytes) == "application/octet-stream" {
-        // Fallback: try decoding header with `image` crate for exotic valid image formats.
-        let cursor = std::io::Cursor::new(bytes);
-        if image::ImageReader::new(cursor)
-            .with_guessed_format()
-            .ok()
-            .and_then(|r| r.format())
-            .is_none()
-        {
-            bail!("unrecognized image format in downloaded page");
+    // A successful HTTP status and a magic prefix do not prove that the
+    // response finished. Reject cut-off transfers before sealing them.
+    let mime = detect_image_mime(bytes);
+    let truncated = match mime {
+        "image/png" => !bytes
+            .windows(12)
+            .rev()
+            .any(|part| part == b"\0\0\0\0IEND\xaeB\x60\x82"),
+        "image/jpeg" => !bytes.windows(2).rev().any(|part| part == [0xff, 0xd9]),
+        "image/webp" => {
+            u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize > bytes.len() - 8
         }
+        _ => false,
+    };
+    if truncated {
+        bail!("图片传输不完整");
     }
-    Ok(())
+    yejian_core::validate_page_image(bytes).context("本地书库无法解码此页")
 }
 
 fn image_ext_for_bytes(bytes: &[u8]) -> &'static str {
@@ -729,8 +739,6 @@ fn image_ext_for_bytes(bytes: &[u8]) -> &'static str {
         "image/png" => "png",
         "image/jpeg" => "jpg",
         "image/webp" => "webp",
-        "image/gif" => "gif",
-        "image/avif" => "avif",
         _ => "jpg",
     }
 }

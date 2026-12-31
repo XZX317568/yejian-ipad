@@ -2,7 +2,7 @@ export const JOURNAL_PREFIX = 'sumi.migration-progress.v1:';
 
 // Keep the same public locator fields as the shelf store. Never journal signed
 // URLs or credentials in browser storage, even temporarily.
-function publicLocator(raw) {
+function publicLocator(raw, opaque = false) {
   const value = String(raw ?? '').trim();
   if (/[\u0000-\u001f\u007f-\u009f\\]/.test(value)
     || /^(bearer |cookie:|authorization:|basic |token=|password=|apikey=)/i.test(value)) return '';
@@ -19,6 +19,11 @@ function publicLocator(raw) {
       key = url.href;
     } catch { return ''; }
   } else if (path.includes('@') || /^(data|javascript):/i.test(path)) return '';
+  if (opaque) {
+    if (raw !== value || key !== path || value.includes('#') || /^(?:file|vbscript):/i.test(value)) return '';
+    if (at >= 0 && !query.split('&').every(pair => /^(?:id|mid|cid|manga_id|comic_id|chapter_id)=\d{1,20}$/.test(pair))) return '';
+    return value;
+  }
   const ids = [...new Set([...new URLSearchParams(query)].filter(([name, n]) =>
     /^(id|mid|cid|manga_id|comic_id|chapter_id)$/.test(name) && /^\d{1,20}$/.test(n))
     .map(([name, n]) => `${name}=${n}`))].sort();
@@ -51,12 +56,13 @@ export function createProgressOutbox({ storage, send, paused = () => false, inte
 
   function stage(id, { chapter, source_id, manga_key, keep_position }) {
     if (paused()) return false;
+    const opaque = source_id?.startsWith?.('aidoku:');
     const payload = {
-      chapter: { ...chapter, key: publicLocator(chapter.key) },
-      source_id: publicLocator(source_id), manga_key: publicLocator(manga_key),
+      chapter: { ...chapter, key: publicLocator(chapter.key, opaque) },
+      source_id: publicLocator(source_id), manga_key: publicLocator(manga_key, opaque),
       keep_position: Boolean(keep_position),
     };
-    if (!payload.source_id || !payload.manga_key) return false;
+    if (!payload.source_id || !payload.manga_key || (opaque && !payload.chapter.key)) return false;
     latest = Math.max(now(), latest + 1);
     payload.chapter.updated_ms = latest;
     const identity = slot(id, payload);

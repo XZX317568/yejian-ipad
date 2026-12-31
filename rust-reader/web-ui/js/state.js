@@ -66,11 +66,44 @@ function saveLocalUi(partial) {
 
 const initialLocal = loadLocalUi();
 
+// This is a device preference, not part of the shared AppSettings contract.
+export function resolveUiSystem(value, android) {
+  if (value === 'apple' || value === 'google') return value;
+  return android ? 'google' : 'apple';
+}
+
+let systemChosen = false;
+
+function applyUiSystem(value) {
+  store.uiSystem = value;
+  saveLocalUi({ uiSystem: value });
+  applyThemeDom();
+  store.notify('theme');
+}
+
+export async function restoreUiSystem() {
+  // Never delay rendering for a native callback, or undo a newer selection.
+  const saved = await bridge.getUiSystem().catch(() => null);
+  if (!systemChosen && (saved === 'apple' || saved === 'google') && saved !== store.uiSystem) {
+    applyUiSystem(saved);
+  }
+}
+
+export function setUiSystem(value) {
+  if ((value !== 'apple' && value !== 'google') || store.uiSystem === value) return;
+  systemChosen = true;
+  applyUiSystem(value);
+  bridge.setUiSystem(value).catch(() => {
+    showToast('界面已切换，但暂时无法保存到设备。', 'info');
+  });
+}
+
 export const store = {
-  // 主路由：library | updates | discover | settings | detail
-  route: 'library',
+  // 主路由：home | library | updates | discover | settings | detail
+  route: 'home',
   routeParams: {},
-  previousRoute: 'library',
+  previousRoute: 'home',
+  uiSystem: resolveUiSystem(initialLocal.uiSystem, bridge.isAndroidNative()),
 
   // 应用级主题设置（严格区分 dayTheme 与临时夜读 nightOverride，根治 E22）
   appSettings: {
@@ -126,6 +159,7 @@ export const store = {
 export function applyThemeDom() {
   const root = document.documentElement;
   const theme = VALID_THEMES.includes(store.appSettings.theme) ? store.appSettings.theme : 'warm_paper';
+  root.setAttribute('data-ui-system', store.uiSystem);
   root.setAttribute('data-theme', theme);
   root.setAttribute('data-night-override', store.appSettings.night_override ? '1' : '0');
   if (isMilkFrogSkin()) root.setAttribute('data-skin', 'milk_frog');
@@ -237,9 +271,9 @@ function syncToastStack() {
  * 语义化 Toast：弹簧入场 + 描边画出 ✓ / 轻摇 / 暖点图标 +
  * 多条层叠纵深 + 横滑滑走 + 成功触感（haptic）。
  */
-export function showToast(message, type = 'info', durationMs = 2800) {
+export function showToast(message, type = 'info', durationMs = 2800, signal) {
   const root = document.getElementById('toast-root');
-  if (!root || !message) return;
+  if (!root || !message || signal?.aborted) return;
   const el = document.createElement('div');
   el.className = `toast is-${type}`;
   if (isMilkFrogSkin()) {
@@ -302,7 +336,12 @@ export function showToast(message, type = 'info', durationMs = 2800) {
   el.addEventListener('pointerup', endDrag);
   el.addEventListener('pointercancel', endDrag);
 
-  const timer = setTimeout(() => removeToast(el), durationMs);
+  const dismiss = () => removeToast(el);
+  signal?.addEventListener('abort', dismiss, {once:true});
+  const timer = setTimeout(() => {
+    signal?.removeEventListener('abort', dismiss);
+    removeToast(el);
+  }, durationMs);
   toastExitTimers.set(el, timer);
   syncToastStack();
 }
@@ -503,6 +542,7 @@ export function syncIncognitoBanner() {
   if (typeof document === 'undefined') return;
   const active = Boolean(store.incognito);
   document.documentElement.classList.toggle('is-incognito', active);
+  store.notify('incognito');
   let bar = document.getElementById('incognito-banner');
   if (!active) {
     bar?.remove();
@@ -545,6 +585,8 @@ export function healthBadge(health) {
     case 'healthy': return { text: '正常', cls: 'badge-green' };
     case 'challenge_required': return { text: '需网页验证', cls: 'badge-amber' };
     case 'auth_required': return { text: '需登录', cls: 'badge-amber' };
+    case 'incomplete': return { text: '目录不全', cls: 'badge-amber' };
+    case 'disabled': return { text: '已停用', cls: 'badge-neutral' };
     case 'degraded': return { text: '限流/降级', cls: 'badge-amber' };
     case 'offline': return { text: '离线', cls: 'badge-red' };
     case 'broken': return { text: '源异常', cls: 'badge-red' };

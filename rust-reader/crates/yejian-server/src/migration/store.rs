@@ -213,7 +213,7 @@ fn apply(dir: &Path, batches: &[(&str, &[Entry])], preview: bool) -> Result<Valu
     let mut inputs = Vec::new();
     for &(format, entries) in batches {
         ensure!(
-            matches!(format, "Komikku" | "VeneraNext"),
+            matches!(format, "Komikku" | "VeneraNext" | "Aidoku"),
             "unknown backup format"
         );
         inputs.extend(entries.iter().map(|entry| (format, entry)));
@@ -263,7 +263,11 @@ fn apply(dir: &Path, batches: &[(&str, &[Entry])], preview: bool) -> Result<Valu
             ),
         };
         let mut changed = identity.register(&tx, &work.id)?;
-        changed |= chapters.add(&entry.chapters, Some(&identity.origin.format), false)?;
+        changed |= chapters.adopt_legacy_aidoku(&work)?;
+        let origin = &identity.origin;
+        let scope = (origin.format == "Aidoku")
+            .then_some((origin.source_id.as_str(), origin.key.as_str()));
+        changed |= chapters.add(&entry.chapters, Some(&origin.format), false, scope)?;
         changed |= work.add_origin(identity.origin);
         changed |= work.add_metadata(entry);
         let title = entry.title.trim();
@@ -377,9 +381,11 @@ pub(super) fn progress(
     manga_key: &str,
     keep_position: bool,
 ) -> anyhow::Result<()> {
+    let scope = source_id.strip_prefix("aidoku:").map(|s| (s, manga_key));
+    if scope.is_some() { super::aidoku::validate_identifier(manga_key)?; }
     let binding = Binding {
         source_id: locator(source_id),
-        manga_key: locator(manga_key),
+        manga_key: if scope.is_some() { manga_key.into() } else { locator(manga_key) },
     };
     ensure!(
         !binding.source_id.is_empty() && !binding.manga_key.is_empty(),
@@ -388,6 +394,7 @@ pub(super) fn progress(
     let mut db = open(dir)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let (mut work, mut chapters) = load(&tx, id)?;
+    chapters.adopt_legacy_aidoku(&work)?;
     let mut position = chapter.clone();
     if position.updated_ms <= 0 {
         position.updated_ms = std::time::SystemTime::now()
@@ -403,7 +410,7 @@ pub(super) fn progress(
     {
         return Ok(());
     }
-    if !chapters.add(std::slice::from_ref(&position), None, keep_position)? {
+    if !chapters.add(std::slice::from_ref(&position), None, keep_position, scope)? {
         return Ok(());
     }
     if work.binding.as_ref() != Some(&binding) {

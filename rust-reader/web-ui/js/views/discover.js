@@ -4,9 +4,18 @@
    严格遵循：IME compositionend 防护(E18) / generation 守卫 / Cloudflare 友好过盾(E19)
    ========================================================================== */
 
+import { filterRequest, typedFilters } from './source-filter-sheet.js';
+import { classicDiscover, mountDiscoverStyle, renderFolioDiscover } from './folio-discover.js';
+import { serverPosition, shelfSourceReady } from './server-shelf.js';
+import { linkedReaderOptions, rememberEditions } from './folio-links.js';
+import { bindCatalog, editionPicker, mountDetailStyle, workHtml } from './folio-discover-detail.js';
+import { createCatalog, createChapterQueue, taskIndex } from './folio-chapter-catalog.js';
+import { catalogTasks, watchCatalog } from './folio-downloaded.js';
+import { getVaultBookIds } from './library-vault.js';
 import { api } from '../api.js';
 import { buildDedupGroups, canTransfer, mergeRetry } from './discover-aggregation.js';
 import { bridge } from '../bridge.js';
+import { groupChoice, groupRows, groupWork } from './reading-group.js';
 import { iconHtml } from '../icons.js';
 import { haptic, burstParticles, prefersReducedMotion } from '../motion.js';
 import { milkFrogMark, frogInteractiveArt, bindFrogInteractions } from '../mugi.js';
@@ -25,6 +34,7 @@ import {
 } from './discover-network.js';
 import {
   makeOnlineWorkKey,
+  latestChapter,
   normalizeChaptersForReading,
   resolveOnlineResumeTarget,
   syncOnlineWorkInStore,
@@ -56,6 +66,7 @@ const viewState = {
   browseError: null,
   listings: [],
   filterSpecs: [],
+  filterSheet: null,
 };
 
 let currentDedupGroups = [];
@@ -163,8 +174,15 @@ export function openOnlineMangaModal(
   sourceId,
   mangaSummary,
   actions,
-  { backupCandidates = [], primaryMeta = null, autoFailover = true } = {},
+  { backupCandidates = [], primaryMeta = null, autoFailover = true, serverEntry = null, chooseGroup = false } = {},
 ) {
+  const folio = !classicDiscover();
+  let stopCatalog;
+  if (folio) {
+    mountDiscoverStyle();
+    mountDetailStyle();
+  }
+  let closed = false;
   const candidates = [
     {
       ...primaryMeta,
@@ -179,11 +197,25 @@ export function openOnlineMangaModal(
   ];
 
   openModal({
-    title: mangaSummary.title || '在线漫画详情',
+    title: folio ? '作品详情' : mangaSummary.title || '在线漫画详情',
+    onClose: () => { closed = true; stopCatalog?.(); },
     wide: true,
     bodyHtml: `<div id="online-manga-body"><div class="empty-state online-modal-loading"><div class="spinner"></div><p class="empty-desc online-modal-loading-desc">正在拉取作品详情与章节…</p></div></div>`,
     onMount: async (panel, close) => {
       const body = panel.querySelector('#online-manga-body');
+      if (folio) body.classList.add('fd', 'fd-detail');
+      let saving = false;
+      if (folio && !store.networkConfig) {
+        api.getNetworkConfig().then(res => {
+          if (!res?.config || store.networkConfig) return;
+          store.networkConfig = res.config;
+          const pin = body.querySelector('#fd-pin');
+          if (!closed && pin && !pin.disabled && res.config.source_priorities?.[candidates[activeIdx].source_id] > 0) {
+            pin.setAttribute('aria-pressed', 'true');
+            pin.textContent = '取消首选';
+          }
+        }).catch(() => {});
+      }
       let activeIdx = 0;
       let loadGeneration = 0;
       let primary = candidates[0];
@@ -191,6 +223,7 @@ export function openOnlineMangaModal(
       const chapterCounts = new Map();
 
       const renderCandidateSwitcher = () => {
+        if (folio) return editionPicker(candidates, activeIdx, chapterCounts);
         if (candidates.length <= 1) return '';
         return `
           <div class="online-backup-bar" aria-label="手动切换适配器">
@@ -209,8 +242,9 @@ export function openOnlineMangaModal(
       };
 
       const load = async (allowAutoFailover = false) => {
+        stopCatalog?.();
         const generation = ++loadGeneration;
-        const current = () => generation === loadGeneration && body.isConnected;
+        const current = () => !closed && generation === loadGeneration && body.isConnected;
         const cur = candidates[activeIdx];
         const curSourceId = cur.source_id;
         const curSummary = cur.manga;
@@ -233,7 +267,35 @@ export function openOnlineMangaModal(
               : Promise.resolve(null),
           ]);
           if (!current()) return;
+          // Expand saved editions even when the current source cannot load chapters.
+          const workState = stateResult.status === 'fulfilled' ? stateResult.value : null;
+          const linked = folio ? linkedReaderOptions({
+            source_id: curSourceId, source_name: cur.source_name, manga_key: curSummary.key,
+            title: curSummary.title, viewer: curSummary.viewer,
+          }, workState?.links) : null;
+          if (linked) {
+            for (const item of workState?.links?.editions || []) {
+              if (!item.source_id || !item.manga_key) continue;
+              const existing = candidates.find(c => c.source_id === item.source_id && c.manga.key === item.manga_key);
+              if (existing) {
+                if (existing.source_name === existing.source_id && item.source_name) existing.source_name = item.source_name;
+              } else {
+                candidates.push({
+                  source_id: item.source_id, source_name: item.source_name || item.source_id,
+                  manga: { key: item.manga_key, title: item.title || curSummary.title },
+                });
+              }
+            }
+          }
           const info = detail.value?.manga || detail.value;
+          // Chapters and progress were already requested for curSummary. Never
+          // adopt a different work from a stale or inconsistent detail response.
+          if (detail.reason?.code === 'manga_identity_mismatch'
+              || (info?.key && info.key !== curSummary.key)
+              || (info?.source_id && info.source_id !== curSourceId)) {
+            throw Object.assign(new Error('来源返回的作品与所选作品不符。请重试或返回目录重新选择。'),
+              { code: 'manga_identity_mismatch' });
+          }
           const detailError = !info?.title && (detail.reason || new Error('未获取到作品详情'));
           const manga = detailError ? curSummary : info;
           const automaticBackup = allowAutoFailover && activeIdx > 0;
@@ -256,16 +318,46 @@ export function openOnlineMangaModal(
           const cover = manga.cover_url ? api.proxyImageUrl(curSourceId, manga.cover_url) : '';
           const authors = Array.isArray(manga.authors) ? manga.authors.join(' / ') : (manga.author || '');
           const tags = Array.isArray(manga.tags) ? manga.tags : [];
-          const mangaKey = manga.key || curSummary.key;
-          const workState = stateResult.status === 'fulfilled' ? stateResult.value : null;
+          const mangaKey = curSummary.key;
           let inLibrary = Boolean(workState?.in_library);
           let savedWork = workState?.work || null;
           let chapterStates = { ...(workState?.chapters || {}) };
           let reverseList = false;
 
-          const startRead = (idx, explicitPage = null) => {
+          async function rememberCurrent() {
+            await rememberEditions({ active: cur, candidates });
+          }
+
+          const fromServer = folio && activeIdx === 0 && serverEntry;
+          if (fromServer && (mangaKey !== serverEntry.manga.key || curSourceId !== serverEntry.manga.source_id))
+            throw Error('作品身份已变化，请刷新服务器书架');
+          const serverTarget = fromServer && serverPosition(serverEntry,curSourceId,mangaKey,chapters);
+          const verifyServer = fromServer ? async signal => {
+            if (!await shelfSourceReady(serverEntry, signal)) {
+              throw Error('来源已停用或移除，请返回发现。');
+            }
+          } : null;
+          if (verifyServer) {
+            await verifyServer();
+            if (!current()) return;
+          }
+          const startRead = async (idx, explicitPage = null, remote = null) => {
             const ch = chapters[idx];
-            if (!ch) return;
+            if (!ch || saving || !current()) return;
+            if (folio) {
+              saving = true;
+              try {
+                if (verifyServer) await verifyServer();
+                if (!current()) return;
+                if (!remote) await rememberCurrent();
+              } catch (err) {
+                if (current()) showToast(verifyServer ? err.message : '未能保存版本关联，请重试', 'error');
+                return;
+              } finally {
+                saving = false;
+              }
+              if (!current()) return;
+            }
             const st = chapterStates[ch.key];
             const autoPage = (st && !st.completed && !st.explicitly_unread)
               ? Math.max(0, Number(st.current_page) || 0)
@@ -274,7 +366,11 @@ export function openOnlineMangaModal(
             const pageFraction = savedWork?.last_chapter_key === ch.key && startPage === (savedWork?.last_page ?? -1)
               ? (Number(savedWork?.last_page_fraction) || 0)
               : 0;
-            const ordered = normalizeChaptersForReading(chapters, idx);
+            const route = groupRows(chapters, catalog?.group);
+            const routeIdx = route.indexOf(ch);
+            if (routeIdx < 0 && !remote) return;
+            const ordered = routeIdx < 0 ? {chapters:[ch],chapterIndex:0}
+              : normalizeChaptersForReading(route, routeIdx);
             close();
             actions.openReader({
               online: true,
@@ -291,15 +387,31 @@ export function openOnlineMangaModal(
               chapters: ordered.chapters,
               chapterIndex: ordered.chapterIndex,
               startPage,
-              pageFraction,
+              expectedPageCount: remote ? remote.count :
+                st?.page_count || (savedWork?.last_chapter_key === ch.key ? savedWork.last_page_count : 0),
+              pageFraction: remote ? 0 : pageFraction,
+              serverResume: Boolean(remote),
+              verifyServer,
+              visualAnchor: remote ? 'server' : stateResult.status === 'rejected' ? 'unverified' :
+                (st?.completed || st?.explicitly_unread ? null :
+                  st?.visual_anchor || (savedWork?.last_chapter_key === ch.key ? savedWork.visual_anchor : null)),
               viewerHint: manga.viewer || '',
               knownChapterKeys: chapters.map((c) => c.key),
-              backupCandidates: candidates.filter((candidate) => canTransfer(cur, candidate, manga)),
+              ...(folio ? {
+                stableSourceId: linked.stableSourceId,
+                stableMangaKey: linked.stableMangaKey,
+                sourceName: cur.source_name,
+                sourceManga: { ...curSummary, ...manga, key: mangaKey },
+              } : {}),
+              backupCandidates: candidates.filter((candidate) => folio
+                ? candidate !== cur : canTransfer(cur, candidate, manga)),
             });
           };
 
-          const enqueue = async (ch, priority = false) => {
-            await api.enqueueDownload({
+          const enqueue = async (ch, priority = false, batch = false) => {
+            if (verifyServer) await verifyServer();
+            if (!current()) throw Error('已离开作品详情');
+            const result = await api.enqueueDownload({
               source_id: curSourceId,
               manga_key: mangaKey,
               manga_title: manga.title,
@@ -308,23 +420,52 @@ export function openOnlineMangaModal(
               chapter_number: ch.chapter_number ?? null,
               volume_number: ch.volume_number ?? null,
               priority_read: priority,
-            });
+            }, { silent: batch });
+            if (batch) {
+              const task = result?.task;
+              if (task?.source_id !== curSourceId || task.manga_key !== mangaKey || task.chapter_key !== ch.key
+                || !['queued','downloading','completed'].includes(task.status)) throw Error('下载未确认');
+              return task;
+            }
             haptic('light');
             showToast(`已加入下载队列：${ch.title || ch.key}`, 'success');
           };
 
+          const catalog = folio ? createCatalog(taskIndex((store.downloads || [])
+            .filter(t => !['completed','done'].includes(t.status)), curSourceId, mangaKey)) : null;
+          if (catalog) catalog.group = workState?.reading_group || null;
+          let paintCatalog;
+          const queue = folio && chapters.length ? createChapterQueue({
+            catalog, source: curSourceId, manga: mangaKey, current,
+            requireInventory: true,
+            fetchTasks: () => catalogTasks(api, getVaultBookIds, curSourceId, mangaKey),
+            enqueue: ch => enqueue(ch, false, true),
+            paint: () => paintCatalog?.(), notify: showToast,
+          }) : null;
+
           const renderLoadedDetail = () => {
-            const resumeTarget = resolveOnlineResumeTarget(chapters, savedWork, chapterStates);
+            if (!current()) return;
+            const reading = groupRows(chapters, catalog?.group);
+            const activeWork = catalog?.group ? groupWork(reading, savedWork, chapterStates) : savedWork;
+            const target = resolveOnlineResumeTarget(reading, activeWork, chapterStates);
+            const resumeTarget = target && { ...target, index: chapters.indexOf(target.chapter) };
             const primaryLabel = resumeTarget?.mode === 'resume'
               ? `继续阅读 · ${resumeTarget.chapter.title || (resumeTarget.chapter.chapter_number != null ? `第 ${resumeTarget.chapter.chapter_number} 话` : `第 ${resumeTarget.index + 1} 章`)}${resumeTarget.startPage > 0 ? ` P.${resumeTarget.startPage + 1}` : ''}`
               : (resumeTarget?.mode === 'next'
                 ? `续看下一话 · ${resumeTarget.chapter.title || (resumeTarget.chapter.chapter_number != null ? `第 ${resumeTarget.chapter.chapter_number} 话` : '')}`
                 : '在线阅读');
-            const orderedChapters = reverseList
-              ? chapters.map((ch, idx) => ({ ch, idx })).reverse()
-              : chapters.map((ch, idx) => ({ ch, idx }));
+            const allowed = new Set(reading);
+            const orderedChapters = chapters.map((ch, idx) => ({ ch, idx })).filter(row => allowed.has(row.ch));
+            if (reverseList) orderedChapters.reverse();
 
-            body.innerHTML = `
+            const pinned = store.networkConfig?.source_priorities?.[curSourceId] > 0;
+            body.innerHTML = folio ? workHtml({
+              cur, manga, authors, tags, picker: renderCandidateSwitcher(), inLibrary,
+              orderedChapters, reverseList, resumeTarget, savedWork, chapterStates, catalog, chapters,
+              reading, groupLast: activeWork?.last_chapter_key,
+              detailError, stateError: stateResult.status === 'rejected', pinned, serverTarget,
+              serverUnavailable: fromServer && !serverTarget && (serverEntry.resume || serverEntry.position_unavailable),
+            }) : `
               ${renderCandidateSwitcher()}
               ${detailError ? '<p class="field-hint online-detail-fallback-hint">详情获取失败，当前显示搜索摘要。</p>' : ''}
               <div class="detail-layout online-detail-layout">
@@ -430,6 +571,49 @@ export function openOnlineMangaModal(
               `}
             `;
 
+            body.querySelector('#fd-state-retry')?.addEventListener('click', () => load(false));
+            body.querySelector('[data-fd-voice]')?.addEventListener('change', async ({currentTarget:select}) => {
+              if (!current() || catalog.busy || saving) {
+                select.value = catalog.group?.name || '';
+                return;
+              }
+              saving = catalog.changing = select.disabled = true;
+              const host = body.querySelector('.fd-catalog');
+              if (host) host.inert = true;
+              try {
+                const choice = groupChoice(chapters,select.value);
+                const result = store.incognito ? {persisted:false}
+                  : await api.setReadingGroup(curSourceId, mangaKey, choice);
+                if (!current()) return;
+                if (!result.persisted) showToast('无痕阅读，仅本次使用', 'info');
+                catalog.group = choice;
+                catalog.selected.clear();
+                catalog.selecting = false;
+                catalog.limit = createCatalog().limit;
+              } catch {
+                if (current()) showToast('未能切换译组，请重试', 'error');
+              } finally {
+                saving = catalog.changing = false;
+                if (current()) renderLoadedDetail();
+              }
+            });
+            body.querySelector('#fd-pin')?.addEventListener('click', async ({ currentTarget: btn }) => {
+              const wasPinned = btn.getAttribute('aria-pressed') === 'true';
+              btn.disabled = true;
+              try {
+                await quickPinSourcePriority(curSourceId, wasPinned ? 0 : 30);
+                showToast(wasPinned ? '已取消首选' : '下次搜索将优先推荐这个来源', 'success');
+                renderLoadedDetail();
+              } catch {
+                btn.disabled = false;
+                showToast('未能更新首选来源', 'error');
+              }
+            });
+
+            body.querySelector('[data-server-read]')?.addEventListener('click', () => {
+              if (serverTarget) startRead(serverTarget.index, serverTarget.page, serverTarget);
+            });
+
             body.querySelector('#online-read-first')?.addEventListener('click', () => {
               if (resumeTarget) startRead(resumeTarget.index, resumeTarget.startPage);
               else startRead(chapters.length - 1);
@@ -437,10 +621,15 @@ export function openOnlineMangaModal(
 
             body.querySelector('#online-toggle-shelf')?.addEventListener('click', async (ev) => {
               const btn = ev.currentTarget;
+              if (saving || !current()) return;
+              saving = true;
               btn.disabled = true;
               try {
                 if (!inLibrary) {
-                  const latest = chapters[0] || null;
+                  if (verifyServer) await verifyServer();
+                  if (!current()) return;
+                  if (folio) await rememberCurrent();
+                  const latest = latestChapter(chapters);
                   const res = await api.upsertOnlineWork({
                     source_id: curSourceId,
                     manga_key: mangaKey,
@@ -481,34 +670,43 @@ export function openOnlineMangaModal(
               } catch {
                 showToast('操作失败，请稍后重试', 'error');
                 btn.disabled = false;
+              } finally {
+                saving = false;
               }
             });
 
             body.querySelector('#online-sort-chapters')?.addEventListener('click', () => {
+              if (catalog?.changing) return;
               reverseList = !reverseList;
               haptic('light');
               renderLoadedDetail();
             });
 
-            body.querySelector('#online-dl-all')?.addEventListener('click', async (ev) => {
-              ev.currentTarget.disabled = true;
+            if (queue) {
+              paintCatalog = bindCatalog({
+                body, chapters, orderedChapters, catalog, queue, current,
+                states: chapterStates, reading, last: activeWork?.last_chapter_key,
+                stateError: stateResult.status === 'rejected',
+              });
+            } else if (!folio) body.querySelector('#online-dl-all')?.addEventListener('click', async (ev) => {
+              const button = ev.currentTarget;
+              button.disabled = true;
               const subset = chapters.slice(0, 5);
-              for (const ch of subset) {
-                await api.enqueueDownload({
-                  source_id: curSourceId,
-                  manga_key: mangaKey,
-                  manga_title: manga.title,
-                  chapter_key: ch.key,
-                  chapter_title: ch.title || ch.key,
-                  chapter_number: ch.chapter_number ?? null,
-                  volume_number: ch.volume_number ?? null,
-                  priority_read: false,
-                }, { silent: true });
+              let queued = 0;
+              try {
+                for (const ch of subset) {
+                  await enqueue(ch, false, true);
+                  queued++;
+                }
+                showToast(`已将 ${queued} 话加入下载队列`, 'success');
+              } catch {
+                button.disabled = false;
+                showToast(`已加入 ${queued} 话，余下章节下载失败`, 'error');
               }
-              showToast(`已将 ${subset.length} 话加入下载队列`, 'success');
             });
 
             body.onclick = async (ev) => {
+              if (catalog?.changing || !current()) return;
               const toggleReadBtn = ev.target.closest('[data-online-toggle-read]');
               if (toggleReadBtn) {
                 ev.stopPropagation();
@@ -541,8 +739,11 @@ export function openOnlineMangaModal(
                 ev.stopPropagation();
                 dBtn.disabled = true;
                 const idx = Number(dBtn.getAttribute('data-online-dl-idx'));
+                if (queue) return queue.submit(() => [chapters[idx]]);
                 try {
                   await enqueue(chapters[idx], false);
+                } catch {
+                  showToast('未能加入下载队列', 'error');
                 } finally {
                   dBtn.disabled = false;
                 }
@@ -556,9 +757,19 @@ export function openOnlineMangaModal(
           };
 
           renderLoadedDetail();
+          if (chooseGroup && activeIdx === 0) {
+            const picker = body.querySelector('[data-fd-voice]');
+            picker?.focus({preventScroll:true});
+            picker?.scrollIntoView({block:'center'});
+          }
+          if (queue) {
+            stopCatalog = watchCatalog({queue, current, catalog, source:curSourceId, manga:mangaKey, paint:()=>paintCatalog?.()});
+            queue.refresh().then(() => paintCatalog?.());
+          }
         } catch (err) {
           if (!current()) return;
-          const nextIdx = nextBackup();
+          const mismatch = err.code === 'manga_identity_mismatch';
+          const nextIdx = mismatch ? -1 : nextBackup();
           if (nextIdx >= 0) {
             activeIdx = nextIdx;
             return load(true);
@@ -574,7 +785,7 @@ export function openOnlineMangaModal(
               </div>
               <div class="page-actions">
                 ${isCf ? `<button type="button" class="btn btn-primary btn-sm" id="online-cf-verify">网页验证</button>` : ''}
-                <button type="button" class="btn btn-secondary btn-sm" id="online-open-net-center">检查网络与验证设置</button>
+                ${mismatch ? '' : '<button type="button" class="btn btn-secondary btn-sm" id="online-open-net-center">检查网络与验证设置</button>'}
                 <button type="button" class="btn btn-secondary btn-sm" id="online-retry">重试</button>
               </div>
             </div>
@@ -593,7 +804,7 @@ export function openOnlineMangaModal(
         const button = event.target.closest('[data-switch-candidate]');
         if (!button) return;
         const index = Number(button.getAttribute('data-switch-candidate'));
-        if (!candidates[index]) return;
+        if (!candidates[index] || saving) return;
         activeIdx = index;
         load(false);
       });
@@ -619,12 +830,13 @@ export async function openMigrationModal({
   const enabledSources = store.sources.filter((s) => s.enabled !== false && s.id !== fromSourceId);
   let selectedTargetSource = enabledSources[0]?.id || '';
   let searchEntries = [];
-  let selectedManga = null;
-  let targetChapters = [];
-  let previewData = null;
+  let requestId = 0;
+  let confirmedRequest = null;
+  let applying = false;
+  let closed = false;
 
   openModal({
-    title: `无损换源迁移 · ${mangaTitle || '选择目标'}`,
+    title: `换源迁移 · ${mangaTitle || '选择目标'}`,
     wide: true,
     bodyHtml: `
       <div id="migrate-wizard">
@@ -648,9 +860,10 @@ export async function openMigrationModal({
       </div>
     `,
     footerHtml: `
-      <button type="button" class="btn btn-secondary" data-modal-close>取消</button>
-      <button type="button" class="btn btn-primary" id="mig-apply-btn" disabled>确认无损迁移</button>
+      <button type="button" class="btn btn-secondary" id="mig-cancel" data-modal-close>取消</button>
+      <button type="button" class="btn btn-primary" id="mig-apply-btn" disabled>追更并迁移</button>
     `,
+    onClose: () => { closed = true; ++requestId; },
     onMount: (panel, close) => {
       const srcSelect = panel.querySelector('#mig-target-src');
       const queryInput = panel.querySelector('#mig-query');
@@ -658,18 +871,27 @@ export async function openMigrationModal({
       const previewBox = panel.querySelector('#mig-preview-box');
       const applyBtn = panel.querySelector('#mig-apply-btn');
 
+      const searchBtn = panel.querySelector('#mig-search-btn');
       srcSelect?.addEventListener('change', () => {
+        ++requestId;
         selectedTargetSource = srcSelect.value;
+        confirmedRequest = null;
+        searchEntries = [];
+        candBox.innerHTML = previewBox.innerHTML = '';
+        applyBtn.disabled = true;
       });
 
       const runTargetSearch = async () => {
         const q = queryInput.value.trim();
-        if (!selectedTargetSource || !q) return;
+        if (applying || !selectedTargetSource || !q) return;
+        const generation = ++requestId;
+        confirmedRequest = null;
         candBox.innerHTML = `<div style="display:flex;align-items:center;gap:8px;padding:10px 0;"><span class="spinner"></span><span>正在目标源搜索…</span></div>`;
         previewBox.innerHTML = '';
         applyBtn.disabled = true;
         try {
           const res = await api.browseSource(selectedTargetSource, { query: q, page: 1 });
+          if (generation !== requestId) return;
           searchEntries = Array.isArray(res?.entries) ? res.entries : [];
           if (!searchEntries.length) {
             candBox.innerHTML = `<p class="field-hint">目标源未找到匹配结果，请尝试缩短关键词。</p>`;
@@ -684,6 +906,7 @@ export async function openMigrationModal({
             </div>
           `;
         } catch (err) {
+          if (generation !== requestId) return;
           candBox.innerHTML = `<div class="diag-card is-error"><div class="diag-copy"><p class="diag-msg">${esc(err.message)}</p></div></div>`;
         }
       };
@@ -697,22 +920,23 @@ export async function openMigrationModal({
         const matchLabel = (k) => ({
           exact_number: ['精确匹配', 'badge-green'],
           volume_chapter: ['卷+章匹配', 'badge-green'],
-          title_fuzzy: ['标题模糊匹配', 'badge-amber'],
+          title_fuzzy: ['待核对', 'badge-amber'],
           unmatched: ['未匹配(保留原记录)', 'badge-neutral'],
         }[k] || [k, 'badge-neutral']);
 
         const stateLabel = (s) => ({
-          completed: '保持已读',
-          in_progress: '保留半读页码(绝不误标已读)',
-          explicitly_unread: '保留手动未读标记',
+          completed: '已读',
+          in_progress: '读到一半，位置保留在原作',
+          explicitly_unread: '手动未读',
           untouched: '未读',
         }[s] || s);
 
         previewBox.innerHTML = `
-          <div class="field-label" style="margin-bottom:8px;">3. 迁移差异预览（零丢进度保护）</div>
+          <div class="field-label" style="margin-bottom:8px;">3. 核对章节</div>
+          <p class="field-hint">原作和原追更都会保留。只补上目标缺少的已读和手动未读标记，有歧义的章节和半读位置需重新确认。</p>
           <div class="migrate-summary">
             <div class="migrate-stat"><div class="migrate-stat-val">${exactCount}</div><div class="migrate-stat-label">精确匹配</div></div>
-            <div class="migrate-stat"><div class="migrate-stat-val">${fuzzyCount}</div><div class="migrate-stat-label">模糊匹配</div></div>
+            <div class="migrate-stat"><div class="migrate-stat-val">${fuzzyCount}</div><div class="migrate-stat-label">待核对</div></div>
             <div class="migrate-stat"><div class="migrate-stat-val">${unmatched}</div><div class="migrate-stat-label">未匹配保留</div></div>
           </div>
           <div class="migrate-list">
@@ -722,7 +946,7 @@ export async function openMigrationModal({
                 <div class="migrate-row">
                   <div class="migrate-row-copy">
                     <div><strong>${esc(it.old_chapter_id)}</strong> → ${esc(it.new_chapter_key || '保留在原源历史')}</div>
-                    <div class="field-hint">进度保留策略：${esc(stateLabel(it.preserve_read_state))}</div>
+                    <div class="field-hint">原作状态：${esc(stateLabel(it.preserve_read_state))}</div>
                     ${it.warning ? `<div class="migrate-row-warn">${esc(it.warning)}</div>` : ''}
                   </div>
                   <span class="badge ${mc}">${esc(ml)}</span>
@@ -733,56 +957,88 @@ export async function openMigrationModal({
         `;
       };
 
-      panel.querySelector('#mig-search-btn')?.addEventListener('click', runTargetSearch);
+      searchBtn?.addEventListener('click', runTargetSearch);
       candBox.addEventListener('click', async (e) => {
         const pick = e.target.closest('[data-mig-pick]');
-        if (!pick) return;
-        const idx = Number(pick.getAttribute('data-mig-pick'));
-        selectedManga = searchEntries[idx];
+        if (!pick || applying) return;
+        const selectedManga = searchEntries[Number(pick.getAttribute('data-mig-pick'))];
+        if (!selectedManga) return;
+        const generation = ++requestId;
+        confirmedRequest = null;
         candBox.querySelectorAll('[data-mig-pick]').forEach((el) => el.classList.remove('active'));
         pick.classList.add('active');
-        previewBox.innerHTML = `<div style="display:flex;align-items:center;gap:8px;"><span class="spinner"></span><span>正在计算章节对照预览…</span></div>`;
+        previewBox.innerHTML = `<div role="status"><span class="spinner"></span> 正在核对章节…</div>`;
         applyBtn.disabled = true;
         try {
           const chRes = await api.getSourceChapters(selectedTargetSource, selectedManga.key);
-          targetChapters = Array.isArray(chRes?.chapters) ? chRes.chapters : (Array.isArray(chRes) ? chRes : []);
-          previewData = await api.previewMigration({
+          if (generation !== requestId) return;
+          const targetChapters = Array.isArray(chRes?.chapters) ? chRes.chapters : chRes;
+          if (!Array.isArray(targetChapters) || !targetChapters.length) {
+            throw new Error('目标作品没有可用章节，请选择其他版本。');
+          }
+          const request = {
             from_source_id: fromSourceId,
             from_manga_key: fromMangaKey || bookId || '',
             to_source_id: selectedTargetSource,
             to_manga_key: selectedManga.key,
             to_title: selectedManga.title,
             to_cover_url: selectedManga.cover_url || null,
-            old_chapters: chapters,
+            old_chapters: chapters.map((ch) => ({ ...ch })),
             new_chapters: targetChapters,
-          });
-          renderPreview(previewData);
+            remove_old_follow: false,
+          };
+          const preview = await api.previewMigration(request);
+          if (generation !== requestId) return;
+          if (preview?.from_source_id !== request.from_source_id || preview.to_source_id !== request.to_source_id
+              || !Array.isArray(preview.items) || preview.items.length !== request.old_chapters.length) {
+            throw new Error('预览与当前作品不一致，请重新选择目标。');
+          }
+          renderPreview(preview);
+          confirmedRequest = request;
           applyBtn.disabled = false;
         } catch (err) {
-          previewBox.innerHTML = `<div class="diag-card is-error"><div class="diag-copy"><p class="diag-msg">${esc(err.message)}</p></div></div>`;
+          if (generation !== requestId) return;
+          previewBox.innerHTML = `<div role="alert" class="diag-card is-error"><p class="diag-msg">${esc(err.message)}</p></div>`;
         }
       });
 
       applyBtn?.addEventListener('click', async () => {
-        if (!previewData || !selectedManga) return;
-        applyBtn.disabled = true;
+        if (!confirmedRequest || applying) return;
+        const request = confirmedRequest;
+        applying = true;
+        applyBtn.disabled = srcSelect.disabled = searchBtn.disabled = true;
         try {
-          await api.applyMigration({
-            from_source_id: fromSourceId,
-            from_manga_key: fromMangaKey || bookId || '',
-            to_source_id: selectedTargetSource,
-            to_manga_key: selectedManga.key,
-            to_title: selectedManga.title,
-            to_cover_url: selectedManga.cover_url || null,
-            old_chapters: chapters,
-            new_chapters: targetChapters,
-            remove_old_follow: false,
-          });
+          const result = await api.applyMigration(request);
+          if (!result?.ok || typeof result.complete !== 'boolean') {
+            throw new Error('未收到完整的换源结果，请检查追更和阅读记录。');
+          }
+          const summary = [`已追更「${request.to_title}」，写入 ${result.migrated_chapters} 章`];
+          if (result.already_present) summary.push(`已有相同记录 ${result.already_present} 章`);
+          if (result.conflicts) summary.push(`冲突 ${result.conflicts} 章，保留现有记录`);
+          if (result.needs_confirmation) summary.push(`待核对章节或画面 ${result.needs_confirmation} 章`);
+          if (result.preserved_unmatched) summary.push(`未匹配 ${result.preserved_unmatched} 章`);
+          if (result.omitted_source_chapters) summary.push(`本次未包含 ${result.omitted_source_chapters} 章`);
+          confirmedRequest = null;
           haptic('medium');
-          close();
-          showToast(`已完成无损迁移至「${selectedManga.title}」`, 'success');
-        } catch {
-          applyBtn.disabled = false;
+          if (result.complete || closed) {
+            if (!closed) close();
+            showToast(summary.join('；'), result.complete ? 'success' : 'info');
+          } else {
+            previewBox.innerHTML = `
+              <div role="status">
+                <strong>${esc(summary[0])}</strong>
+                ${summary.slice(1).map((line) => `<p>${esc(line)}</p>`).join('')}
+                <p class="field-hint">原记录和追更已保留。请在目标版本中核对章节和阅读位置。</p>
+              </div>`;
+            candBox.querySelectorAll('[data-mig-pick]').forEach((el) => { el.disabled = true; });
+            queryInput.disabled = true;
+            applyBtn.hidden = true;
+            panel.querySelector('#mig-cancel').textContent = '完成';
+          }
+        } catch (err) {
+          applying = false;
+          applyBtn.disabled = srcSelect.disabled = searchBtn.disabled = false;
+          showToast(err.message || '换源未完成，请重新预览后重试。', 'error');
         }
       });
     },
@@ -832,7 +1088,7 @@ const source = {
       key,
       title: '示例作品',
       authors: ['示例作者'],
-      description: '这是一个可直接导入 Sumi QuickJS 沙盒测试的最小标准 JS 源骨架。',
+      description: '这是一个可直接导入页间 QuickJS 沙盒测试的最小标准 JS 源骨架。',
       status: 'ongoing',
       tags: ['示例'],
     };
@@ -897,7 +1153,7 @@ function openOnboardingGuideModal(onUpdated) {
     wide: true,
     bodyHtml: `
       <div class="onboarding-guide">
-        <p class="onboarding-lead">Sumi 原生支持三大漫画源生态，按需选择以下任意方式即可快速接入，之后搜一次就能找遍所有地方。</p>
+        <p class="onboarding-lead">页间支持多种漫画源，按需选择以下任意方式即可快速接入，之后搜一次就能找遍所有地方。</p>
 
         <article class="onboarding-card">
           <div class="onboarding-card-head">
@@ -1411,7 +1667,23 @@ function renderSingleSourceBrowse(source) {
   `;
 }
 
-export async function renderDiscoverView(container, actions, { skipFetch = false } = {}) {
+export async function renderDiscoverView(container, actions, { skipFetch = false, openSample } = {}) {
+  if (!classicDiscover()) {
+    return renderFolioDiscover(container, {
+      initialQuery: store.routeParams?.query,
+      reconnect: store.routeParams?.reconnect,
+      refresh: skipFetch ? null : refreshSourcesData,
+      sources: () => store.sources,
+      servers: () => store.suwayomiServers,
+      openSample,
+      reload: key => renderDiscoverView(container, actions, { openSample: key }),
+      manage: openManageSourcesDrawer,
+      settings: openNetworkCenterModal,
+      filters: openFiltersDrawer,
+      verify: openWebVerifyDialog,
+      detail: (id, manga, options) => openOnlineMangaModal(id, manga, actions, options),
+    });
+  }
   if (!skipFetch) {
     try {
       await refreshSourcesData();
@@ -1480,11 +1752,11 @@ export async function renderDiscoverView(container, actions, { skipFetch = false
       </header>
 
       ${activeSource ? renderSingleSourceBrowse(activeSource) : `
-        <div class="discover-search-shell">
+        <div class="discover-search-shell" role="search" aria-label="搜索漫画源">
           <label class="discover-search-field" aria-label="搜索全部来源">
             ${iconHtml('search', 'icon-sm')}
             <input id="global-search-input" type="search" value="${esc(viewState.query)}"
-                   placeholder="搜漫画、作者，一次找遍所有来源…" autocomplete="off" />
+                   placeholder="搜索漫画或作者" autocomplete="off" />
             ${viewState.query ? `<button type="button" class="search-clear" data-action="clear-global-search" aria-label="清空">${iconHtml('close', 'icon-sm')}</button>` : ''}
           </label>
           ${viewState.query ? `<button type="button" class="discover-save-btn" data-action="save-search-query" title="收藏此搜索词以便一键复用" aria-label="收藏搜索">${iconHtml('bookmark', 'icon-sm')}</button>` : ''}
@@ -1520,7 +1792,7 @@ export async function renderDiscoverView(container, actions, { skipFetch = false
             <div class="empty-state discover-empty">
               <div class="sumi-empty-art">${frogInteractiveArt('searching', { size: 'quiet' })}</div>
               <h2 class="empty-title">还没有添加漫画来源</h2>
-              <p class="empty-desc">可以先一键添加公开试读漫画马上翻看，也可以按需要接入 Aidoku、JS、Mihon 或自建书库。</p>
+              <p class="empty-desc">先读试阅漫画，或接入你常用的漫画源。</p>
               <div class="empty-actions">
                 <button type="button" class="btn btn-primary" data-action="quick-add-sample">
                   ${iconHtml('sparkles', 'icon-sm')}<span>一键添加试读漫画</span>
@@ -1641,9 +1913,8 @@ export async function renderDiscoverView(container, actions, { skipFetch = false
     renderDiscoverView(container, actions, { skipFetch: true });
     try {
       const res = await api.browseSource(sourceId, {
-        query: viewState.browseQuery || null,
-        listing_id: viewState.browseQuery ? null : (viewState.browseListingId || null),
-        filters: viewState.browseFilters || {},
+        ...filterRequest(viewState.filterSheet, viewState.browseFilters,
+          viewState.browseQuery, viewState.browseListingId),
         page,
       }, { silent: true });
       viewState.browseData = res;
@@ -1663,11 +1934,14 @@ export async function renderDiscoverView(container, actions, { skipFetch = false
     viewState.browseData = null;
     viewState.listings = [];
     viewState.filterSpecs = [];
+    viewState.filterSheet = null;
     renderDiscoverView(container, actions, { skipFetch: true });
     const [lRes, fRes] = await Promise.all([
       api.getSourceListings(sourceId).catch(() => []),
       api.getSourceFilters(sourceId).catch(() => []),
     ]);
+    if (viewState.activeSourceId !== sourceId) return;
+    viewState.filterSheet = fRes;
     viewState.listings = Array.isArray(lRes?.listings) ? lRes.listings : (Array.isArray(lRes) ? lRes : []);
     viewState.filterSpecs = Array.isArray(fRes?.filters) ? fRes.filters : (Array.isArray(fRes) ? fRes : []);
     viewState.browseListingId = viewState.listings[0]?.id || '';
@@ -1840,6 +2114,7 @@ export async function renderDiscoverView(container, actions, { skipFetch = false
     const listingBtn = e.target.closest('[data-listing-id]');
     if (listingBtn && activeSource) {
       viewState.browseListingId = listingBtn.getAttribute('data-listing-id');
+      if (viewState.filterSheet?.controls) viewState.browseFilters = {};
       viewState.browseQuery = '';
       await loadSingleBrowse(activeSource.id, 1);
       return;
@@ -1936,10 +2211,14 @@ export async function renderDiscoverView(container, actions, { skipFetch = false
       viewState.browseQuery = container.querySelector('#single-source-search')?.value.trim() || '';
       loadSingleBrowse(activeSource.id, 1);
     } else if (act === 'open-filters' && activeSource) {
-      openFiltersDrawer(viewState.filterSpecs, viewState.browseFilters, (nextFilters) => {
+      const apply = (nextFilters, reset = false) => {
+        if (viewState.activeSourceId !== activeSource.id) return;
         viewState.browseFilters = nextFilters;
+        if (reset || viewState.filterSheet?.hides_while_searching) viewState.browseQuery = '';
         loadSingleBrowse(activeSource.id, 1);
-      });
+      };
+      if (viewState.filterSheet?.controls) typedFilters(viewState.filterSheet, viewState.browseFilters, apply);
+      else openFiltersDrawer(viewState.filterSpecs, viewState.browseFilters, apply);
     } else if (act === 'reload-browse' && activeSource) {
       loadSingleBrowse(activeSource.id, viewState.browsePage);
     } else if (act === 'verify-active-source' && activeSource) {

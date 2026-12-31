@@ -1,0 +1,76 @@
+.fd-detail .fd-voices {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px;
+  margin: 4px 0 12px; font-size: var(--ui-label); color: var(--ink-2);
+}
+.fd-detail .fd-voice-choice {
+  position: relative; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  min-width: 0; max-width: 100%; min-height: var(--ui-hit); flex: 1 1 12em;
+  box-sizing: border-box; font: inherit; font-weight: 600; padding: 6px 12px; overflow-wrap: anywhere;
+  color: var(--accent-text); background-color: var(--ui-active);
+  border: 0; border-radius: var(--ui-radius);
+}
+.fd-detail .fd-voice-choice > span span { white-space: nowrap; }
+.fd-detail .fd-voice-choice > svg { flex: none; }
+.fd-detail .fd-voice-choice select {
+  position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0;
+  font: inherit; cursor: pointer;
+}
+.fd-detail .fd-voice-choice:focus-within { outline: 2px solid var(--accent); }
+.fd-detail .fd-catalog-search {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: var(--ui-hit);
+  padding: 8px 14px;
+  font: inherit;
+  font-size: 1rem;
+  background: var(--ui-muted);
+  color: var(--ink);
+  border: 0;
+  border-radius: var(--ui-radius);
+}
+.fd-detail .fd-catalog-search:focus-visible { outline: 2px solid var(--accent); }
+.fd-detail .fd-catalog-search::placeholder { color: var(--ink-2); }
+.fd-detail .fd-catalog-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+  margin-block: 8px;
+}
+.fd-detail .fd-catalog-tools [aria-pressed=true],
+.fd-detail .fd-row [data-fd-select][aria-pressed=true] {
+  background: var(--ui-active);
+  color: var(--accent);
+  font-weight: 600;
+}
+.fd-detail .fd-catalog-tools [aria-pressed=false] { color: var(--ink-2); }
+.fd-detail .fd-catalog-tools .fd-primary { margin-inline-start: auto; }
+.fd-detail .fd-catalog-count { display: block; margin: 8px 0; }
+.fd-detail .fd-row [data-fd-select] {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.fd-detail .fd-row [data-fd-select]:disabled { color: var(--ink-2); }
+.fd-detail .fd-more { width: 100%; margin-top: 8px; background: var(--ui-muted); }
+.fd-detail .fd-choice {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 1.25rem;
+  height: 1.25rem;
+  border: 1px solid currentColor;
+  border-radius: var(--ui-radius);
+}
+.fd-detail [aria-pressed=false] .fd-choice .icon { visibility: hidden; }
+.fd-detail .fd-catalog-tools {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--ui-chrome);
+  backdrop-filter: var(--ui-blur);
+  -webkit-backdrop-filter: var(--ui-blur);
+  border-radius: var(--ui-radius);
+}
+.fd-detail .fd-empty { padding: 20px 0; text-align: center; }

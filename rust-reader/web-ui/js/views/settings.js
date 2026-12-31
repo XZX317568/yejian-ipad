@@ -10,13 +10,14 @@
 import { api } from '../api.js';
 import { openMigrationImport } from './migration.js';
 import { bindIconSettings, iconSettingsRow } from '../app-icons.js';
-import { bridge } from '../bridge.js';
+import { backupRow, bindBackup } from './backup.js';
 import { iconHtml } from '../icons.js';
-import { crossfadeTheme, haptic, burstParticles, prefersReducedMotion } from '../motion.js';
-import { frogInteractiveArt, bindFrogInteractions, milkFrogMark, currentCoverTitle } from '../mugi.js';
+import { haptic, burstParticles, prefersReducedMotion } from '../motion.js';
+import { frogInteractiveArt, bindFrogInteractions, milkFrogMark } from '../mugi.js';
 import {
   store,
   updateAppSettings,
+  setUiSystem,
   setGlobalIncognito,
   isMilkFrogSkin,
   setMilkFrogSkin,
@@ -35,11 +36,35 @@ import {
   batchClearCompletedDownloads,
 } from './detail-batch.js';
 
+const UI_SYSTEMS = [
+  { id: 'apple', title: '流光玻璃', sample: '轻透 · 柔光' },
+  { id: 'google', title: '动态色阶', sample: '色调 · 层次' },
+];
+
+function systemPicker() {
+  return `<fieldset class="system-picker">
+    <legend>界面风格</legend>
+    <div class="system-options">${UI_SYSTEMS.map(({ id, title, sample }) => `
+      <label class="system-option">
+        <input type="radio" name="ui-system" value="${id}" ${store.uiSystem === id ? 'checked' : ''} />
+        <span class="system-tile" data-preview="${id}">
+          <span class="system-sample" aria-hidden="true">
+            <span class="sample-book"></span><span class="sample-copy"></span>
+            <span class="sample-nav"><i></i><i></i><i></i></span>
+          </span>
+          <span class="system-name">${title}${iconHtml('check', 'icon-sm')}</span>
+          <span class="system-caption">${sample}</span>
+        </span>
+      </label>`).join('')}
+    </div>
+  </fieldset>`;
+}
+
 const THEME_ITEMS = [
   { id: 'pure_white', name: '纯净白', sample: '日间清爽通透', cls: 'theme-swatch-pure', bg: '#FFFFFF', card: '#F5F5F7', ink: '#1C1C1E', sub: '#525258', accent: '#146F5D', accentInk: '#FFFFFF' },
   { id: 'warm_paper', name: '暖纸白', sample: '纸质柔和护眼', cls: 'theme-swatch-warm', bg: '#F8F3E8', card: '#FDFBF6', ink: '#231E1A', sub: '#544B41', accent: '#AE402B', accentInk: '#FFFFFF' },
-  { id: 'soft_gray', name: '柔灰', sample: '低反差静谧阅读', cls: 'theme-swatch-gray', bg: '#F2F2F5', card: '#F8F8FA', ink: '#1F1F24', sub: '#4E4E56', accent: '#146F5D', accentInk: '#FFFFFF' },
-  { id: 'oled_black', name: 'OLED 纯黑', sample: '深邃暗夜零炫光', cls: 'theme-swatch-oled', bg: '#000000', card: '#131316', ink: '#F2F2F7', sub: '#B8B8C0', accent: '#51BB9D', accentInk: '#091C17' },
+  { id: 'soft_gray', name: '柔灰', sample: '低反差柔光', cls: 'theme-swatch-gray', bg: '#F2F2F5', card: '#F8F8FA', ink: '#1F1F24', sub: '#4E4E56', accent: '#146F5D', accentInk: '#FFFFFF' },
+  { id: 'oled_black', name: 'OLED 纯黑', sample: '深色低眩光', cls: 'theme-swatch-oled', bg: '#000000', card: '#131316', ink: '#F2F2F7', sub: '#B8B8C0', accent: '#51BB9D', accentInk: '#091C17' },
 ];
 
 const AI_TEMPLATES = [
@@ -86,7 +111,6 @@ function normalizeStylePreset(preset) {
 }
 
 let currentSettingsContainer = null;
-let lastExportedBackupPath = '';
 let activeDownloadFilter = 'all';
 
 function normalizeProvider(p) {
@@ -407,7 +431,7 @@ function renderStorageHtml(storage, health) {
 
   return `
     <div class="storage-summary-head">
-      <div class="storage-summary-total">Sumi 占用总计：${esc(formatBytes(total))}</div>
+      <div class="storage-summary-total">页间占用总计：${esc(formatBytes(total))}</div>
       ${health?.disk_free_bytes ? `<div class="storage-summary-free">所在磁盘可用：${esc(formatBytes(health.disk_free_bytes))}</div>` : ''}
     </div>
     <div class="storage-bar" role="img" aria-label="存储空间分类占用">
@@ -483,8 +507,11 @@ export async function renderSettingsView(container, actions) {
   const kitsu = trackers.kitsu || {};
   const health = store.health || {};
   const appCfg = store.appSettings;
-  const currentThemeName = THEME_ITEMS.find((t) => t.id === appCfg.theme)?.name || '暖纸白';
-  const appearanceSummary = () => `${isMilkFrogSkin() ? '奶蛙皮肤' : (THEME_ITEMS.find((t) => t.id === store.appSettings.theme)?.name || '暖纸白')} · ${currentCoverTitle()}`;
+  const appearanceSummary = () => {
+    const system = UI_SYSTEMS.find(s => s.id === store.uiSystem).title;
+    const paper = THEME_ITEMS.find(t => t.id === store.appSettings.theme)?.name;
+    return [system, store.appSettings.night_override ? '夜读' : isMilkFrogSkin() ? '奶蛙' : paper].join(' · ');
+  };
   const translateSummary = () => (store.translateConfig?.enabled ? (store.health?.translator_ready ? '已就绪' : '待填 Key') : '已关闭');
   const storageSummary = () => {
     const s = storageRes || {};
@@ -507,7 +534,7 @@ export async function renderSettingsView(container, actions) {
         <button type="button" class="settings-sub-back" id="settings-sub-back" aria-label="返回设置首页">
           ${iconHtml('chevron-left', 'icon-sm')}<span>设置</span>
         </button>
-        <h1 class="settings-sub-title" id="settings-sub-title">外观与图标</h1>
+        <h1 class="settings-sub-title" id="settings-sub-title">外观与主题</h1>
         <span class="settings-sub-spacer" aria-hidden="true"></span>
       </header>
 
@@ -559,9 +586,9 @@ export async function renderSettingsView(container, actions) {
         </div>
 
         <div class="settings-nav-card">
-          <button type="button" class="settings-nav-row" data-open-pane="appearance" data-pane-title="外观与图标">
+          <button type="button" class="settings-nav-row" data-open-pane="appearance" data-pane-title="外观与主题">
             <span class="settings-nav-icon is-amber" aria-hidden="true">${iconHtml('sun', 'icon-sm')}</span>
-            <span class="settings-nav-label"><span class="settings-nav-title">外观与图标</span></span>
+            <span class="settings-nav-label"><span class="settings-nav-title">外观与主题</span></span>
             <span class="settings-nav-val" id="nav-val-appearance">${esc(appearanceSummary())}</span>
             <span class="settings-nav-chev" aria-hidden="true">${iconHtml('chevron-right', 'icon-sm')}</span>
           </button>
@@ -600,14 +627,16 @@ export async function renderSettingsView(container, actions) {
 
       <div class="settings-stack" id="settings-stack">
         <!-- 1. 外观与护眼主题 -->
-        <section class="settings-group" data-pane="appearance" data-search-keywords="外观 主题 护眼 暖纸 纯净 柔灰 OLED 夜读 奶蛙 皮肤 图标 桌面 封面 无痕">
+        <section class="settings-group" data-pane="appearance" data-search-keywords="界面 流光 玻璃 动态 色阶 Apple Google 外观 图标 主题 护眼 暖纸 纯净 柔灰 OLED 夜读 奶蛙 皮肤 图标 桌面 封面 无痕">
           <div class="settings-group-head">
             <div>
-              <h2 class="settings-group-title">护眼主题与皮肤</h2>
-              <p class="settings-group-desc">四套低视觉杂讯护眼纸面，外加可选奶蛙主题皮肤。</p>
+              <h2 class="settings-group-title">阅读外观</h2>
+              <p class="settings-group-desc">界面风格只在这台设备上生效。</p>
             </div>
           </div>
-          <div class="theme-grid" role="radiogroup" aria-label="主主题选择">
+          ${systemPicker()}
+          <h3 class="paper-heading">纸张颜色</h3>
+          <div class="theme-grid" role="radiogroup" aria-label="纸张颜色">
             ${THEME_ITEMS.map((th) => `
               <button type="button" class="theme-swatch ${th.cls} ${appCfg.theme === th.id ? 'active' : ''}"
                       data-set-theme="${th.id}" role="radio" aria-checked="${appCfg.theme === th.id}"
@@ -645,7 +674,7 @@ export async function renderSettingsView(container, actions) {
                 <span>奶蛙主题皮肤</span>
                 <span class="frog-skin-pill" id="frog-skin-pill">${isMilkFrogSkin() ? '已开启' : '专属皮肤'}</span>
               </div>
-              <div class="frog-skin-sub">奶油柔黄 × 豆绿点缀（夜读自动切古典暗夜油画），解锁进度条奶蛙头、读完狂笑圆章与书架暗中观察。</div>
+              <div class="frog-skin-sub">为书架和阅读进度添一点童趣。</div>
             </div>
             <label class="switch" title="开启或关闭奶蛙主题皮肤">
               <input type="checkbox" id="set-milkfrog-skin" ${isMilkFrogSkin() ? 'checked' : ''} />
@@ -656,7 +685,7 @@ export async function renderSettingsView(container, actions) {
           <div class="settings-row">
             <div class="settings-row-copy">
               <div class="settings-row-title">临时夜读模式</div>
-              <div class="settings-row-sub">临时切至夜间护眼，不覆盖当前选中的「${esc(currentThemeName)}」</div>
+              <div class="settings-row-sub">关闭后恢复所选纸张颜色。</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="set-night-override" ${appCfg.night_override ? 'checked' : ''} />
@@ -892,36 +921,22 @@ export async function renderSettingsView(container, actions) {
         </section>
 
         <!-- 5. 备份、恢复与进度追踪 -->
-        <section class="settings-group" data-pane="data" data-search-keywords="迁入 书架 备份 恢复 导出 导入 Komikku VeneraNext AniList Kitsu 追踪">
+        <section class="settings-group" data-pane="data" data-search-keywords="迁入 书架 备份 恢复 导出 导入 Aidoku Mihon Komikku VeneraNext AniList Kitsu 追踪">
           <div class="settings-group-head">
             <div>
               <h2 class="settings-group-title">数据备份与外部追踪</h2>
-              <p class="settings-group-desc">随时导出完整阅读进度、书签、分类与术语表；恢复前自动预览变更清单。</p>
+              <p class="settings-group-desc">先查看备份内容，确认后再恢复到本机。</p>
             </div>
           </div>
 
           <div class="settings-row" style="flex-wrap:wrap;">
             <div class="settings-row-copy">
               <div class="settings-row-title">迁入书架</div>
-              <div class="settings-row-sub">先预览收藏、分类与阅读记录，再合并到本机。</div>
+              <div class="settings-row-sub">从 Aidoku、Mihon、Komikku 或 VeneraNext 迁入收藏和阅读记录。</div>
             </div>
-            <button type="button" class="btn btn-secondary migration-entry" id="migration-import">从 Komikku / VeneraNext 导入</button>
+            <button type="button" class="btn btn-secondary migration-entry" id="migration-import">选择备份</button>
           </div>
-          <div class="settings-row" style="flex-wrap:wrap;">
-            <div class="settings-row-copy">
-              <div class="settings-row-title">全量元数据备份与恢复</div>
-              <div class="settings-row-sub">标准 ZIP 归档（亦兼容 Mangayomi JSON），换机或迁移 iPad 时先预览后一键无损还原</div>
-            </div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button type="button" class="btn btn-secondary btn-sm" id="backup-export-btn">
-                ${iconHtml('share', 'icon-sm')}<span>导出备份</span>
-              </button>
-              <button type="button" class="btn btn-secondary btn-sm" id="backup-restore-btn">
-                ${iconHtml('restore', 'icon-sm')}<span>预览并恢复</span>
-              </button>
-            </div>
-          </div>
-          <div id="backup-export-result" style="margin-top:10px;"></div>
+          ${backupRow()}
 
           <div class="form-grid-2" style="margin-top:14px;">
             <div class="field-group" style="margin-bottom:0;">
@@ -983,9 +998,9 @@ export async function renderSettingsView(container, actions) {
         </section>
       </div>
 
-      <footer class="sumi-quiet-footer" aria-label="Sumi">
-        ${frogInteractiveArt('reading', { size: 'mini', label: 'Sumi' })}
-        <span>Sumi</span>
+      <footer class="sumi-quiet-footer" aria-label="页间">
+        ${frogInteractiveArt('reading', { size: 'mini', label: '页间' })}
+        <span>页间</span>
       </footer>
     </section>
   `;
@@ -1069,13 +1084,19 @@ export async function renderSettingsView(container, actions) {
   });
 
   // ── 1. 主题与外观事件 ──
+  container.querySelectorAll('[name="ui-system"]').forEach(input => {
+    input.addEventListener('change', () => {
+      if (!input.checked) return;
+      setUiSystem(input.value);
+      refreshNavSummaries();
+      haptic('light');
+    });
+  });
   container.querySelectorAll('[data-set-theme]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const themeId = btn.dataset.setTheme;
-      const targetColor = THEME_ITEMS.find((t) => t.id === themeId)?.bg;
-      await crossfadeTheme(async () => {
-        await updateAppSettings({ theme: themeId });
-      }, targetColor);
+      // updateAppSettings applies the palette synchronously, then saves it.
+      void updateAppSettings({ theme: themeId });
       haptic('light');
       container.querySelectorAll('[data-set-theme]').forEach((b) => {
         const active = b.dataset.setTheme === themeId;
@@ -1095,7 +1116,7 @@ export async function renderSettingsView(container, actions) {
   quickNight?.addEventListener('change', (e) => handleNightToggle(e.target.checked));
 
   const handleFrogSkinToggle = (on, anchorEl) => {
-    crossfadeTheme(() => setMilkFrogSkin(on));
+    setMilkFrogSkin(on);
     const card = container.querySelector('#frog-skin-card');
     const pill = container.querySelector('#frog-skin-pill');
     const preview = container.querySelector('#frog-skin-preview');
@@ -1374,57 +1395,7 @@ export async function renderSettingsView(container, actions) {
 
   // ── 5. 备份与恢复 ──
   container.querySelector('#migration-import')?.addEventListener('click', () => openMigrationImport(actions));
-  container.querySelector('#backup-export-btn')?.addEventListener('click', async (e) => {
-    const btn = e.currentTarget;
-    btn.disabled = true;
-    try {
-      const res = await api.exportBackup();
-      const exportedPath = res?.path || '';
-      const fileName = res?.file_name || `yejian-backup-${new Date().toISOString().slice(0, 10)}.zip`;
-      if (exportedPath) lastExportedBackupPath = exportedPath;
-
-      let shareErrorMsg = '';
-      if (bridge.isIosNative() && exportedPath) {
-        try {
-          await bridge.shareFile(exportedPath, fileName);
-        } catch (shareErr) {
-          shareErrorMsg = shareErr?.message || '系统分享面板打开失败';
-        }
-      }
-
-      const outHost = container.querySelector('#backup-export-result');
-      if (outHost) {
-        outHost.innerHTML = `
-          <div class="diag-card">
-            <div class="diag-copy">
-              <div class="diag-title">备份已导出：${esc(fileName)}</div>
-              <p class="diag-msg">
-                包含 ${formatNumber(res?.books_exported ?? 0)} 册记录 · ${esc(formatBytes(res?.size_bytes ?? 0))}
-                ${exportedPath ? ` · 保存位置：${esc(exportedPath)}` : ''}
-              </p>
-            </div>
-            <button type="button" class="btn btn-secondary btn-sm" id="bk-open-exported-preview">预览恢复</button>
-          </div>
-        `;
-        outHost.querySelector('#bk-open-exported-preview')?.addEventListener('click', () => {
-          openBackupRestoreModal(actions, exportedPath);
-        });
-      }
-      if (shareErrorMsg) {
-        haptic('warning');
-        showToast(`备份已导出，但系统分享失败：${shareErrorMsg}`, 'error', 4200);
-      } else {
-        haptic('success');
-        showToast(`已导出备份：${fileName}`, 'success');
-      }
-    } finally {
-      btn.disabled = false;
-    }
-  });
-
-  container.querySelector('#backup-restore-btn')?.addEventListener('click', () => {
-    openBackupRestoreModal(actions, lastExportedBackupPath);
-  });
+  bindBackup(container, actions);
 
   container.querySelector('#trk-save-btn')?.addEventListener('click', async () => {
     const anilistToken = container.querySelector('#trk-anilist-token').value.trim();
@@ -1461,136 +1432,5 @@ export async function renderSettingsView(container, actions) {
     } catch {
       showToast(`请手动复制：${url}`, 'info');
     }
-  });
-}
-
-function openBackupRestoreModal(actions, initialPath = '') {
-  let selectedFile = null;
-  let stagedPath = '';
-  let previewOk = false;
-
-  openModal({
-    title: '预览并恢复备份',
-    sheet: true,
-    wide: true,
-    bodyHtml: `
-      <p class="text-muted" style="margin:0 0 12px;font-size:13px;">
-        选择 Sumi 或旧版导出的 ZIP 备份（或 Mangayomi JSON 备份），先由后端安全解析预览差异与警告，确认后再执行恢复。
-      </p>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
-        <button type="button" class="btn btn-secondary btn-sm" id="bk-pick-file">
-          ${iconHtml('upload', 'icon-sm')}<span>上传备份文件 (.zip / .json)</span>
-        </button>
-        <button type="button" class="btn btn-primary btn-sm" id="bk-run-preview">生成恢复预览</button>
-      </div>
-      <div class="field-group">
-        <label class="field-label" for="bk-path-input">或输入服务端备份文件路径</label>
-        <input id="bk-path-input" class="input" type="text" value="${esc(initialPath || '')}"
-               placeholder="例如：.../backups/yejian-backup-xxxx.zip" />
-      </div>
-      <div id="bk-file-badge" style="margin-bottom:10px;"></div>
-      <div id="bk-preview-host"></div>
-    `,
-    footerHtml: `
-      <button type="button" class="btn btn-secondary" data-modal-close>取消</button>
-      <button type="button" class="btn btn-primary" id="bk-confirm-restore" disabled>确认恢复</button>
-    `,
-    onMount: (panel, close) => {
-      const pathInput = panel.querySelector('#bk-path-input');
-      const fileBadge = panel.querySelector('#bk-file-badge');
-      const previewHost = panel.querySelector('#bk-preview-host');
-      const confirmBtn = panel.querySelector('#bk-confirm-restore');
-
-      const runPreview = async () => {
-        const pathVal = pathInput.value.trim();
-        const target = selectedFile || pathVal;
-        if (!target) {
-          showToast('请先选择备份文件或输入服务端备份路径', 'error');
-          return;
-        }
-        previewOk = false;
-        stagedPath = '';
-        confirmBtn.disabled = true;
-        previewHost.innerHTML = `<div class="diag-card"><span class="spinner"></span><div class="diag-copy"><div class="diag-title">正在校验并分析备份内容…</div></div></div>`;
-        try {
-          const res = await api.previewBackup(target);
-          const isValid = res?.valid !== false;
-          stagedPath = res?.staged_path || '';
-          previewOk = isValid;
-          const warnings = Array.isArray(res?.warnings) ? res.warnings : [];
-          const samples = Array.isArray(res?.sample_books) ? res.sample_books : [];
-          previewHost.innerHTML = `
-            <div class="diag-card ${isValid ? '' : 'is-error'}">
-              <div class="diag-copy">
-                <div class="diag-title">${isValid ? '备份校验通过，准备就绪' : '备份文件未通过校验'}</div>
-                <p class="diag-msg">
-                  格式：${esc(res?.format || res?.source || 'yejian')} ·
-                  作品记录：${formatNumber(res?.book_count ?? res?.books ?? 0)} ·
-                  设置项：${formatNumber(res?.settings_count ?? 0)} ·
-                  章节关联：${formatNumber(res?.links_count ?? 0)}
-                </p>
-                ${samples.length ? `<p class="diag-msg" style="margin-top:4px;">示例作品：${esc(samples.slice(0, 5).join('、'))}</p>` : ''}
-                ${warnings.length ? `<p class="diag-msg" style="margin-top:4px;color:var(--amber);">提示：${esc(warnings.join('；'))}</p>` : ''}
-              </div>
-            </div>
-          `;
-          confirmBtn.disabled = !isValid;
-        } catch (err) {
-          previewHost.innerHTML = `
-            <div class="diag-card is-error">
-              <div class="diag-copy">
-                <div class="diag-title">预览备份失败</div>
-                <p class="diag-msg">${esc(err?.message || '请检查文件是否为有效的 ZIP 或 JSON 备份。')}</p>
-              </div>
-            </div>
-          `;
-        }
-      };
-
-      panel.querySelector('#bk-pick-file')?.addEventListener('click', async () => {
-        const picked = await bridge.pickFiles('backup', { multiple: false });
-        if (picked?.kind === 'paths' && picked.paths?.[0]) {
-          selectedFile = null;
-          pathInput.value = picked.paths[0];
-          fileBadge.innerHTML = `<span class="badge badge-accent">已选路径：${esc(picked.paths[0])}</span>`;
-          await runPreview();
-          return;
-        }
-        const file = picked?.files?.[0];
-        if (!file) return;
-        selectedFile = file;
-        fileBadge.innerHTML = `<span class="badge badge-accent">已选文件：${esc(file.name)}（${esc(formatBytes(file.size))}）</span>`;
-        await runPreview();
-      });
-
-      pathInput?.addEventListener('input', () => {
-        if (selectedFile) {
-          selectedFile = null;
-          fileBadge.innerHTML = '';
-        }
-      });
-
-      panel.querySelector('#bk-run-preview')?.addEventListener('click', runPreview);
-
-      confirmBtn?.addEventListener('click', async () => {
-        if (!previewOk) return;
-        const restoreTarget = stagedPath || pathInput.value.trim() || selectedFile;
-        if (!restoreTarget) return;
-        confirmBtn.disabled = true;
-        try {
-          await api.restoreBackup(restoreTarget);
-          close();
-          haptic('success');
-          showToast('备份已无损恢复，正在刷新书库…', 'success');
-          actions?.refreshCurrentView?.();
-        } catch {
-          confirmBtn.disabled = false;
-        }
-      });
-
-      if (initialPath) {
-        runPreview();
-      }
-    },
   });
 }

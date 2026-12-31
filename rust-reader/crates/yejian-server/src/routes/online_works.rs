@@ -66,6 +66,26 @@ fn online_work_to_json(
     })
 }
 
+pub async fn handle_link_editions(
+    state: Arc<AppState>,
+    req: Request<Incoming>,
+) -> Response<ServerBody> {
+    let body: crate::editions::LinkRequest = match read_json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if state.incognito.load(Ordering::Relaxed) {
+        return ok_json(&serde_json::json!({"persisted":false}));
+    }
+    match state.extra_db.link_editions(body) {
+        Ok(key) => {
+            state.sse.emit("library_changed", serde_json::json!({"action":"editions","work_key":key}));
+            ok_json(&serde_json::json!({"stable_key":key,"persisted":true}))
+        }
+        Err(err) => error_response(StatusCode::CONFLICT,"edition_conflict",format!("{err}")),
+    }
+}
+
 /// `GET /api/online/works?in_library=1&history=1&q=&category=`
 pub async fn handle_list_online_works(
     state: Arc<AppState>,
@@ -83,9 +103,13 @@ pub async fn handle_list_online_works(
     let q = qmap.get("q").map(String::as_str).unwrap_or("");
     let category = qmap.get("category").map(String::as_str).unwrap_or("");
 
-    let works = match state
-        .extra_db
-        .list_online_works(only_in_library, only_with_history, q, category)
+    // Group full records before filtering: the newest edition may be history-only.
+    let grouped = qmap.get("editions").is_some_and(|v| v == "1");
+    let works = match if grouped {
+        state.extra_db.list_online_works(false, false, "", "")
+    } else {
+        state.extra_db.list_online_works(only_in_library, only_with_history, q, category)
+    }
     {
         Ok(list) => list,
         Err(err) => {
@@ -111,10 +135,27 @@ pub async fn handle_list_online_works(
         .map(|f| (f.work_key, (f.health, f.last_error)))
         .collect();
 
-    let items: Vec<serde_json::Value> = works
-        .iter()
-        .map(|w| online_work_to_json(w, &source_names, &health_map))
-        .collect();
+    let items: Vec<serde_json::Value> = if grouped {
+        let groups = match state.extra_db.edition_groups(None) {
+            Ok(groups) => groups,
+            Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR,"edition_read",e.to_string()),
+        };
+        crate::editions::project(works,&groups).into_iter()
+            .filter(|(w,_)| !only_in_library || w.in_library)
+            .filter(|(w,_)| !only_with_history || w.last_read_at.is_some() || w.last_chapter_key.is_some())
+            .filter(|(w,_)| matches!(category.trim(),""|"all"|"全部") || category.trim()==w.category)
+            .filter(|(w,_)| q.trim().is_empty() || [&w.title,&w.author,&w.category].into_iter()
+                .chain(w.tags.iter()).any(|v|v.to_lowercase().contains(&q.trim().to_lowercase())))
+            .map(|(w,group)| {
+                let mut row = online_work_to_json(&w,&source_names,&health_map);
+                if let Some(group)=group {
+                    row["links"]=serde_json::json!(group);
+                }
+                row
+            }).collect()
+    } else {
+        works.iter().map(|w| online_work_to_json(w,&source_names,&health_map)).collect()
+    };
 
     ok_json(&serde_json::json!({
         "works": items,
@@ -153,17 +194,45 @@ pub async fn handle_get_online_work_state(
             );
         }
     };
-    let chapters = state
-        .extra_db
-        .map_chapter_read_states(&work_key)
-        .unwrap_or_default();
+    let chapters = match state.extra_db.chapters_with_anchors(&work_key) {
+        Ok(value) => value,
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR,
+            "progress_unavailable", "无法读取章节进度，请重试"),
+    };
 
-    ok_json(&serde_json::json!({
+    let links = if qmap.get("editions").is_some_and(|v|v=="1") {
+        match state.extra_db.edition_groups(Some(&work_key)) {
+            Ok(groups) => groups.into_values().next(),
+            Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR,"edition_read",e.to_string()),
+        }
+    } else { None };
+    let group = match (qmap.get("source_id"), qmap.get("manga_key")) {
+        (Some(source), Some(manga)) if !qmap.contains_key("work_key") => {
+            match super::reading_group::get(&state, source, manga) {
+                Ok(value) => value,
+                Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "group_unavailable", "无法读取译组偏好"),
+            }
+        }
+        _ => None,
+    };
+    let mut result = serde_json::json!({
         "work_key": work_key,
-        "in_library": work.as_ref().is_some_and(|w| w.in_library),
+        "reading_group": group,
+        "in_library": links.as_ref().is_some_and(|g|g.in_library) || work.as_ref().is_some_and(|w| w.in_library),
+        "links": links,
         "work": work,
         "chapters": chapters,
-    }))
+    });
+    if qmap.get("from_updates").is_some_and(|v| v == "1") && !qmap.contains_key("work_key") {
+        if let (Some(source), Some(manga)) = (qmap.get("source_id"), qmap.get("manga_key")) {
+            result["follow"] = match crate::updates::read_scope(&state, source, manga) {
+                Ok(scope) => scope.unwrap_or(serde_json::Value::Null),
+                Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR,
+                    "follow_unavailable", "无法核对追更范围，请重试"),
+            };
+        }
+    }
+    ok_json(&result)
 }
 
 /// `POST /api/online/works`
@@ -202,12 +271,20 @@ pub async fn handle_upsert_online_work(
     }
 }
 
+#[derive(Deserialize)]
+struct SavePosition {
+    #[serde(flatten)]
+    input: OnlineProgressInput,
+    #[serde(default)]
+    offline_book_id: Option<String>,
+}
+
 /// `PUT /api/online/works/progress`
 pub async fn handle_save_online_progress(
     state: Arc<AppState>,
     req: Request<Incoming>,
 ) -> Response<ServerBody> {
-    let payload: OnlineProgressInput = match read_json_body(req).await {
+    let SavePosition { input: payload, offline_book_id } = match read_json_body(req).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -220,6 +297,19 @@ pub async fn handle_save_online_progress(
         }));
     }
 
+    if let Some(id) = offline_book_id {
+        let shared = Arc::clone(&state);
+        let input = payload.clone();
+        let valid = tokio::task::spawn_blocking(move ||
+            crate::offline::check_progress(&shared, &id, &input)).await;
+        if !matches!(valid, Ok(Ok(()))) {
+            return error_response(StatusCode::CONFLICT, "download_unavailable",
+                "原卷或章节关联不可用，已保留原进度");
+        }
+        if state.incognito.load(Ordering::Relaxed) {
+            return ok_json(&serde_json::json!({"ok":true,"incognito":true,"persisted":false}));
+        }
+    }
     match state.extra_db.record_online_progress(payload) {
         Ok((work, chapter)) => {
             state.sse.emit(
@@ -339,7 +429,12 @@ pub async fn handle_delete_online_work(
         Some("0" | "false" | "no")
     );
 
-    match state.extra_db.remove_online_work(&work_key, keep_history) {
+    let result = if keep_history && qmap.get("editions").is_some_and(|v|v=="1") {
+        state.extra_db.unshelve_editions(&work_key)
+    } else {
+        state.extra_db.remove_online_work(&work_key,keep_history)
+    };
+    match result {
         Ok(changed) => {
             state.sse.emit(
                 "library_changed",

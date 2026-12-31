@@ -13,6 +13,7 @@ export const PRO_PREFS_STORAGE_KEY = 'yejian_reader_pro_v7';
 export const DEFAULT_PRO_PREFS = Object.freeze({
   ambientBg: true,             // 动态页缘环境色自适应
   splitWideSpreads: true,      // 竖屏/分屏单页模式下自动拆宽跨页
+  prefetchNext: true,         // 接近章末时预取下一话
   hideHudOnTurn: true,         // 翻页时自动收起工具栏（Aidoku v0.8.2）
   disableDoubleTapZoom: true,  // 默认 0ms 瞬发单点翻页（双指捏合缩放始终可用）
   doublePageGutter: 'paper',   // 'none' | 'paper' | 'gap'（YACReader / Tachimanga）
@@ -36,6 +37,7 @@ export function normalizeProPrefs(raw = {}) {
   return {
     ambientBg: s.ambientBg === undefined ? DEFAULT_PRO_PREFS.ambientBg : Boolean(s.ambientBg),
     splitWideSpreads: s.splitWideSpreads === undefined ? DEFAULT_PRO_PREFS.splitWideSpreads : Boolean(s.splitWideSpreads),
+    prefetchNext: s.prefetchNext === undefined ? DEFAULT_PRO_PREFS.prefetchNext : Boolean(s.prefetchNext),
     hideHudOnTurn: s.hideHudOnTurn === undefined ? DEFAULT_PRO_PREFS.hideHudOnTurn : Boolean(s.hideHudOnTurn),
     disableDoubleTapZoom: s.disableDoubleTapZoom === undefined ? DEFAULT_PRO_PREFS.disableDoubleTapZoom : Boolean(s.disableDoubleTapZoom),
     doublePageGutter: gutter,

@@ -1,5 +1,7 @@
 import { api } from '../api.js';
 import { esc, navigate, store } from '../state.js';
+import { aidokuId } from './migration-match.js';
+import { formatName } from './migration-core.js';
 import { installationOptions, installOptions } from './migration-install.js';
 import { catalogue, originLabel, siteLabel, sourceGroups, usable } from './migration-recovery.js';
 import { batchPreviewGuard, previewBatch } from './migration-batch-preview.js';
@@ -44,11 +46,11 @@ export function sourceManager(sheet, goBack, focus = null) {
       const list = $('#origin-groups');
       const render = () => {
         const q = field.value.toLowerCase().trim();
-        const groupsShown = groups.filter(g => [g.origin.format, originLabel(g.origin), g.origin.source_id, g.source?.name]
+        const groupsShown = groups.filter(g => [formatName(g.origin.format), originLabel(g.origin), g.origin.source_id, g.source?.name]
           .some(v => v && String(v).toLowerCase().includes(q)));
         list.innerHTML = groupsShown.map((g,k) => `<button type="button" data-origin="${k}">
           <strong>${esc(originLabel(g.origin))}</strong> · ${g.count} 部
-          <small>${esc(g.origin.format)} · ${esc(g.origin.source_id || '无编号')}</small>
+          <small>${esc(formatName(g.origin.format))} · ${esc(g.origin.source_id || '无编号')}</small>
           <b>${esc(stateText(g))}</b></button>`).join('') || '<small>没有符合条件的来源</small>';
         list.onclick = event => {
           const el = event.target.closest('[data-origin]');
@@ -67,14 +69,15 @@ export function sourceManager(sheet, goBack, focus = null) {
     const choices = [...index.sources].sort((a,b) => Number(candidates.has(b.id)) - Number(candidates.has(a.id)));
     const disabled = choices.filter(s => s.enabled === false && (s.id === group.source?.id || candidates.has(s.id)));
     const active = choices.filter(usable);
-    const maySave = !group.local && !store.incognito && /^-?[1-9][0-9]*$/.test(origin.source_id || '');
+    const maySave = !group.local && !store.incognito && (origin.format === 'Aidoku'
+      ? aidokuId(origin.source_id) : /^-?[1-9][0-9]*$/.test(origin.source_id || ''));
     const hasUnbound = maySave && group.count > group.boundCount;
     const previewable = s => s.enabled === true && batchPreviewGuard(index.inventory, s.id);
     const canPreview = hasUnbound && active.some(previewable);
     sheet('选择兼容源', `
       ${action('origin-return', '‹ 全部来源')}
       <strong>${esc(originLabel(origin))} · ${group.count} 部</strong>
-      <small>${esc(origin.format)} · ${esc(origin.source_id)} · ${esc(stateText(group))}</small>
+      <small>${esc(formatName(origin.format))} · ${esc(origin.source_id)} · ${esc(stateText(group))}</small>
       <small>${group.boundCount} 部已单独绑定，不受这组设置影响。</small>
       ${feedback}
       ${group.local ? '<p>本地作品需要原来的漫画文件。请从书库导入文件。</p>' : `

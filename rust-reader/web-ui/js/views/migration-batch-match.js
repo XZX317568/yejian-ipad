@@ -2,6 +2,8 @@
 // 只在用户确认查询范围后向已校验的目标发送查询，把原 payload 和未过滤的
 // 响应交给 match。换目标、服务器配置或书架快照后，旧结果作废。
 
+import { aidokuId } from './migration-match.js';
+
 const list = value => Array.isArray(value) ? value : [];
 const text = value => typeof value === 'string' ? value.trim() : '';
 const label = value => text(value).normalize('NFKC').toLowerCase().replace(/\s+/gu, ' ');
@@ -56,7 +58,7 @@ export function batchMatcher(works, inventory, choice) {
   const { format, source_id: id, target } = choice || {};
   const destinations = list(inventory?.sources).filter(s => s?.id === target);
   const source = destinations.length === 1 ? destinations[0] : null;
-  const selectable = ['Komikku', 'VeneraNext'].includes(format) && validId(id)
+  const selectable = (format === 'Aidoku' ? aidokuId(id) : ['Komikku', 'VeneraNext'].includes(format) && validId(id))
     && text(target) && source?.enabled === true && source.installed !== false;
   const original = selectable && format === 'Komikku' && uniqueSource(inventory, source, id);
   const group = new Map(), seen = new Set(), reused = new Set(), bound = new Set();

@@ -34,6 +34,7 @@ import {
   lockVault,
   addBooksToVault,
   removeBooksFromVault,
+  vaultSaved,
   openVaultPinModal,
   openBookQuickMenuModal,
 } from './library-vault.js';
@@ -247,7 +248,7 @@ function renderLibraryFailure(localFailed, migrationFailed, cached) {
   return `<div class="diag-card" style="margin-bottom:var(--sp-4)">
     <div class="diag-copy" role="status">
       <div class="diag-title">暂时无法读取${name}</div>
-      <p class="diag-msg">${cached ? `${name}显示的是上次读取的内容。` : '请检查 Sumi 本地服务后重试。'}</p>
+      <p class="diag-msg">${cached ? `${name}显示的是上次读取的内容。` : '请检查页间本地服务后重试。'}</p>
     </div>
     <button type="button" class="btn btn-secondary" data-action="retry-library">重试</button>
   </div>`;
@@ -366,7 +367,7 @@ function renderEmptyState(hasFilter, vaultMode, canMigrate) {
     <div class="empty-state">
       ${renderEmptyArt('library')}
       <h2 class="empty-title">书库里还没有漫画</h2>
-      <p class="empty-desc">从 Komikku 或 VeneraNext 迁入书架，也可以导入本地漫画。</p>
+      <p class="empty-desc">从其他阅读器迁入书架，或导入本地漫画。</p>
       <div class="empty-actions">
         <button type="button" class="btn btn-primary" data-action="import-local">
           ${iconHtml('upload', 'icon-sm')}<span>导入本地漫画</span>
@@ -909,6 +910,9 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
     }
     return renderLibraryView(container, actions, options);
   });
+  if (!skipFetch && !container.querySelector?.('.library-view') && container.nodeType === 1) {
+    container.innerHTML = '<div class="shelf-loading" role="status"><span class="spinner"></span>正在整理书架…</div>';
+  }
   const shelves = await loadLibraryShelves({ skipFetch, includeMigration, isCurrent });
   if (!isCurrent()) return;
   const { localBooks, onlineWorks = [], localFailed, migrated, migrationFailed } = shelves;
@@ -918,7 +922,7 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
   const vaultUnlocked = isVaultUnlocked();
   const filteredLocal = vaultMode
     ? localBooks.filter((b) => vaultIds.has(String(b.id)))
-    : localBooks.filter((b) => !vaultIds.has(String(b.id)));
+    : localBooks.filter((b) => !b.offline_private && !vaultIds.has(String(b.id)));
   const baseBooks = (!vaultMode && !selecting)
     ? mergeUnifiedShelfBooks(filteredLocal, onlineWorks, {
         sort: home ? 'recent' : store.librarySort,
@@ -951,7 +955,7 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
   );
   currentDuplicateGroups = !home && !vaultMode && !localFailed ? detectDuplicateBookGroups(filteredLocal) : [];
 
-  const title = home ? '首页' : vaultMode ? '私密书房' : selecting ? '选择漫画' : '书库';
+  const title = home ? '我的书房' : vaultMode ? '私密书房' : selecting ? '选择漫画' : '书库';
   const subtitle = vaultMode && !localFailed ? books.length + ' 本私密藏书 · 刷新后自动上锁' : '';
   // A picker action replaces its own trigger. Restore focus only if the user
   // is still there when a sort/category request finishes.
@@ -1213,7 +1217,7 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
               <span class="vault-menu-icon">${iconHtml('book-open', 'icon-sm')}</span>
               <span class="vault-menu-copy">
                 <span class="vault-menu-title">迁入书架</span>
-                <span class="vault-menu-desc">Komikku / VeneraNext · 收藏与续读</span>
+                <span class="vault-menu-desc">Aidoku / Mihon 等 · 收藏与续读</span>
               </span>
             </button>
           ` : ''}
@@ -1463,16 +1467,16 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
             }
             renderLibraryView(container, actions, { skipFetch: true });
           },
-          onToggleVault: (book) => {
+          onToggleVault: async (book) => {
             if (inVault) {
-              removeBooksFromVault([book.id]);
+              if (!removeBooksFromVault([book.id]) || !await vaultSaved()) return;
               haptic('light');
               showToast(`已将「${book.title}」移出私密书房`, 'info');
               renderLibraryView(container, actions, { skipFetch: true });
               return;
             }
-            const commitAdd = () => {
-              addBooksToVault([book.id]);
+            const commitAdd = async () => {
+              if (!addBooksToVault([book.id]) || !await vaultSaved()) return;
               haptic('light');
               showToast(`已将「${book.title}」移入私密书房`, 'success');
               renderLibraryView(container, actions, { skipFetch: true });
@@ -1538,8 +1542,9 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
         store.librarySelectionMode = false;
         renderLibraryView(container, actions);
       } else if (cmd === 'vault-add') {
-        const commitBatchAdd = () => {
+        const commitBatchAdd = async () => {
           const added = addBooksToVault(ids);
+          if (!added || !await vaultSaved()) return;
           haptic('light');
           showToast(`已将 ${added || ids.length} 本移入私密书房`, 'success');
           store.selectedBookIds.clear();
@@ -1559,6 +1564,7 @@ export async function renderLibraryView(container, actions, { skipFetch = false 
         }
       } else if (cmd === 'vault-remove') {
         const removed = removeBooksFromVault(ids);
+        if (!removed || !await vaultSaved()) return;
         haptic('light');
         showToast(`已将 ${removed || ids.length} 本移出私密书房`, 'info');
         store.selectedBookIds.clear();

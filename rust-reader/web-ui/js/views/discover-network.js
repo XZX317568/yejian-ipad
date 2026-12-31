@@ -205,8 +205,8 @@ export function openNetworkCenterModal({ onUpdated = null, initialTab = 'ranking
 
           <div class="eco-section">
             <h3 class="eco-section-title">2. 代理线路管理（支持 HTTP / HTTPS / SOCKS5）</h3>
-            <div class="chip-row" style="margin-bottom:8px;">
-              <span class="text-muted" style="font-size:11px;align-self:center;">常用本地代理一键填入：</span>
+            <p class="text-muted net-presets-label">快速填入本地代理</p>
+            <div class="chip-row net-presets">
               <button type="button" class="chip" data-proxy-preset="Clash 本地|http://127.0.0.1:7890">Clash :7890</button>
               <button type="button" class="chip" data-proxy-preset="Clash Verge|http://127.0.0.1:7897">Clash Verge :7897</button>
               <button type="button" class="chip" data-proxy-preset="v2rayN HTTP|http://127.0.0.1:10809">v2rayN HTTP :10809</button>

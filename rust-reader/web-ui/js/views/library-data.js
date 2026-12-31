@@ -8,6 +8,8 @@ import { waitForMigration } from './migration-progress.js';
 let queryTicket = 0;
 let loadedQuery;
 let localFailed = false;
+let positionsUnavailable = false;
+let positionSyncIssue;
 let lastOverview = null;
 
 // An unacknowledged import may already be visible in the migration sheet.
@@ -92,6 +94,8 @@ export async function refreshLibraryData(isCurrent = () => true) {
     }
     if (current()) {
       store.books = data.books;
+      positionsUnavailable = data.positions_unavailable === true;
+      positionSyncIssue = data.position_sync_issue;
       store.categories = Array.isArray(data.categories) ? data.categories : [];
       store.trashCount = Number(data.trash_count) || 0;
       loadedQuery = query;
@@ -146,6 +150,8 @@ export async function loadLibraryShelves({ skipFetch, includeMigration, isCurren
     localBooks: sameFilter ? store.books : [],
     onlineWorks: Array.isArray(store.onlineWorks) ? store.onlineWorks : [],
     localFailed: localFailed || !loadedQuery || !sameFilter,
+    positionsUnavailable,
+    positionSyncIssue,
     migrated: includeMigration ? lastOverview : null,
     migrationFailed: overview.status === 'rejected',
   };

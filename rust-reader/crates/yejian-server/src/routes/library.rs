@@ -50,14 +50,17 @@ pub async fn handle_list_library(
         }
     };
     let extras = state.extra_db.list_all_book_extras().unwrap_or_default();
-    let links: HashMap<String, ChapterLink> = state
-        .library
-        .list_chapter_links()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|l| (l.book_id.clone(), l))
-        .collect();
+    let links: HashMap<String, ChapterLink> = match state.library.list_chapter_links() {
+        Ok(rows) => rows.into_iter().map(|l| (l.book_id.clone(), l)).collect(),
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR,
+            "chapter_inventory_error", "未能读取本地章节关联，请重试"),
+    };
 
+    let offline = match crate::offline::Inventory::load(&state.library, &state.extra_db, &links) {
+        Ok(value) => value,
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR,
+            "offline_inventory_error", "未能核对本地章节和私密状态，请重试"),
+    };
     let mut categories_set = BTreeSet::new();
     for b in &visible {
         if !b.category.trim().is_empty() {
@@ -105,12 +108,47 @@ pub async fn handle_list_library(
 
     sort_books(&mut combined, &extras, sort);
 
+    let candidates: Vec<Book> = combined.iter().filter(|(b,removed)|
+        !*removed && !offline.blocked.contains(&b.id)
+        && (links.contains_key(&b.id) || offline.aliases.contains_key(&b.id)))
+        .map(|(b,_)| b.clone()).collect();
+    let shared = Arc::clone(&state);
+    let available = match tokio::task::spawn_blocking(move || {
+        candidates.into_iter().filter(|b| shared.media.available(&shared.library,b))
+            .map(|b| b.id).collect::<std::collections::HashSet<_>>()
+    }).await {
+        Ok(ids) => ids,
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR,
+            "media_check_failed","未能核对原卷，请重试"),
+    };
+    let choices = if state.continuity.connected() {
+        let ids: Vec<_> = combined.iter().filter(|(_,removed)| !removed)
+            .map(|(book,_)| book.id.clone()).collect();
+        let local = Arc::clone(&state);
+        tokio::task::spawn_blocking(move || crate::continuity::listed(&local, &ids))
+            .await.ok().and_then(Result::ok)
+    } else { Some(BTreeMap::new()) };
     let books_json: Vec<serde_json::Value> = combined
         .iter()
         .map(|(book, removed)| {
             let extra = extras.get(&book.id);
             let link = links.get(&book.id);
-            book_to_json(book, extra, link, *removed)
+            let mut entry = book_to_json(book, extra, link, *removed);
+            let aliases = offline.aliases.get(&book.id).map(Vec::as_slice).unwrap_or_default();
+            let blocked = offline.blocked.contains(&book.id);
+            if let Some(choice) = choices.as_ref().and_then(|cs| cs.get(&book.id)) {
+                entry["position_choice"] = serde_json::json!(choice);
+            }
+            entry["chapter_aliases"] = serde_json::json!(aliases);
+            entry["offline_private"] = serde_json::json!(blocked);
+            let usable = if link.is_some() || !aliases.is_empty() {
+                available.contains(&book.id)
+            } else {
+                book.page_count > 0 && book.archive_path.exists()
+            };
+            entry["offline_available"] = serde_json::json!(!blocked && !*removed
+                && extra.is_none_or(|v| v.deleted_at.is_none()) && usable);
+            entry
         })
         .collect();
 
@@ -119,6 +157,10 @@ pub async fn handle_list_library(
         "books": books_json,
         "categories": categories,
         "trash_count": trash_count,
+        "positions_unavailable": choices.is_none(),
+        "position_sync_issue": if state.lan_mode || state.incognito.load(std::sync::atomic::Ordering::Acquire) {
+            None
+        } else { state.continuity.issue() },
     }))
 }
 
@@ -566,6 +608,34 @@ pub async fn handle_permanent_delete_book(
     }
 }
 
+/// Targeted retry uses a body so a URL-shaped work key never goes in HTTP logs.
+pub async fn retry_update(state: Arc<AppState>, req: Request<Incoming>) -> Response<ServerBody> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Retry { work_key: String }
+    let body: Retry = match read_json_body(req).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let valid = body.work_key.split_once("::").is_some_and(|(source, manga)| {
+        !source.is_empty() && !manga.is_empty() && source == source.trim()
+            && manga == manga.trim() && !body.work_key.chars().any(char::is_control)
+    });
+    if !valid {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_work_key", "作品标识不完整");
+    }
+    check_updates(state, Some(&body.work_key)).await
+}
+
+async fn check_updates(state: Arc<AppState>, selected: Option<&str>) -> Response<ServerBody> {
+    match crate::updates::check_updates(state, selected).await {
+        Ok(groups) if selected.is_some_and(|key| !groups.iter().any(|g| g["work_key"] == key)) =>
+            error_response(StatusCode::NOT_FOUND, "not_followed", "当前未追更此作品"),
+        Ok(groups) => ok_json(&serde_json::json!({"checked_at": now_millis(), "groups": groups})),
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "updates_check_error", "追更未能完成"),
+    }
+}
+
 /// `GET /api/library/updates` & `POST /api/library/updates/check`
 pub async fn handle_updates(state: Arc<AppState>, method: &Method) -> Response<ServerBody> {
     if *method == Method::GET {
@@ -580,17 +650,7 @@ pub async fn handle_updates(state: Arc<AppState>, method: &Method) -> Response<S
     }
 
     if *method == Method::POST {
-        return match crate::updates::check_all_updates(Arc::clone(&state)).await {
-            Ok(groups) => ok_json(&serde_json::json!({
-                "checked_at": now_millis(),
-                "groups": groups,
-            })),
-            Err(err) => error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "updates_check_error",
-                format!("{err}"),
-            ),
-        };
+        return check_updates(state, None).await;
     }
 
     error_response(

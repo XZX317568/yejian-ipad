@@ -277,7 +277,7 @@ function quickCardMeta(tabId, storeObj) {
   switch (tabId) {
     case 'aidoku': return `已订阅 ${count} 个仓库`;
     case 'js': return `已订阅 ${count} 个仓库`;
-    case 'mihon': return `已连接 ${count} 台服务`;
+    case 'mihon': return `已保存 ${count} 台服务`;
     case 'selfhosted': return `已连接 ${count} 个书库`;
     default: return '';
   }
@@ -565,11 +565,11 @@ export function mountSourceManager(body, deps = {}) {
               <input id="suw-secret" class="input" type="password" placeholder="留空表示不修改" />
             </div>
           </div>
-          <button type="button" class="btn btn-primary btn-sm sm-submit-btn" id="save-suw-btn">保存并同步扩展</button>
+          <button type="button" class="btn btn-primary btn-sm sm-submit-btn" id="save-suw-btn">保存并同步来源</button>
         </div>
 
         <div class="sm-subhead-row">
-          <span class="sm-subhead">已连接服务器</span>
+          <span class="sm-subhead">已保存的服务器</span>
           <span class="sm-subhead-meta" id="suw-server-count"></span>
         </div>
         <div id="sm-suw-servers" class="sm-repo-list"></div>
@@ -578,7 +578,7 @@ export function mountSourceManager(body, deps = {}) {
 
       <!-- 5. 自建库 (OPDS / Komga / Kavita) -->
       <section class="sm-panel" id="sm-panel-selfhosted" role="tabpanel" aria-labelledby="sm-tab-selfhosted" data-sm-panel="selfhosted" ${state.activeTab === 'selfhosted' ? '' : 'hidden'}>
-        <p class="sm-lead">把你自己搭的 Komga、Kavita、LANraragi 或其他 OPDS 书库接进 Sumi，随时翻阅收藏。</p>
+        <p class="sm-lead">把你自己搭的 Komga、Kavita、LANraragi 或其他 OPDS 书库接入页间，随时翻阅收藏。</p>
         <div class="sm-card">
           <div class="field-group">
             <label class="field-label" for="opds-name">书库名称</label>
@@ -904,7 +904,7 @@ export function mountSourceManager(body, deps = {}) {
     const box = body.querySelector('#sm-suw-servers');
     if (!box) return;
     if (!servers.length) {
-      box.innerHTML = '<p class="sm-empty-hint">尚未连接 Suwayomi 服务器。</p>';
+      box.innerHTML = '<p class="sm-empty-hint">尚未添加 Suwayomi 服务器。</p>';
       return;
     }
     box.innerHTML = servers.map((srv) => {
@@ -922,6 +922,7 @@ export function mountSourceManager(body, deps = {}) {
             </div>
           </div>
           <div class="sm-repo-actions">
+            <button type="button" class="btn btn-secondary btn-sm" data-suw-sync="${esc(srv.id)}">同步来源</button>
             <button type="button" class="btn btn-secondary btn-sm" data-suw-test="${esc(srv.id)}">测通</button>
             <button type="button" class="btn ${isBrowsing ? 'btn-primary' : 'btn-secondary'} btn-sm"
                     data-suw-exts="${esc(srv.id)}" data-suw-name="${esc(srv.name || srv.id)}">
@@ -1606,24 +1607,64 @@ export function mountSourceManager(body, deps = {}) {
         showToast('请输入 Suwayomi 服务地址', 'error');
         return;
       }
-      await api.upsertSuwayomiServer({
-        id: `suw_${Date.now()}`,
-        name,
-        base_url,
-        auth_mode,
-        username: auth_mode === 'basic' ? username : null,
-        password: auth_mode === 'basic' ? secret : null,
-        token: auth_mode === 'bearer' ? secret : null,
-        sync: true,
-      });
-      await refreshSources();
+      const submit = target.closest('#save-suw-btn');
+      if (submit.disabled) return;
+      submit.disabled = true;
+      let saved;
+      try {
+        saved = await api.upsertSuwayomiServer({
+          id: `suw_${Date.now()}`,
+          name,
+          base_url,
+          auth_mode,
+          username: auth_mode === 'basic' ? username : null,
+          password: auth_mode === 'basic' ? secret : null,
+          token: auth_mode === 'bearer' ? secret : null,
+          sync: true,
+        });
+      } catch {
+        return;
+      } finally {
+        submit.disabled = false;
+      }
       if (nameEl) nameEl.value = '';
       if (urlEl) urlEl.value = '';
       if (secretEl) secretEl.value = '';
       if (userEl) userEl.value = '';
+      try { await refreshSources(); } catch {
+        showToast('地址已保存，请重新打开来源列表。', 'info');
+        return;
+      }
       syncAllDynamic();
-      showToast('Suwayomi 服务器已保存并同步源', 'success');
+      const count = saved?.synced_count;
+      if (Number.isInteger(count)) {
+        showToast(count ? `已同步 ${count} 个漫画来源` : '已连接，服务器上还没有漫画来源', count ? 'success' : 'info');
+      } else showToast('地址已保存，未能同步。请检查连接后点「同步来源」。', 'error');
       onUpdated();
+      return;
+    }
+    const sync = target.closest('[data-suw-sync]');
+    if (sync) {
+      if (sync.disabled) return;
+      sync.disabled = true;
+      const reread = sync.dataset?.reread === 'true';
+      sync.textContent = reread ? '读取中…' : '同步中…';
+      let synced = reread;
+      try {
+        const result = reread ? null : await api.syncSuwayomiServer(sync.getAttribute('data-suw-sync'), {silent:true});
+        if (!reread && !Array.isArray(result?.sources)) throw Error('invalid list');
+        synced = true;
+        await refreshSources();
+        syncAllDynamic();
+        showToast(reread ? '来源列表已刷新' : `已同步 ${result.sources.length} 个漫画来源`, 'success');
+        onUpdated();
+      } catch {
+        if (synced) sync.dataset.reread = 'true';
+        showToast(synced ? '已同步，列表刷新失败。请点「重新读取」。' : '未能同步来源，请检查服务地址和登录信息。', 'error');
+      } finally {
+        sync.disabled = false;
+        sync.textContent = sync.dataset?.reread === 'true' ? '重新读取' : '同步来源';
+      }
       return;
     }
     const testSuwBtn = target.closest('[data-suw-test]');
@@ -1676,16 +1717,18 @@ export function mountSourceManager(body, deps = {}) {
       const pkg = instSuw.getAttribute('data-install-suw-pkg');
       instSuw.disabled = true;
       try {
-        await api.installSuwayomiExtension(srvId, { pkg_name: pkg });
-        await refreshSources();
+        const result = await api.installSuwayomiExtension(srvId, { pkg_name: pkg }, {silent:true});
+        const refreshed = await refreshSources().then(() => true, () => false);
         instSuw.textContent = '已安装';
         instSuw.classList?.add('is-installed');
         instSuw.setAttribute?.('aria-disabled', 'true');
         syncTabs();
-        showToast(`已触发远程安装：${pkg}`, 'success');
+        if (!refreshed || result?.synced_count === null) showToast('扩展已安装，请点「同步来源」刷新列表。', 'info');
+        else showToast(`已安装：${pkg}`, 'success');
         onUpdated();
       } catch {
         instSuw.disabled = false;
+        showToast('未确认扩展安装结果，请刷新扩展列表核对。', 'error');
       }
       return;
     }

@@ -48,6 +48,11 @@ use crate::network::{
     register_cookie_persist_hook, set_active_network_config, with_source_context,
 };
 
+mod aidoku_images;
+mod download;
+mod reading_options;
+pub use reading_options::ReadingOptionsError;
+mod parcel;
 mod batch_preview;
 mod probes;
 mod watch;
@@ -73,14 +78,24 @@ struct SourceHealthRecord {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct HubStateFile {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    reading_options: BTreeMap<String, reading_options::Preferences>,
     #[serde(default)]
     aidoku_repos: Vec<String>,
     #[serde(default)]
     js_repos: Vec<String>,
     #[serde(default)]
     suwayomi_servers: Vec<SuwayomiServerConfig>,
+    // Only remember retired local IDs. Never retain removed URLs or credentials.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    retired_relays: std::collections::BTreeSet<String>,
+    // A live WebView can hold references after closing the shelf. Not history.
+    #[serde(skip)]
+    viewed_relays: std::collections::BTreeSet<String>,
     #[serde(default)]
     suwayomi_sources: Vec<UnifiedSourceInfo>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    suwayomi_no_latest: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     opds_servers: Vec<OpdsServerConfig>,
     #[serde(default)]
@@ -99,6 +114,16 @@ struct HubStateFile {
     auto_check_sources: bool,
 }
 
+#[derive(Debug)]
+pub struct RelayIdentityConflict;
+
+impl std::fmt::Display for RelayIdentityConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("此服务器编号已关联其他书架，请作为新服务器添加")
+    }
+}
+impl std::error::Error for RelayIdentityConflict {}
+
 enum SourceRef {
     Aidoku(String),
     Suwayomi { server_id: String, raw_source_id: String },
@@ -113,6 +138,7 @@ struct HubInner {
     aidoku_catalog: SourceCatalog,
     state: Mutex<HubStateFile>,
     aidoku_engines: Mutex<HashMap<String, Arc<SourceEngine>>>,
+    aidoku_pages: Mutex<aidoku_images::PageTable>,
     suwayomi_clients: Mutex<HashMap<String, SuwayomiClient>>,
     opds_clients: Mutex<HashMap<String, OpdsClient>>,
     js_runtimes: Mutex<HashMap<String, Arc<JsSourceRuntime>>>,
@@ -135,6 +161,7 @@ pub struct UnifiedSourceHub {
 struct TrialAdapters {
     js: Mutex<HashMap<String, Arc<JsSourceRuntime>>>,
     wasm: Mutex<HashMap<String, Arc<SourceEngine>>>,
+    pages: Mutex<aidoku_images::PageTable>,
 }
 
 impl std::fmt::Debug for UnifiedSourceHub {
@@ -188,6 +215,9 @@ impl UnifiedSourceHub {
         let mut clients = HashMap::new();
         for cfg in &state.suwayomi_servers {
             if let Ok(client) = SuwayomiClient::new(cfg.clone()) {
+                if let Some(ids) = state.suwayomi_no_latest.get(&cfg.id) {
+                    client.set_no_latest(ids.clone());
+                }
                 clients.insert(cfg.id.clone(), client);
             }
         }
@@ -207,6 +237,7 @@ impl UnifiedSourceHub {
                 aidoku_catalog: SourceCatalog::new(aidoku_dir),
                 state: Mutex::new(state),
                 aidoku_engines: Mutex::new(HashMap::new()),
+                aidoku_pages: Mutex::default(),
                 suwayomi_clients: Mutex::new(clients),
                 opds_clients: Mutex::new(opds_clients),
                 js_runtimes: Mutex::new(HashMap::new()),
@@ -584,7 +615,18 @@ impl UnifiedSourceHub {
 
     pub fn upsert_suwayomi_server(
         &self,
+        cfg: SuwayomiServerConfig,
+    ) -> Result<SuwayomiServerConfig> {
+        self.upsert_suwayomi_checked(cfg, None)
+    }
+
+    /// The mobile API supplies its previous snapshot and whether durable
+    /// local records depend on this address. The check and publication share
+    /// the state lock with shelf reads. No DB or network calls under the lock.
+    pub fn upsert_suwayomi_checked(
+        &self,
         mut cfg: SuwayomiServerConfig,
+        previous: Option<(Option<&SuwayomiServerConfig>, bool)>,
     ) -> Result<SuwayomiServerConfig> {
         let trimmed_id = cfg.id.trim().replace(':', "_");
         if trimmed_id.is_empty() {
@@ -606,33 +648,37 @@ impl UnifiedSourceHub {
 
         let client = SuwayomiClient::new(cfg.clone())?;
         cfg.base_url = client.base_url().to_string();
-
-        self.inner
-            .suwayomi_clients
-            .lock()
-            .insert(cfg.id.clone(), client);
         {
             let mut state = self.inner.state.lock();
-            if let Some(slot) = state
-                .suwayomi_servers
-                .iter_mut()
-                .find(|s| s.id == cfg.id)
+            let current = state.suwayomi_servers.iter().find(|s| s.id == cfg.id);
+            let moved = current.is_none_or(|old| old.base_url.trim_end_matches('/') != cfg.base_url);
+            if state.retired_relays.contains(&cfg.id)
+                || (moved && state.viewed_relays.contains(&cfg.id))
+                || previous.is_some_and(|(old, in_use)| old != current || (moved && in_use))
             {
+                return Err(RelayIdentityConflict.into());
+            }
+            if let Some(slot) = state.suwayomi_servers.iter_mut().find(|s| s.id == cfg.id) {
                 *slot = cfg.clone();
             } else {
                 state.suwayomi_servers.push(cfg.clone());
             }
+            self.inner.suwayomi_clients.lock().insert(cfg.id.clone(), client);
         }
         self.persist_state()?;
         Ok(cfg)
     }
 
     pub fn remove_suwayomi_server(&self, server_id: &str) -> Result<()> {
-        self.inner.suwayomi_clients.lock().remove(server_id);
         let removed = {
             let mut state = self.inner.state.lock();
             let before = state.suwayomi_servers.len();
+            if state.suwayomi_servers.iter().any(|s| s.id == server_id) {
+                state.retired_relays.insert(server_id.to_owned());
+                self.inner.suwayomi_clients.lock().remove(server_id);
+            }
             state.suwayomi_servers.retain(|s| s.id != server_id);
+            state.suwayomi_no_latest.remove(server_id);
             let removed_ids: Vec<String> = state
                 .suwayomi_sources
                 .iter()
@@ -666,6 +712,9 @@ impl UnifiedSourceHub {
         let fetched = client.list_sources()?;
         let synced = {
             let mut state = self.inner.state.lock();
+            if !state.suwayomi_servers.contains(client.config()) {
+                return Err(RelayIdentityConflict.into());
+            }
             state
                 .suwayomi_sources
                 .retain(|s| s.server_id.as_deref() != Some(server_id));
@@ -680,11 +729,55 @@ impl UnifiedSourceHub {
                 }
                 merged.push(src);
             }
+            state.suwayomi_no_latest.insert(server_id.to_owned(),client.no_latest());
             state.suwayomi_sources.extend(merged.clone());
             merged
         };
         self.persist_state()?;
         Ok(synced)
+    }
+
+    /// Read-only, opt-in: bookmarks are never written to either side.
+    pub fn suwayomi_library(
+        &self,
+        server_id: &str,
+        query: &str,
+        first: usize,
+        after: Option<i32>,
+    ) -> Result<super::suwayomi::LibraryPage> {
+        if !(1..=48).contains(&first) || after.is_some_and(|key| key < 1)
+            || query.chars().count() > 200 {
+            return Err(SourceDiagnosis::broken("书架查询参数不正确").into());
+        }
+        let config = {
+            let mut state = self.inner.state.lock();
+            let cfg = state.suwayomi_servers.iter()
+                .find(|s| s.id == server_id).cloned()
+                .ok_or_else(|| SourceDiagnosis::not_found("服务器已移除"))?;
+            // Even an empty/in-flight view has a refresh action for this id.
+            // Pin before crossing the network, not when a first book arrives.
+            state.viewed_relays.insert(server_id.to_owned());
+            cfg
+        };
+        // Capability failures here must not change the protocol used for
+        // chapter ids by the existing reader.
+        let client = SuwayomiClient::new(config.clone())?;
+        let mut page = client.library_page(query.trim(), first, after)?;
+        let state = self.inner.state.lock();
+        if !state.suwayomi_servers.contains(&config) {
+            return Err(SourceDiagnosis::not_found("服务器已更换，请刷新").into());
+        }
+        for entry in &mut page.entries {
+            let id = &entry.manga.source_id;
+            entry.available &= state.suwayomi_sources.iter().any(|s| {
+                &s.id == id && s.server_id.as_deref() == Some(server_id)
+                    && state.enabled_overrides.get(id).copied().unwrap_or(s.enabled)
+            });
+            if !entry.available {
+                entry.manga.cover_url = None;
+            }
+        }
+        Ok(page)
     }
 
     pub fn list_suwayomi_extensions(&self, server_id: &str) -> Result<Vec<SuwayomiExtensionInfo>> {
@@ -920,25 +1013,31 @@ impl UnifiedSourceHub {
     }
 
     pub fn get_filters(&self, source_id: &str) -> Result<Vec<UnifiedFilterSpec>> {
+        self.filter_sheet(source_id).map(|(specs, _, _)| specs)
+    }
+
+    /// HTTP clients can opt into lossless controls without changing the old Rust model.
+    pub fn filter_sheet(&self, source_id: &str) -> Result<(Vec<UnifiedFilterSpec>, Option<Vec<Value>>, bool)> {
         let res = with_source_context(source_id, || match parse_source_ref(source_id)? {
             SourceRef::Aidoku(raw_id) => {
                 let engine = self.get_aidoku_engine(&raw_id)?;
                 let filters = block_on_future(engine.filters())
                     .map_err(|e| anyhow::Error::new(SourceDiagnosis::from_source_error(&e)))?;
-                Ok(filters.iter().map(aidoku_filter_to_unified).collect())
+                Ok((filters.iter().map(aidoku_filter_to_unified).collect(),
+                    Some(super::controls::aidoku_controls(&filters)), engine.manifest().hides_filters_while_searching))
             }
             SourceRef::Suwayomi {
                 server_id,
                 raw_source_id,
             } => {
                 let client = self.get_suwayomi_client(&server_id)?;
-                client.get_filters(&raw_source_id)
+                client.filter_sheet(&raw_source_id)
             }
             SourceRef::Js(_) => {
                 let runtime = self.get_js_runtime(source_id)?;
-                runtime.get_filters()
+                Ok((runtime.get_filters()?, None, false))
             }
-            SourceRef::Opds(_) => Ok(Vec::new()),
+            SourceRef::Opds(_) => Ok((Vec::new(), None, false)),
         });
         self.record_outcome(source_id, res)
     }
@@ -956,16 +1055,13 @@ impl UnifiedSourceHub {
             SourceRef::Aidoku(raw_id) => {
                 let engine = self.get_aidoku_engine(&raw_id)?;
                 let trimmed_q = query.map(str::trim).filter(|q| !q.is_empty());
-                let page_res = if let Some(q) = trimmed_q {
-                    let fv = json_to_aidoku_filters(&filters);
-                    block_on_future(engine.search_page(q, page as i32, fv))
+                let fv = json_to_aidoku_filters(&filters);
+                let page_res = if trimmed_q.is_some() || !fv.is_empty() {
+                    block_on_future(engine.search_page(trimmed_q.unwrap_or_default(), page as i32, fv))
                 } else if let Some(lid) = listing_id.filter(|s| !s.trim().is_empty()) {
                     block_on_future(engine.browse(lid, page as i32))
                 } else {
-                    let fv = json_to_aidoku_filters(&filters);
-                    if !fv.is_empty() {
-                        block_on_future(engine.search_page("", page as i32, fv))
-                    } else if let Ok(listings) = block_on_future(engine.listings())
+                    if let Ok(listings) = block_on_future(engine.listings())
                         && let Some(first) = listings.first()
                     {
                         block_on_future(engine.browse(&first.id, page as i32))
@@ -1062,11 +1158,7 @@ impl UnifiedSourceHub {
                 let engine = self.get_aidoku_engine(&raw_id)?;
                 let pages = block_on_future(engine.pages_for(manga_key, chapter_key))
                     .map_err(|e| anyhow::Error::new(SourceDiagnosis::from_source_error(&e)))?;
-                Ok(pages
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, p)| aidoku_page_to_unified(idx, p))
-                    .collect())
+                self.bind_aidoku_pages(&engine, pages)
             }
             SourceRef::Suwayomi { server_id, .. } => {
                 let client = self.get_suwayomi_client(&server_id)?;
@@ -1090,6 +1182,29 @@ impl UnifiedSourceHub {
         url: &str,
         headers: &BTreeMap<String, String>,
     ) -> Result<(Vec<u8>, String)> {
+        self.fetch_image_for(source_id, url, headers, false)
+    }
+
+    /// Page-list callers opt in. A cover can use exactly the same URL.
+    pub fn fetch_page_image(
+        &self,
+        source_id: &str,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<(Vec<u8>, String)> {
+        self.fetch_image_for(source_id, url, headers, true)
+    }
+
+    fn fetch_image_for(
+        &self,
+        source_id: &str,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        page_image: bool,
+    ) -> Result<(Vec<u8>, String)> {
+        if Self::is_page_reference(url) && !source_id.starts_with("aidoku:") {
+            return Err(aidoku_images::expired());
+        }
         if source_id.trim().is_empty() {
             let parsed = url::Url::parse(url).map_err(|e| {
                 anyhow::Error::new(SourceDiagnosis::broken(format!(
@@ -1126,53 +1241,11 @@ impl UnifiedSourceHub {
         let res = with_source_context(source_id, || match parse_source_ref(source_id)? {
             SourceRef::Aidoku(raw_id) => {
                 let engine = self.get_aidoku_engine(&raw_id)?;
-                let mut target_url = url.to_string();
-                let mut req_headers: Vec<(String, String)> = Vec::new();
-                let mut req_body: Option<Vec<u8>> = None;
-
-                if engine.features().provides_image_requests
-                    && let Ok(Some(img_req)) = block_on_future(engine.image_request(url, None))
-                {
-                    if !img_req.url.is_empty() {
-                        target_url = img_req.url;
-                    }
-                    req_headers.extend(img_req.headers);
-                    req_body = img_req.body;
-                }
-                for (k, v) in headers {
-                    req_headers.push((k.clone(), v.clone()));
-                }
-
-                let http = shared_http()?;
-                let resp = http.send(NetRequestData {
-                    method: "GET".into(),
-                    url: target_url.clone(),
-                    headers: req_headers,
-                    body: req_body,
-                    timeout_ms: 20_000,
-                });
-                check_http_response(&target_url, &resp)?;
-
-                let mut content_type = resp
-                    .header("content-type")
-                    .map(|ct| ct.split(';').next().unwrap_or(ct).trim().to_string())
-                    .filter(|ct| !ct.is_empty())
-                    .unwrap_or_else(|| sniff_image_mime(&resp.body).to_string());
-                let mut bytes = resp.body;
-
-                if engine.features().processes_pages
-                    && let Ok(Some(processed)) =
-                        block_on_future(engine.process_page_image(bytes.clone(), None))
-                {
-                    bytes = processed;
-                    content_type = "image/png".into();
-                }
-
-                Ok((bytes, content_type))
+                self.fetch_aidoku_image(&engine, url, headers)
             }
             SourceRef::Suwayomi { server_id, .. } => {
                 let client = self.get_suwayomi_client(&server_id)?;
-                client.fetch_image(url, headers)
+                client.fetch_image_for(url, headers, page_image)
             }
             SourceRef::Js(_) => {
                 let runtime = self.get_js_runtime(source_id)?;
@@ -1321,7 +1394,8 @@ impl UnifiedSourceHub {
     // Internal Helpers
     // -----------------------------------------------------------------------
 
-    fn search_one_isolated(
+    /// One enabled source within an independently cancellable progressive search.
+    pub fn search_one_isolated(
         &self,
         info: &UnifiedSourceInfo,
         query: &str,
@@ -1432,6 +1506,11 @@ impl UnifiedSourceHub {
                 if changed {
                     let _ = self.persist_state();
                 }
+                // Preserve the typed conflict across health reporting. Treating
+                // it as a generic fetch failure lets a client reuse stale metadata.
+                if err.is::<super::suwayomi::MangaIdentityMismatch>() {
+                    return Err(err.context(diag));
+                }
                 Err(anyhow::Error::new(diag))
             }
         }
@@ -1439,6 +1518,14 @@ impl UnifiedSourceHub {
 
     fn get_aidoku_engine(&self, raw_id: &str) -> Result<Arc<SourceEngine>> {
         let engines = self.trial.as_ref().map_or(&self.inner.aidoku_engines, |t| &t.wasm);
+        if let Some(cached) = engines.lock().get(raw_id).cloned()
+            && !cached.is_closed()
+        {
+            return Ok(cached);
+        }
+        // Coordinate cold loads with removal and replacement. Parallel page
+        // lists must not replace one another's engine and invalidate live links.
+        let _writer = self.inner.install_writer.lock();
         if let Some(cached) = engines.lock().get(raw_id).cloned()
             && !cached.is_closed()
         {
@@ -1454,8 +1541,11 @@ impl UnifiedSourceHub {
             request_handler: Some(Arc::new(move |req| http.send(req))),
             ..EngineOptions::default()
         };
+        let preferences = self.inner.state.lock().reading_options
+            .get(&format!("aidoku:{raw_id}")).cloned().unwrap_or_default();
+        let defaults = reading_options::defaults(&installed, &preferences);
         let engine = Arc::new(
-            SourceEngine::load_installed_with(&installed, options)
+            SourceEngine::load_configured(&installed, options, Some(defaults))
                 .map_err(|e| anyhow::Error::new(SourceDiagnosis::from_source_error(&e)))?,
         );
         engines.lock().insert(raw_id.to_string(), Arc::clone(&engine));
@@ -1463,27 +1553,18 @@ impl UnifiedSourceHub {
     }
 
     fn get_suwayomi_client(&self, server_id: &str) -> Result<SuwayomiClient> {
-        if let Some(client) = self.inner.suwayomi_clients.lock().get(server_id).cloned() {
-            return Ok(client);
+        let state = self.inner.state.lock();
+        let cfg = state.suwayomi_servers.iter().find(|s| s.id == server_id)
+            .ok_or_else(|| SourceDiagnosis::not_found("服务器未配置"))?;
+        let mut clients = self.inner.suwayomi_clients.lock();
+        if let Some(client) = clients.get(server_id).filter(|c| c.config() == cfg) {
+            return Ok(client.clone());
         }
-        let cfg = self
-            .inner
-            .state
-            .lock()
-            .suwayomi_servers
-            .iter()
-            .find(|s| s.id == server_id)
-            .cloned()
-            .ok_or_else(|| {
-                anyhow::Error::new(SourceDiagnosis::not_found(format!(
-                    "Suwayomi server \"{server_id}\" not configured"
-                )))
-            })?;
-        let client = SuwayomiClient::new(cfg)?;
-        self.inner
-            .suwayomi_clients
-            .lock()
-            .insert(server_id.to_string(), client.clone());
+        let client = SuwayomiClient::new(cfg.clone())?;
+        if let Some(ids) = state.suwayomi_no_latest.get(server_id) {
+            client.set_no_latest(ids.clone());
+        }
+        clients.insert(server_id.to_string(), client.clone());
         Ok(client)
     }
 
@@ -1825,9 +1906,22 @@ fn aidoku_manga_to_unified(source_id: &str, m: &Manga) -> UnifiedManga {
     }
 }
 
+// Aidoku stores numbers as f32. Widening directly exposes digits the source
+// never supplied (3.1 becomes 3.0999999046325684), including in catalog search.
+fn aidoku_number(value: f32) -> Option<f64> {
+    if !value.is_finite() {
+        return None;
+    }
+    if value.fract() == 0.0 {
+        return Some(f64::from(value));
+    }
+    value.to_string().parse().ok()
+}
+
 fn aidoku_chapter_to_unified(c: &Chapter) -> UnifiedChapter {
+    let chapter_number = c.chapter_number.and_then(aidoku_number);
     let title = c.title.clone().unwrap_or_else(|| {
-        c.chapter_number
+        chapter_number
             .map(|n| format!("Chapter {n}"))
             .unwrap_or_else(|| c.key.clone())
     });
@@ -1843,8 +1937,8 @@ fn aidoku_chapter_to_unified(c: &Chapter) -> UnifiedChapter {
     UnifiedChapter {
         key: c.key.clone(),
         title,
-        chapter_number: c.chapter_number.map(f64::from),
-        volume_number: c.volume_number.map(f64::from),
+        chapter_number,
+        volume_number: c.volume_number.and_then(aidoku_number),
         date_uploaded,
         scanlator,
         lang: c.language.clone(),
@@ -1868,13 +1962,7 @@ fn aidoku_page_to_unified(index: usize, p: &Page) -> UnifiedPage {
                 .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes)),
             headers: BTreeMap::new(),
         },
-        PageContent::ZipFile { url, .. } => UnifiedPage {
-            index,
-            url: Some(url.clone()),
-            base64_data: None,
-            headers: BTreeMap::new(),
-        },
-        PageContent::Text(_) => UnifiedPage {
+        PageContent::ZipFile { .. } | PageContent::Text(_) => UnifiedPage {
             index,
             url: None,
             base64_data: None,
@@ -2138,5 +2226,57 @@ mod create_only_tests {
         assert_eq!(upgraded.name, "Updated");
         assert!(!upgraded.enabled);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod aidoku_chapter_tests {
+    use super::*;
+
+    #[test]
+    fn fractional_labels_keep_source_precision_and_identity() {
+        let chapter = aidoku_chapter_to_unified(&Chapter {
+            key: "part-1".into(),
+            chapter_number: Some(3.1),
+            volume_number: Some(2.2),
+            ..Default::default()
+        });
+        assert_eq!(chapter.key, "part-1");
+        assert_eq!(chapter.title, "Chapter 3.1");
+        assert_eq!(chapter.chapter_number, Some(3.1));
+        assert_eq!(chapter.volume_number, Some(2.2));
+        assert_eq!(aidoku_number(0.00125), Some(0.00125));
+        assert_eq!(aidoku_number(12.125), Some(12.125));
+        assert_eq!(aidoku_number(42.0), Some(42.0));
+        assert_eq!(aidoku_number(f32::NAN), None);
+        assert_eq!(aidoku_number(f32::INFINITY), None);
+    }
+}
+
+#[cfg(test)]
+mod relay_identity_tests {
+    use super::*;
+    #[test]
+    fn same_address_updates_but_rebind_does_not_publish_or_resurrect() {
+        let folder = tempfile::tempdir().unwrap();
+        let hub = UnifiedSourceHub::open(folder.path()).unwrap();
+        let mut cfg = SuwayomiServerConfig {
+            id:"room_1".into(), name:"room".into(), base_url:"https://first.invalid".into(),
+            auth_mode:"none".into(), username:None, password:None, token:None,
+        };
+        let original = hub.upsert_suwayomi_server(cfg.clone()).unwrap();
+        cfg.name = "renamed".into();
+        cfg.base_url.push('/');
+        let same=hub.upsert_suwayomi_checked(cfg.clone(), Some((Some(&original),true))).unwrap();
+        cfg.base_url = "https://second.invalid".into();
+        assert!(hub.upsert_suwayomi_checked(cfg.clone(), Some((Some(&same),true))).unwrap_err().is::<RelayIdentityConflict>());
+        assert!(hub.upsert_suwayomi_checked(cfg.clone(), Some((Some(&original),false))).is_err());
+        assert_eq!(hub.get_suwayomi_client("room_1").unwrap().base_url(), original.base_url);
+        assert_eq!(hub.list_suwayomi_servers(), vec![same]);
+        hub.remove_suwayomi_server("room_1").unwrap();
+        let fresh = UnifiedSourceHub::open(folder.path()).unwrap();
+        assert!(fresh.upsert_suwayomi_server(cfg.clone()).is_err());
+        cfg.id = "room_2".into();
+        assert!(fresh.upsert_suwayomi_server(cfg).is_ok());
     }
 }

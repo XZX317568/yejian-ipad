@@ -25,6 +25,10 @@ pub(crate) enum DefaultValue {
     Bytes(Vec<u8>),
 }
 
+// The unified hub owns one map per interpreter, including during module init.
+// Standalone desktop callers still use the legacy host preference APIs.
+pub(crate) type LocalDefaults = HashMap<String, DefaultValue>;
+
 static SETTINGS: Lazy<Mutex<HashMap<String, DefaultValue>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
@@ -101,8 +105,11 @@ pub(crate) fn link(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
                 Ok(s) => s,
                 Err(_) => return -1,
             };
-            let ns = caller.data().source_key.clone();
-            let value = match get_value(&ns, &key) {
+            let selected = match &caller.data().defaults {
+                Some(values) => values.get(&key).cloned(),
+                None => get_value(&caller.data().source_key, &key),
+            };
+            let value = match selected {
                 Some(v) => v,
                 None => return -2,
             };
@@ -127,7 +134,7 @@ pub(crate) fn link(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
     linker.func_wrap(
         "defaults",
         "set",
-        |caller: Caller<'_, HostState>,
+        |mut caller: Caller<'_, HostState>,
          key_ptr: i32,
          len: i32,
          value_kind: i32,
@@ -182,9 +189,17 @@ pub(crate) fn link(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
                 }),
                 _ => None,
             };
-            let ns = caller.data().source_key.clone();
-            set_value(&format!("{ns}.{key}"), value.clone());
-            set_value(&key, value);
+            if let Some(values) = caller.data_mut().defaults.as_mut() {
+                if let Some(value) = value {
+                    values.insert(key, value);
+                } else {
+                    values.remove(&key);
+                }
+            } else {
+                let ns = caller.data().source_key.clone();
+                set_value(&format!("{ns}.{key}"), value.clone());
+                set_value(&key, value);
+            }
             0
         },
     )?;

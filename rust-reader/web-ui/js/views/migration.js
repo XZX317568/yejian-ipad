@@ -2,7 +2,7 @@ import { api } from '../api.js';
 import { esc, navigate, openModal, showToast, store } from '../state.js';
 import { loadOnlinePages } from './reader-failover.js';
 import {
-  MigrationBatch, filterWorks, installedResults, onlineChapters, originNames, resumeIndex,
+  MigrationBatch, filterWorks, formatName, installedResults, onlineChapters, originNames, resumeIndex,
   savedPosition, savedChapterIndex, samePosition,
 } from './migration-core.js';
 import { waitForMigration } from './migration-progress.js';
@@ -45,8 +45,13 @@ export function openMigrationImport(actions) {
   </div>`;
   sheet('导入备份', `
     <div id="migration-intro">
-      <strong>Komikku 和 VeneraNext</strong>
-      <p>直接选 .tachibk 和 .venera，可多选或分次添加。只在本机读取，确认后才修改书架。</p>
+      <strong>从其他阅读器迁入</strong>
+      <dl class="migration-dialects">
+        <div><dt>Aidoku</dt><dd>.aib · 旧版 JSON</dd></div>
+        <div><dt>Mihon / Komikku</dt><dd>.tachibk · .proto.gz</dd></div>
+        <div><dt>VeneraNext</dt><dd>.venera</dd></div>
+      </dl>
+      <p>可以一起选择。先在本机预览，确认后再合并。</p>
     </div>
     ${feedback}
     <div id="migration-forecast" aria-live="polite"></div>
@@ -55,7 +60,7 @@ export function openMigrationImport(actions) {
     <input type="file" id="migration-files" multiple accept="*/*" hidden>
     ${button('migration-pick', '选择备份', true)}
     <details class="migration-help"><summary>支持的内容和大小限制</summary>
-      <small>最多 4 份。Komikku 文件不超过 128 MiB，解压后不超过 64 MiB。VeneraNext 文件不超过 96 MiB，单个数据库不超过 32 MiB。</small>
+      <small>最多 4 份。Aidoku 不超过 64 MiB；Mihon / Komikku 不超过 128 MiB，解压后不超过 64 MiB。VeneraNext 文件不超过 96 MiB，单个数据库不超过 32 MiB。</small>
       <small>保留收藏、分类、进度和可识别的来源、封面地址与阅读方向。补装兼容源需要你确认。不会搬入账号、脚本、离线正文或私有封面。</small>
     </details>
     ${button('migration-view', '查看迁入书架')}
@@ -93,15 +98,15 @@ export function openMigrationImport(actions) {
         $('#migration-recover').onclick = () => sourceManager(sheet, () => openMigrationLibrary(actions));
       }
       cards.innerHTML = batch.previews.map((p, index) => `
-        <article class="migration-file"><div><strong>${esc(p.format)}</strong>
+        <article class="migration-file"><div><strong>${esc(formatName(p.format))}</strong>
           <small>${esc(p.name)}</small></div>
           ${batch.locked ? '' : `<button type="button" data-remove-preview="${index}" aria-label="移除 ${esc(p.name)}">移除</button>`}
           <small>${p.works} 部作品 · ${p.favorites} 收藏 · ${p.chapters} 话</small>
           ${Number.isInteger(p.source_count) ? `<small>${p.source_count} 个来源 · ${p.cover_count} 个封面地址 · ${p.viewer_count} 部有阅读方向</small><small class="migration-hint">缺少的兼容源只会在你确认后处理，不会自动安装。</small>` : ''}
-          ${directionLabel(p.viewer_hint) ? `<small>原默认方向 · ${esc(directionLabel(p.viewer_hint))}，不覆盖 Sumi 设置</small>` : ''}
+          ${directionLabel(p.viewer_hint) ? `<small>原默认方向 · ${esc(directionLabel(p.viewer_hint))}，不覆盖本机设置</small>` : ''}
           ${p.repo_hints?.length ? `<details class="migration-help"><summary>${p.repo_hints.length} 个原仓库地址（仅供核对）</summary>
             ${p.repo_hints.map(repo => `<small class="origin-repo">${esc(repo)}</small>`).join('')}
-            <small>原仓库格式可能不兼容，未自动订阅。可以在探索中添加兼容的仓库。</small></details>` : ''}
+            <small>原仓库格式可能不兼容，未自动订阅。可以在发现中添加兼容的仓库。</small></details>` : ''}
           <small>${esc(p.examples.slice(0, 3).join('、'))}</small></article>`).join('');
       $('#migration-forecast').innerHTML = plan && !batch.done && !batch.error ? `
         <section class="migration-plan">
@@ -194,7 +199,7 @@ function list(host, rows, attr, render, choose) {
 
 export function openMigrationLibrary(actions, filters = {}) {
   sheet('迁入书架', `
-    ${button('migration-add', '从 Komikku / VeneraNext 导入')}
+    ${button('migration-add', '从其他阅读器导入')}
     ${button('migration-recover', '找回漫画源', true)}
     <input type="search" id="migration-query" aria-label="搜索迁入书架" placeholder="搜索书名、作者或分类" autocomplete="off">
     <div class="migration-pair">
@@ -560,7 +565,12 @@ function openChapters(context, source, manga, review) {
     // 历史记录可能来自另一份备份，只有当前进度可借助绑定的章节键消歧。
     const sameBinding = work.binding?.source_id === source.id && work.binding?.manga_key === manga.key
       && target === work.progress;
-    const suggested = review?.index ?? resumeIndex(chapters, target, sameBinding);
+    // An unmerged Aidoku backup retains the actual extension's chapter keys.
+    // Never borrow them after a manual rebind, or across mixed-origin histories.
+    const original = !work.binding && work.origins?.length === 1 && work.origins[0];
+    const sameArchive = original?.format === 'Aidoku' && source.id === 'aidoku:' + original.source_id
+      && manga.key === original.key;
+    const suggested = review?.index ?? resumeIndex(chapters, target, sameBinding || sameArchive);
     const catalog = $('#migration-catalog');
     const choice = $('#migration-choice');
     catalog.innerHTML = `<input type="search" id="migration-chapter-query" placeholder="手选章节 · 搜索话号或标题" aria-label="搜索在线章节">

@@ -5,7 +5,9 @@
    - 统一错误归一化与 Toast 提示
    ========================================================================== */
 
+import { queueProgress, afterProgress } from './online-writes.js';
 const TOKEN_STORAGE_KEY = 'yejian_v6_token';
+const withEditions = () => new URLSearchParams(globalThis.location?.search).get('classic') !== '1';
 
 let authToken = '';
 
@@ -45,8 +47,8 @@ export function setAuthToken(token) {
 
 export function withTokenUrl(path) {
   if (!path) return '';
-  if (/^data:|^blob:/i.test(path)) return path;
-  if (!authToken) return path;
+  // Only relative paths belonging to our own service may receive local auth.
+  if (!/^\/api\//.test(path) || !authToken) return path;
   const sep = path.includes('?') ? '&' : '?';
   if (path.includes('token=')) return path;
   return `${path}${sep}token=${encodeURIComponent(authToken)}`;
@@ -67,7 +69,7 @@ export class ApiError extends Error {
   }
 }
 
-async function request(method, path, { body, headers = {}, rawBody = null, silent = false, signal, redirect } = {}) {
+async function request(method, path, { body, headers = {}, rawBody = null, silent = false, signal, redirect, keepalive } = {}) {
   const reqHeaders = { ...headers };
   if (authToken) {
     reqHeaders['X-Yejian-Token'] = authToken;
@@ -86,13 +88,14 @@ async function request(method, path, { body, headers = {}, rawBody = null, silen
       method,
       headers: reqHeaders,
       body: fetchBody,
+      ...(keepalive ? { keepalive: true } : {}),
       credentials: 'same-origin',
       redirect,
       signal,
     });
   } catch (err) {
     if (err.name === 'AbortError') throw err;
-    const msg = '无法连接 Sumi 本地服务，请检查服务是否运行';
+    const msg = '无法连接页间本地服务，请检查服务是否运行';
     if (!silent && errorNotifier) errorNotifier(msg, 'error');
     throw new ApiError(msg, 0, 'network_error');
   }
@@ -221,6 +224,9 @@ export const api = {
   getUpdates(opts) {
     return request('GET', '/api/library/updates', opts);
   },
+  retryUpdate(workKey, opts) {
+    return request('POST', '/api/library/updates/retry', { ...opts, body: { work_key: workKey } });
+  },
   checkUpdates(opts) {
     return request('POST', '/api/library/updates/check', opts);
   },
@@ -238,6 +244,9 @@ export const api = {
     if (explicitUrl) return withTokenUrl(explicitUrl);
     if (!bookId) return '';
     return withTokenUrl(`/api/reader/cover/${enc(bookId)}`);
+  },
+  choosePosition(bookId, body) {
+    return request('POST', `/api/reader/${enc(bookId)}/position-choice`, { body, silent: true });
   },
   saveProgress(bookId, payload, opts) {
     return request('PUT', `/api/reader/${enc(bookId)}/progress`, {
@@ -285,6 +294,12 @@ export const api = {
   getSources(opts) {
     return request('GET', '/api/sources', opts);
   },
+  getReadingOptions(id, opts) {
+    return request('GET', `/api/sources/${enc(id)}/reading-options`, { silent:true, ...opts });
+  },
+  saveReadingOptions(id, body) {
+    return request('PUT', `/api/sources/${enc(id)}/reading-options`, { silent:true, body });
+  },
   getBatchPreviewSources(opts) {
     return request('GET', '/api/sources?batch_preview=1', { ...opts, silent: true, redirect: 'error' });
   },
@@ -319,8 +334,18 @@ export const api = {
   deleteSuwayomiServer(id, opts) {
     return request('DELETE', `/api/sources/suwayomi/servers/${enc(id)}`, opts);
   },
+  syncSuwayomiServer(id, opts) {
+    return request('POST', `/api/sources/suwayomi/servers/${enc(id)}/sync`, opts);
+  },
   testSuwayomiServer(id, opts) {
     return request('POST', `/api/sources/suwayomi/servers/${enc(id)}/test`, opts);
+  },
+  getSuwayomiLibrary(id, { q, after, first } = {}, opts) {
+    const args = new URLSearchParams();
+    if (q) args.set('q', q);
+    if (after != null) args.set('after', after);
+    if (first != null) args.set('first', String(first));
+    return request('GET', `/api/sources/suwayomi/servers/${enc(id)}/library?${args}`, opts);
   },
   getSuwayomiExtensions(id, opts) {
     return request('GET', `/api/sources/suwayomi/servers/${enc(id)}/extensions`, opts);
@@ -354,8 +379,9 @@ export const api = {
       ...opts, body: { query, guard }, silent: true, redirect: 'error',
     });
   },
-  globalSearch({ generation, query, source_ids = null }, opts) {
+  globalSearch({ generation, query, source_ids = null, independent = false }, opts) {
     const body = { generation, query };
+    if (independent) body.independent = true;
     if (source_ids && source_ids.length) body.source_ids = source_ids;
     return request('POST', '/api/sources/search/global', { body, ...opts });
   },
@@ -363,19 +389,28 @@ export const api = {
     return request('GET', `/api/sources/${enc(id)}/manga?key=${enc(key)}`, opts);
   },
   getSourceChapters(id, key, opts) {
-    return request('GET', `/api/sources/${enc(id)}/chapters?key=${enc(key)}`, opts);
+    const scope = opts?.fromUpdates ? '&from_updates=1' : '';
+    return request('GET', `/api/sources/${enc(id)}/chapters?key=${enc(key)}${scope}`, opts);
   },
-  getSourcePages(id, mangaKey, chapterKey, opts) {
+  async getSourcePages(id, mangaKey, chapterKey, opts) {
+    if (withEditions() && opts?.preferOffline) {
+      const { findLocalPages } = await import('./views/folio-offline.js');
+      const { getVaultBookIds } = await import('./views/library-vault.js');
+      const local = await findLocalPages(api,getVaultBookIds,id,mangaKey,chapterKey,opts.signal)
+        .catch(error=>{ if (opts.signal?.aborted) throw error; return null; });
+      if (local) return local;
+    }
     return request(
       'GET',
       `/api/sources/${enc(id)}/pages?manga_key=${enc(mangaKey)}&chapter_key=${enc(chapterKey)}`,
       opts,
     );
   },
-  proxyImageUrl(sourceId, url) {
+  proxyImageUrl(sourceId, url, { pageImage = false } = {}) {
     if (!url) return '';
-    if (/^data:|^blob:|\/api\//i.test(url)) return withTokenUrl(url);
-    return withTokenUrl(`/api/sources/proxy-image?source_id=${enc(sourceId)}&url=${enc(url)}`);
+    if (/^(?:data:|blob:|\/api\/)/i.test(url)) return withTokenUrl(url);
+    const purpose = pageImage && sourceId?.startsWith('mihon:') ? '&page_image=1' : '';
+    return withTokenUrl(`/api/sources/proxy-image?source_id=${enc(sourceId)}&url=${enc(url)}${purpose}`);
   },
   submitSourceCookies({ url, cookies, user_agent = '' }, opts) {
     return request('POST', '/api/sources/cookies', {
@@ -483,8 +518,16 @@ export const api = {
   putAppSettings(patch, opts) {
     return request('PUT', '/api/settings/app', { body: patch, silent: true, ...opts });
   },
+  privateShelf(body) {
+    return request('POST', '/api/settings/vault', {
+      body, silent: true, redirect: 'error',
+      keepalive: body.action === 'edit' && JSON.stringify(body).length < 15000,
+    });
+  },
+
   exportBackup(payload = null, opts) {
     return request('POST', '/api/backup/export', {
+      silent: true, redirect: 'error',
       ...(payload ? { body: payload } : {}),
       ...opts,
     });
@@ -492,24 +535,26 @@ export const api = {
   previewBackup(payloadOrFile, opts) {
     if (typeof Blob !== 'undefined' && payloadOrFile instanceof Blob) {
       return request('POST', '/api/backup/preview', {
+        silent: true, redirect: 'error',
         rawBody: payloadOrFile,
         headers: { 'Content-Type': 'application/octet-stream' },
         ...opts,
       });
     }
     const body = typeof payloadOrFile === 'string' ? { path: payloadOrFile } : payloadOrFile;
-    return request('POST', '/api/backup/preview', { body, ...opts });
+    return request('POST', '/api/backup/preview', { silent: true, redirect: 'error', body, ...opts });
   },
   restoreBackup(payloadOrFile, opts) {
     if (typeof Blob !== 'undefined' && payloadOrFile instanceof Blob) {
       return request('POST', '/api/backup/restore', {
+        silent: true, redirect: 'error',
         rawBody: payloadOrFile,
         headers: { 'Content-Type': 'application/octet-stream' },
         ...opts,
       });
     }
     const body = typeof payloadOrFile === 'string' ? { path: payloadOrFile } : payloadOrFile;
-    return request('POST', '/api/backup/restore', { body, ...opts });
+    return request('POST', '/api/backup/restore', { silent: true, redirect: 'error', body, ...opts });
   },
   getTrackers(opts) {
     return request('GET', '/api/trackers', { silent: true, ...opts });
@@ -569,8 +614,10 @@ export const api = {
   },
 
   // ── 10. Sumi 在线书架、章节进度与在线阅读历史 ──
-  listOnlineWorks({ inLibrary = false, history = false, q = '', category = '' } = {}, opts) {
+  async listOnlineWorks({ inLibrary = false, history = false, q = '', category = '' } = {}, opts) {
+    await afterProgress();
     const params = new URLSearchParams();
+    if (withEditions()) params.set('editions', '1');
     if (inLibrary) params.set('in_library', '1');
     if (history) params.set('history', '1');
     if (q) params.set('q', q);
@@ -578,15 +625,34 @@ export const api = {
     const qs = params.toString();
     return request('GET', `/api/online/works${qs ? `?${qs}` : ''}`, { silent: true, ...opts });
   },
-  getOnlineWorkState(sourceId, mangaKey, opts) {
+  linkEditions(body, opts) {
+    return request('POST', '/api/online/works/editions', { body, silent:true, ...opts });
+  },
+  async getOnlineWorkState(sourceId, mangaKey, opts) {
+    await afterProgress();
     const params = new URLSearchParams({ source_id: sourceId, manga_key: mangaKey });
+    if (withEditions()) params.set('editions','1');
+    if (opts?.fromUpdates) params.set('from_updates','1');
     return request('GET', `/api/online/works/state?${params.toString()}`, { silent: true, ...opts });
   },
   upsertOnlineWork(payload, opts) {
     return request('POST', '/api/online/works', { body: payload, ...opts });
   },
+  setReadingGroup(source_id, manga_key, reading_group, opts) {
+    return request('PUT', '/api/online/works/reading-group', {
+      body: {source_id, manga_key, reading_group}, silent: true, ...opts,
+    });
+  },
   saveOnlineProgress(payload, opts) {
-    return request('PUT', '/api/online/works/progress', { body: payload, silent: true, ...opts });
+    return queueProgress(async () => {
+      const ctrl = new AbortController();
+      const timer = setTimeout(()=>ctrl.abort(),4500);
+      try {
+        return await request('PUT', '/api/online/works/progress', {
+          body: payload, silent: true, signal:ctrl.signal, ...opts,
+        });
+      } finally { clearTimeout(timer); }
+    });
   },
   markOnlineChapters(payload, opts) {
     return request('PATCH', '/api/online/works/chapters', { body: payload, ...opts });
@@ -596,6 +662,7 @@ export const api = {
       source_id: sourceId,
       manga_key: mangaKey,
       keep_history: keepHistory ? '1' : '0',
+      ...(withEditions() && keepHistory ? { editions:'1' } : {}),
     });
     return request('DELETE', `/api/online/works?${params.toString()}`, opts);
   },

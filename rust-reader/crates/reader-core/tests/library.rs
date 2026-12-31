@@ -1231,3 +1231,41 @@ fn upgrading_a_version_one_library_keeps_existing_reading_times() {
         "migration must reuse the old save time, not the import time"
     );
 }
+
+#[test]
+fn portable_backup_preserves_media_without_copying_sensitive_links_or_settings() {
+    let tmp = TempDir::new().unwrap();
+    let lib = open(&tmp, "source");
+    let archive = tmp.path().join("Visible.cbz");
+    let page = sample_png([88, 32, 112]);
+    write_cbz(&archive, &[("1.png", page.as_slice())]);
+    let book = lib.import(&archive).unwrap();
+    lib.link_chapter(&book.id, &yejian_core::ChapterMetadata {
+        source_id: "catalog".into(),
+        manga_id: "m".into(),
+        manga_title: "Visible".into(),
+        chapter_id: "path?token=CANARY".into(),
+        chapter_title: "1".into(),
+        chapter_number: None,
+        volume_number: None,
+    }).unwrap();
+    lib.set_setting("legacy.settings", "CANARY").unwrap();
+    lib.set_setting("reading_mode", "vertical").unwrap();
+    let zip = tmp.path().join("portable.zip");
+    let result = lib.export_portable_backup(&zip, &Default::default(), None, |s| !s.contains("CANARY")).unwrap();
+    assert_eq!(result.books_exported, 1);
+    assert_eq!(result.skipped.len(), 1);
+    assert!(!result.is_complete());
+    let target = open(&tmp, "restored");
+    let report = target.import_backup(&zip).unwrap();
+    assert_eq!(report.settings_restored, 1);
+    assert_eq!(report.links_restored, 0);
+    assert_eq!(target.page_bytes(&book.id, 0).unwrap(), page);
+    let filtered = tmp.path().join("filtered.zip");
+    let private = std::collections::HashSet::from([book.id]);
+    let hidden = lib.export_portable_backup(&filtered, &private, None, |_| true).unwrap();
+    assert_eq!(hidden.books_exported, 0);
+    let file = std::fs::File::open(filtered).unwrap();
+    let z = zip::ZipArchive::new(file).unwrap();
+    assert_eq!(z.file_names().collect::<Vec<_>>(), vec!["manifest.json"]);
+}

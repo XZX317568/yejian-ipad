@@ -1,5 +1,7 @@
 # 页间 Android 手机端
 
+目标范围与共享 API 见 [双端规格总索引](../../../../docs/spec/00-index.md) 和 [Android 客户端规格](../../../../docs/spec/04-android-client.md)。
+
 独立应用 ID `app.yejian.reader.mobile`，与 Flutter 版及旧 Rust 版可以并装。仅面向 `arm64-v8a`，minSdk 24，compileSdk 和 targetSdk 36。入口为 `app.yejian.reader.RustActivity`，使用系统 WebView。请使用支持现代 JavaScript 模块的新版 Android System WebView。
 
 ## 本地构建

@@ -2,7 +2,7 @@
    the artwork even in landscape. Controls use the existing theme tokens. */
 :root {
   --sumi-edge: clamp(32px, 4.6vw, 72px);
-  --sumi-title: 'New York', 'Songti SC', 'STSong', 'Noto Serif CJK SC', 'Source Han Serif SC', 'SimSun', Georgia, serif;
+  --sumi-title: var(--ui-display);
   --sumi-caption: var(--ink-2);
   --sumi-gap: clamp(22px, 2.75vw, 42px);
   --sumi-cols: 5;
@@ -80,7 +80,10 @@
 #sidebar-nav .sidebar-footer { display:flex; flex-direction:row-reverse; align-items:center; justify-self:end; padding:0; margin:0; gap:4px; border:0; }
 #sidebar-nav .sidebar-footer .icon { width:21px; height:21px; }
 #sidebar-sse-status:not(.is-offline) { display:none; }
-#sidebar-sse-status.is-offline { position:absolute; top:100%; right:var(--sumi-edge); background:var(--bg); padding: 3px 8px; border-radius: 10px; }
+#sidebar-sse-status.is-offline { position: absolute; right: var(--sumi-edge); top: calc(100% - 2px); font-size: var(--ui-note); background:var(--bg); padding: 2px 8px; border-radius: 10px; }
+@media (min-width: 680px) {
+  #sidebar-nav:has(#sidebar-sse-status.is-offline) + #main-viewport { padding-top: calc(var(--safe-top) + 104px); }
+}
 #bottom-nav { display:none; }
 #bottom-nav .nav-liquid-pill { display:none; }
 #bottom-nav .bottom-nav-item.active { background:var(--fill-2); color:var(--ink); }
@@ -89,7 +92,7 @@
 .sumi-heading-row h1.page-title { margin:0; font: 750 clamp(32px,3.5vw,42px)/1.22 var(--sumi-title); letter-spacing:-.045em; text-wrap:balance; color:var(--ink); }
 .sumi-actions, .sumi-modes { display:flex; align-items:center; gap:6px; }
 /* The navigation magnifier opens the library field. Ctrl+K still opens commands. */
-.sumi-actions > button.sumi-find { display:none; }
+@media (min-width:680px) { #view-root .sumi-actions > button.sumi-find { display:none; } }
 .sumi-actions > button, .sumi-picker summary, .sumi-book-info, .sumi-filter, .sumi-input, #sumi-lookup > button { min-height:44px; }
 .sumi-actions > button:not(.sumi-done):not(.discover-add-btn):not(.updates-check-btn), .sumi-picker summary { display:grid;place-items:center; width:44px; background:var(--fill); color:var(--ink); border-radius:50%; cursor:pointer; }
 .sumi-actions .icon { width:21px; height:21px; }

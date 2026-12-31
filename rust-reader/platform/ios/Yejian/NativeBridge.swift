@@ -7,6 +7,7 @@ import WebKit
 ///
 /// Native capabilities declared in `rust-reader/web-ui/js/bridge.js`:
 /// - `getAppIcon` / `setAppIcon`
+/// - `getUiSystem` / `setUiSystem` (device-local appearance)
 /// - `pickFiles`
 /// - `shareFile`
 /// - `openWebVerify`
@@ -59,19 +60,31 @@ final class NativeBridge: NSObject, WKScriptMessageHandler, UIDocumentPickerDele
         let callbackId = body["callbackId"] as? String
 
         switch action {
-        case "getAppIcon", "setAppIcon":
+        case "getAppIcon", "setAppIcon", "getUiSystem", "setUiSystem":
             guard let callbackId else { return }
             let origin = message.frameInfo.securityOrigin
             guard message.frameInfo.isMainFrame, let server = serverInfoProvider(),
                   origin.protocol == server.entryURL.scheme, origin.host == server.entryURL.host,
                   origin.port == Int(server.port) else {
-                sendCallback(callId: callbackId, ok: false, payload: ["error": "请在页间中更换图标"])
+                sendCallback(callId: callbackId, ok: false, payload: ["error": "请在页间中设置外观"])
                 return
             }
             if action == "getAppIcon" {
                 sendIconState(callbackId)
-            } else {
+            } else if action == "setAppIcon" {
                 changeIcon(params["id"] as? String, callbackId: callbackId)
+            } else {
+                // WKWebView storage is scoped to the ephemeral server port.
+                let key = "reader.uiSystem"
+                if action == "setUiSystem" {
+                    guard let value = params["value"] as? String, ["apple", "google"].contains(value) else {
+                        sendCallback(callId: callbackId, ok: false, payload: ["error": "未知界面风格"])
+                        return
+                    }
+                    UserDefaults.standard.set(value, forKey: key)
+                }
+                let saved = UserDefaults.standard.string(forKey: key) ?? ""
+                sendCallback(callId: callbackId, ok: true, payload: ["value": saved])
             }
         case "pickFiles":
             handlePickFiles(params: params, callbackId: callbackId)

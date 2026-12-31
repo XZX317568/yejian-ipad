@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -10,12 +10,12 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::book::Book;
+use crate::chapter::{self, ChapterLink, LinkSet};
 use crate::db::{self, StoredBook};
 use crate::pages::{MAX_COVER_BYTES, thumbnail_jpeg};
 use crate::util::{
     atomic_write, now_millis, remove_path, safe_join, unique_suffix, validate_book_id, walk_files,
 };
-use crate::{ChapterLink, chapter};
 use crate::{DEFAULT_CATEGORY, Library};
 
 pub(crate) const BACKUP_FORMAT: &str = "yejian-library-backup";
@@ -56,7 +56,7 @@ pub struct BackupImportReport {
     pub skipped: Vec<BackupSkip>,
     pub failures: Vec<BackupFailure>,
     pub settings_restored: usize,
-    /// Chapter links written for restored or existing visible books.
+    /// Primary and alias identities restored or already present on verified media.
     #[serde(default)]
     pub links_restored: usize,
     /// Links that could not be restored, for example because their chapter
@@ -107,7 +107,17 @@ struct BackupManifest {
     settings: BTreeMap<String, String>,
     /// Added after the first backup format. Old backups have no links.
     #[serde(default)]
-    links: Vec<ChapterLink>,
+    links: Vec<ManifestLink>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    chapter_aliases: Vec<ManifestLink>,
+}
+
+// A malformed association should not prevent restoring unrelated media.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+enum ManifestLink {
+    Valid(ChapterLink),
+    Invalid(serde_json::Value),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,6 +157,28 @@ impl Library {
     /// Exports the visible library to one ZIP with a manifest, archive copies,
     /// covers and settings.
     pub fn export_backup(&self, path: &Path) -> Result<BackupReport> {
+        self.export_selected(path, None, None, |_| true)
+    }
+
+    /// User-facing backups share the atomic native writer, but never copy the
+    /// arbitrary settings blobs of older desktop/legacy imports.
+    pub fn export_portable_backup(
+        &self,
+        path: &Path,
+        excluded: &std::collections::HashSet<String>,
+        reading: Option<&[u8]>,
+        shareable: fn(&str) -> bool,
+    ) -> Result<BackupReport> {
+        self.export_selected(path, Some(excluded), reading, shareable)
+    }
+
+    fn export_selected(
+        &self,
+        path: &Path,
+        excluded: Option<&std::collections::HashSet<String>>,
+        reading: Option<&[u8]>,
+        shareable: fn(&str) -> bool,
+    ) -> Result<BackupReport> {
         if path.exists() {
             bail!("backup destination already exists: {}", path.display());
         }
@@ -158,7 +190,7 @@ impl Library {
                 .with_context(|| format!("create backup directory {}", parent.display()))?;
         }
 
-        let (books, settings, links) = {
+        let (books, settings, mut links, mut chapter_aliases) = {
             let connection = self.lock_db()?;
             let mut statement = connection
                 .prepare(&format!(
@@ -183,15 +215,45 @@ impl Library {
                 .context("query settings")?;
             for row in rows {
                 let (key, value) = row.context("read setting")?;
-                settings.insert(key, value);
+                if excluded.is_none()
+                    || matches!(
+                        (key.as_str(), value.as_str()),
+                        ("theme", "dark" | "light" | "system")
+                            | (
+                                "reading_mode",
+                                "vertical" | "horizontal" | "rtl" | "ltr" | "webtoon"
+                            )
+                    )
+                {
+                    settings.insert(key, value);
+                }
             }
-            let links = chapter::query_links(&connection)?;
-            (books, settings, links)
+            let links = chapter::query_links(&connection, LinkSet::Primary)?;
+            let aliases = chapter::query_links(&connection, LinkSet::Aliases)?;
+            (books, settings, links, aliases)
         };
 
         let mut plans = Vec::new();
         let mut skipped = Vec::new();
         for stored in books {
+            if excluded.is_some_and(|ids| ids.contains(&stored.book.id)) {
+                continue;
+            }
+            if ![
+                &stored.book.title,
+                &stored.book.author,
+                &stored.book.category,
+            ]
+            .iter()
+            .all(|s| shareable(s))
+            {
+                skipped.push(BackupSkip {
+                    book_id: stored.book.id.clone(),
+                    title: "未导出书籍".into(),
+                    reason: "metadata is not portable".into(),
+                });
+                continue;
+            }
             if !stored.book.archive_path.exists() {
                 skipped.push(BackupSkip {
                     book_id: stored.book.id.clone(),
@@ -244,10 +306,32 @@ impl Library {
             .iter()
             .map(|plan| plan.stored.book.id.as_str())
             .collect::<std::collections::HashSet<_>>();
-        let links = links
-            .into_iter()
-            .filter(|link| exported_ids.contains(link.book_id.as_str()))
-            .collect::<Vec<_>>();
+        let mut portable = |link: &ChapterLink| {
+            if !exported_ids.contains(link.book_id.as_str()) {
+                return false;
+            }
+            let m = &link.metadata;
+            let allowed = [
+                &m.source_id,
+                &m.manga_id,
+                &m.chapter_id,
+                &m.manga_title,
+                &m.chapter_title,
+            ]
+            .iter()
+            .all(|s| shareable(s));
+            if !allowed {
+                // Keep the media even when a chapter identity isn't portable.
+                skipped.push(BackupSkip {
+                    book_id: link.book_id.clone(),
+                    title: "章节关联".into(),
+                    reason: "chapter identity is not portable".into(),
+                });
+            }
+            allowed
+        };
+        links.retain(&mut portable);
+        chapter_aliases.retain(portable);
 
         let manifest = BackupManifest {
             format: BACKUP_FORMAT.to_string(),
@@ -258,11 +342,18 @@ impl Library {
                 .map(|plan| backup_book(plan))
                 .collect::<Vec<_>>(),
             settings,
-            links,
+            links: links.into_iter().map(ManifestLink::Valid).collect(),
+            chapter_aliases: chapter_aliases
+                .into_iter()
+                .map(ManifestLink::Valid)
+                .collect(),
         };
         let manifest_bytes =
             serde_json::to_vec_pretty(&manifest).context("serialize backup manifest")?;
 
+        if manifest_bytes.len() as u64 > MAX_MANIFEST_BYTES {
+            bail!("backup manifest is above the size limit");
+        }
         let file_name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -285,6 +376,19 @@ impl Library {
             writer
                 .write_all(&manifest_bytes)
                 .context("write backup manifest")?;
+
+            if let Some(bytes) = reading {
+                writer
+                    .start_file(
+                        "folio/reading-v1.json",
+                        SimpleFileOptions::default()
+                            .compression_method(CompressionMethod::Deflated),
+                    )
+                    .context("start reading attachment")?;
+                writer
+                    .write_all(bytes)
+                    .context("write reading attachment")?;
+            }
 
             for plan in &plans {
                 if let Some(files) = &plan.directory_files {
@@ -447,55 +551,51 @@ impl Library {
                 }
             }
 
-            let existing_links = {
-                let connection = self.lock_db()?;
-                chapter::query_links(&connection)?
-            };
-            let mut existing_by_book = HashMap::new();
-            for link in existing_links {
-                existing_by_book.insert(
-                    link.book_id,
-                    (
-                        link.metadata.source_id,
-                        link.metadata.manga_id,
-                        link.metadata.chapter_id,
-                    ),
-                );
+            // A local row alone proves nothing about the backup. Even for a
+            // skipped (newer) book, restore_book has validated the actual media.
+            let mut verified: HashSet<&str> = report
+                .imported
+                .iter()
+                .chain(&report.updated)
+                .map(String::as_str)
+                .chain(report.skipped.iter().map(|skip| skip.book_id.as_str()))
+                .collect();
+            // A repeated book id with mixed outcomes is not an unambiguous owner.
+            for failure in &report.failures {
+                verified.remove(failure.book_id.as_str());
             }
-            for link in &manifest.links {
-                if let Some((source_id, manga_id, chapter_id)) = existing_by_book.get(&link.book_id)
-                {
-                    let same_chapter = source_id.as_str() == link.metadata.source_id.trim()
-                        && manga_id.as_str() == link.metadata.manga_id.trim()
-                        && chapter_id.as_str() == link.metadata.chapter_id.trim();
-                    if !same_chapter {
-                        report.link_failures.push(BackupFailure {
-                            book_id: link.book_id.clone(),
-                            title: format!(
-                                "{} {}",
-                                link.metadata.manga_title, link.metadata.chapter_title
-                            )
-                            .trim()
-                            .to_string(),
-                            error: format!(
-                                "the book is already linked to another chapter ({source_id}/{manga_id}/{chapter_id}); kept the local link"
-                            ),
-                        });
-                        continue;
+            for (alias, entries) in [(false, &manifest.links), (true, &manifest.chapter_aliases)] {
+                let label = if alias {
+                    "章节别名"
+                } else {
+                    "章节主关联"
+                };
+                for (index, item) in entries.iter().enumerate() {
+                    let (book_id, result) = match item {
+                        ManifestLink::Valid(link) => {
+                            let result = if verified.contains(link.book_id.as_str()) {
+                                self.restore_chapter_link(link, alias)
+                            } else {
+                                Err(anyhow::anyhow!("no verified media for this chapter link"))
+                            };
+                            (link.book_id.as_str(), result)
+                        }
+                        ManifestLink::Invalid(value) => (
+                            value
+                                .get("book_id")
+                                .and_then(|id| id.as_str())
+                                .unwrap_or_default(),
+                            Err(anyhow::anyhow!("invalid chapter link")),
+                        ),
+                    };
+                    match result {
+                        Ok(()) => report.links_restored += 1,
+                        Err(error) => report.link_failures.push(BackupFailure {
+                            book_id: book_id.to_string(),
+                            title: format!("{label} #{}", index + 1),
+                            error: format!("{error:#}"),
+                        }),
                     }
-                }
-                match self.link_chapter(&link.book_id, &link.metadata) {
-                    Ok(()) => report.links_restored += 1,
-                    Err(error) => report.link_failures.push(BackupFailure {
-                        book_id: link.book_id.clone(),
-                        title: format!(
-                            "{} {}",
-                            link.metadata.manga_title, link.metadata.chapter_title
-                        )
-                        .trim()
-                        .to_string(),
-                        error: format!("{error:#}"),
-                    }),
                 }
             }
 
@@ -592,6 +692,9 @@ impl Library {
             }
 
             let (book, status) = self.import_with_status(&source_path)?;
+            if book.id != entry.id || book.page_count == 0 || book.page_count != entry.page_count {
+                bail!("restored media does not match the backup book or page count");
+            }
             let _ = self.restore_cover(archive, entry, &book);
             let local_progress_at = {
                 let connection = self.lock_db()?;

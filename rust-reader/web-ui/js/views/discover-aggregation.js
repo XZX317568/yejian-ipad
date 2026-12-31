@@ -101,7 +101,7 @@ const workTitle = (m) => String(m?.title || '').normalize('NFKC').toLowerCase()
   .replace(/[\s《》〈〉「」『』]/gu, '');
 const authors = (m) => list(m.authors ?? (m.author ? [m.author] : [])).map(compact)
   .filter((a) => a && !['未知', '佚名', '未知作者', 'unknown', 'na'].includes(a));
-const language = (s) => {
+export const sourceLanguage = (s) => {
   const code = String(s || '').trim().toLowerCase().replaceAll('_', '-');
   if (['multi', 'all', 'other', 'unknown', 'und'].includes(code)) return '';
   if (['zh-cn', 'zh-sg'].includes(code)) return 'zh-hans';
@@ -111,8 +111,8 @@ const language = (s) => {
 
 export function canTransfer(primary, candidate, detail = null) {
   if (!candidate?.manga?.key || candidate.source_id === primary.source_id) return false;
-  const a = language(primary.lang);
-  const b = language(candidate.lang);
+  const a = sourceLanguage(primary.lang);
+  const b = sourceLanguage(candidate.lang);
   if (a && b && a !== b) return false;
   const books = [primary.manga, candidate.manga];
   if (detail) books.push(detail);

@@ -1,5 +1,7 @@
 # iOS 外壳
 
+> **旧操作记录**：本文件前半段讲的是 winit/eframe 壳，已与当前源码不符。当前 UIKit/WKWebView 壳、Rust C ABI 和模拟器门禁见 [iPad 客户端规格](../../../docs/spec/05-ipad-client.md) 与 [构建/验收规格](../../../docs/spec/09-build-test-and-acceptance.md)。下方历史内容只用于追溯。
+
 `Yejian.xcodeproj` 是一个最小的 iOS 应用工程：Swift 入口调用 Rust 导出的 `yejian_start_app()`，winit 自己调用 `UIApplicationMain`，eframe/wgpu 使用 Metal 绘制。Bundle id 为 `app.yejian.reader.rust`。
 
 ## 只有 Windows，怎样装到 iPad？

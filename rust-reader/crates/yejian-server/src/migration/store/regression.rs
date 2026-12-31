@@ -349,3 +349,78 @@ fn legacy_device_record_without_first_page_field_still_guards_binding() -> Resul
     assert_eq!(serde_json::from_value::<Chapter>(work["chapters"][0].clone())?, local);
     Ok(())
 }
+
+
+#[test]
+fn aidoku_opaque_keys_split_volumes_and_fill_metadata_in_both_orders() -> Result<()> {
+    let entry = |key:&str, read:bool, page:usize| Entry {
+        chapters:vec![Chapter { key:key.into(), read, volume:Some(3.), number:Some(12.75),
+            title:key.into(), page,total:12,visited:true,updated_ms:if read {100} else {200},
+            ..Default::default() }],
+        ..book("dial","Q")
+    };
+    let a=entry("read?mid=11&cid=22",true,11);
+    let b=entry("read?cid=22&mid=11",false,2);
+    let mut history=a.clone();
+    history.chapters[0].number=None;
+    history.chapters[0].volume=None;
+    let mut slash=b.clone();
+    slash.key="dial/".into();
+    for rows in [[&a,&b,&history],[&history,&b,&a],[&b,&a,&history]] {
+        let root=tempdir()?;
+        let dir=root.path();
+        for row in rows {
+            merge(dir,&[("Aidoku",std::slice::from_ref(row))])?;
+        }
+        let w=list(dir)?["works"][0].clone();
+        assert_eq!(w["chapter_count"],2);
+        assert_eq!(w["read_count"],1);
+        assert_eq!(w["progress"]["page"],2);
+        assert_eq!(w["progress"]["read"],false);
+        assert_eq!(w["progress"]["key"],b.chapters[0].key);
+        let id=w["id"].as_str().unwrap();
+        let details=get(dir,id)?;
+        let chapters=details["work"]["chapters"].as_array().unwrap();
+        assert!(chapters.iter().all(|c|c["volume"]==3.0 && c["number"]==12.75));
+        let both=[a.clone(),b.clone()];
+        assert_eq!(merge(dir,&[("Aidoku",&both)])?["unchanged"],2);
+        assert_eq!(merge(dir,&[("Aidoku",std::slice::from_ref(&slash))])?["total"],2);
+        let mut position = b.chapters[0].clone();
+        position.page=5;
+        progress(dir,id,&position,"aidoku:42","dial",false)?;
+        assert_eq!(get(dir,id)?["work"]["chapter_count"],2);
+        assert_eq!(get(dir,id)?["work"]["progress"]["key"],position.key);
+        assert_eq!(get(dir,id)?["work"]["progress"]["read"],false);
+    }
+    Ok(())
+}
+
+
+#[test]
+fn replay_unscoped_aidoku_does_not_double_the_shelf() -> Result<()> {
+    let root = tempdir()?;
+    let dir = root.path();
+    let items = [Entry {
+        chapters: vec![Chapter { key:"alpha".into(), read:true, ..chapter(1,11,100) },
+                       Chapter { key:"beta".into(), read:false, ..chapter(1,2,200) }],
+        ..book("dial","Q")
+    }];
+    let batch = [("Aidoku",&items[..])];
+    merge(dir,&batch)?;
+    let shelf=list(dir)?;
+    let id=shelf["works"][0]["id"].as_str().unwrap();
+    let before=get(dir,id)?;
+    {
+        let db=open(dir)?;
+        let raw:String=db.query_row("SELECT chapters FROM details WHERE id=?1",[id],|r|r.get(0))?;
+        let mut rows:Value=serde_json::from_str(&raw)?;
+        for row in rows.as_array_mut().unwrap() {row.as_object_mut().unwrap().remove("aidoku");}
+        db.execute("UPDATE details SET chapters=?1 WHERE id=?2",params![rows.to_string(),id])?;
+    }
+    forecast(dir,&batch)?;
+    assert_eq!(get(dir,id)?,before);
+    merge(dir,&batch)?;
+    assert_eq!(get(dir,id)?,before);
+    assert_eq!(merge(dir,&batch)?["unchanged"],1);
+    Ok(())
+}

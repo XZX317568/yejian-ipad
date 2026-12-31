@@ -4,9 +4,11 @@ mod batch_preview;
 pub mod downloads;
 pub mod library;
 pub mod online_works;
+pub(crate) mod reading_group;
 mod origin_cover;
 mod origin_preferences;
 pub mod reader;
+mod server_shelf;
 pub mod sources;
 pub mod system;
 pub mod transfer;
@@ -127,6 +129,9 @@ async fn dispatch_api(
             transfer::handle_transfer_info(state, req).await
         }
         ["api", "system", "incognito"] => system::handle_incognito(state, &method, req).await,
+        ["api", "settings", "vault"] if method == Method::POST => {
+            crate::vault::handle(state, req).await
+        }
         ["api", "settings", "app"] => system::handle_app_settings(state, &method, req).await,
         ["api", "backup", "export"] if method == Method::POST => {
             system::handle_backup_export(state, req).await
@@ -153,6 +158,9 @@ async fn dispatch_api(
         }
         ["api", "library", "updates"] if method == Method::GET => {
             library::handle_updates(state, &method).await
+        }
+        ["api", "library", "updates", "retry"] if method == Method::POST => {
+            library::retry_update(state, req).await
         }
         ["api", "library", "updates", "check"] if method == Method::POST => {
             library::handle_updates(state, &Method::POST).await
@@ -183,8 +191,14 @@ async fn dispatch_api(
         ["api", "online", "works"] if method == Method::DELETE => {
             online_works::handle_delete_online_work(state, query).await
         }
+        ["api", "online", "works", "editions"] if method == Method::POST => {
+            online_works::handle_link_editions(state, req).await
+        }
         ["api", "online", "works", "state"] if method == Method::GET => {
             online_works::handle_get_online_work_state(state, query).await
+        }
+        ["api", "online", "works", "reading-group"] if method == Method::PUT => {
+            reading_group::put(state, req).await
         }
         ["api", "online", "works", "progress"]
             if method == Method::PUT || method == Method::POST =>
@@ -221,6 +235,9 @@ async fn dispatch_api(
         }
         ["api", "reader", book_id, "comicinfo"] if method == Method::GET => {
             reader::handle_reader_comicinfo(state, book_id).await
+        }
+        ["api", "reader", book_id, "position-choice"] if method == Method::POST => {
+            crate::continuity::handle(state, book_id, req).await
         }
         ["api", "reader", book_id, "progress"]
             if method == Method::PUT || method == Method::POST =>
@@ -286,6 +303,9 @@ async fn dispatch_api(
         }
         ["api", "sources", "suwayomi", "servers", id, "sync"] if method == Method::POST => {
             sources::handle_sync_suwayomi_server(state, id).await
+        }
+        ["api", "sources", "suwayomi", "servers", id, "library"] if method == Method::GET => {
+            server_shelf::handle(state, id, query).await
         }
         ["api", "sources", "suwayomi", "servers", id, "extensions"] if method == Method::GET => {
             sources::handle_list_suwayomi_extensions(state, id).await
@@ -369,6 +389,12 @@ async fn dispatch_api(
         }
         ["api", "sources", id, "listings"] if method == Method::GET => {
             sources::handle_get_listings(state, id).await
+        }
+        ["api", "sources", id, "reading-options"] if method == Method::GET => {
+            sources::handle_reading_options(state, id, None).await
+        }
+        ["api", "sources", id, "reading-options"] if method == Method::PUT => {
+            sources::handle_reading_options(state, id, Some(req)).await
         }
         ["api", "sources", id, "filters"] if method == Method::GET => {
             sources::handle_get_filters(state, id).await

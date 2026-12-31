@@ -14,6 +14,7 @@ const { store } = await import('../js/state.js');
 const {
   makeOnlineWorkKey,
   pickFirstChapterIndex,
+  latestChapter,
   normalizeChaptersForReading,
   resolveOnlineResumeTarget,
   onlineWorkToShelfBook,
@@ -183,4 +184,19 @@ test('syncOnlineWorkInStore 与 removeOnlineWorkFromStore 实时更新书架和�
   const book = onlineWorkToShelfBook(store.onlineHistory[0]);
   assert.equal(book.is_online, true);
   assert.equal(book.id, `online::${wk}`);
+});
+
+test('收藏、续读与追更按卷、话、小数与日期判断，不把空话号当作零', () => {
+  const chapters = [{key:'a', volume_number:1, chapter_number:9},
+    {key:'b', volume_number:2, chapter_number:1}, {key:'c', volume_number:2, chapter_number:1.5}];
+  for (const rows of [chapters, [...chapters].reverse()]) {
+    assert.equal(latestChapter(rows).key,'c');
+    assert.deepEqual(normalizeChaptersForReading(rows).chapters.map(c=>c.key), ['a','b','c']);
+    assert.equal(resolveOnlineResumeTarget(rows,{last_chapter_key:'a'},{a:{completed:true}}).chapter.key,'b');
+  }
+  const rows = [{key:'full',chapter_number:100,date_uploaded:10}, {key:'extra',chapter_number:null,date_uploaded:20}];
+  assert.equal(latestChapter(rows).key,'extra');
+  assert.equal(pickFirstChapterIndex(rows),0);
+  assert.equal(latestChapter([{key:'first'},{key:'second'}]).key,'first');
+  assert.equal(latestChapter([]),null);
 });

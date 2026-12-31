@@ -20,7 +20,9 @@ pub struct AppState {
     pub ui_dir: PathBuf,
     pub lan_mode: bool,
     pub auth: AuthManager,
+    pub continuity: crate::continuity::Continuity,
     pub library: Arc<Library>,
+    pub(crate) media: crate::offline::MediaIndex,
     pub extra_db: Arc<ExtraDb>,
     pub sources: UnifiedSourceHub,
     pub translator: TranslatorService,
@@ -44,6 +46,7 @@ impl AppState {
         std::fs::create_dir_all(&data_dir)
             .with_context(|| format!("create data dir {}", data_dir.display()))?;
 
+        let existing_library = data_dir.join("library.sqlite3").try_exists()?;
         let library = Arc::new(
             Library::open(&data_dir)
                 .with_context(|| format!("open yejian-core library at {}", data_dir.display()))?,
@@ -58,6 +61,8 @@ impl AppState {
             ExtraDb::open(&data_dir)
                 .with_context(|| format!("open v6 extra db at {}", data_dir.display()))?,
         );
+        crate::vault::initialize(&extra_db, existing_library)?;
+        crate::offline::backfill(&library, &extra_db)?;
         let sources = UnifiedSourceHub::open(&data_dir)
             .with_context(|| format!("open UnifiedSourceHub at {}", data_dir.display()))?;
         let translator = TranslatorService::open(&data_dir)
@@ -78,6 +83,8 @@ impl AppState {
             ui_dir,
             lan_mode,
             auth,
+            continuity: crate::continuity::Continuity::default(),
+            media: crate::offline::MediaIndex::default(),
             library,
             extra_db,
             sources,

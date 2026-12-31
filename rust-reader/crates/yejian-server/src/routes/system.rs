@@ -273,6 +273,10 @@ pub async fn handle_app_settings(
 #[derive(Debug, Default, Deserialize)]
 struct BackupExportRequest {
     path: Option<String>,
+    #[serde(default)]
+    include_reading: bool,
+    #[serde(default)]
+    excluded_book_ids: Vec<String>,
 }
 
 /// `POST /api/backup/export`
@@ -302,10 +306,13 @@ pub async fn handle_backup_export(
 
     let lib = Arc::clone(&state.library);
     let out_path = target_path.clone();
-    let res = tokio::task::spawn_blocking(move || lib.export_backup(&out_path)).await;
+    let extra = Arc::clone(&state.extra_db);
+    let res = tokio::task::spawn_blocking(move || {
+        crate::portable::export(&lib, &extra, &out_path, body.include_reading, body.excluded_book_ids)
+    }).await;
 
     match res {
-        Ok(Ok(report)) => {
+        Ok(Ok((report, reading))) => {
             let size_bytes = std::fs::metadata(&report.path).map(|m| m.len()).unwrap_or(0);
             let file_name = report
                 .path
@@ -318,7 +325,8 @@ pub async fn handle_backup_export(
                 "size_bytes": size_bytes,
                 "books_exported": report.books_exported,
                 "skipped": report.skipped,
-                "is_complete": report.is_complete(),
+                "is_complete": report.is_complete() && reading.as_ref().is_none_or(|r| r.skipped == 0),
+                "reading": reading,
             }))
         }
         Ok(Err(err)) => error_response(
@@ -352,7 +360,13 @@ pub async fn handle_backup_preview(
     };
 
     let inspect_path = backup_path.clone();
-    let res = tokio::task::spawn_blocking(move || inspect_backup_file(&inspect_path)).await;
+    let extra = Arc::clone(&state.extra_db);
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let reading = crate::portable::load(&inspect_path)?;
+        let mut preview = inspect_backup_file(&inspect_path)?;
+        preview["reading"] = serde_json::to_value(reading.map(|r| r.merge(&extra, false)).transpose()?)?;
+        Ok(preview)
+    }).await;
 
     let response = match res {
         Ok(Ok(mut val)) => {
@@ -405,14 +419,29 @@ pub async fn handle_backup_restore(
 
     let lib = Arc::clone(&state.library);
     let restore_path = backup_path.clone();
-    let res = tokio::task::spawn_blocking(move || lib.restore(&restore_path)).await;
+    let extra = Arc::clone(&state.extra_db);
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        // Validate the entire extension before the first core write. The native
+        // importer has its own partial-success report, independent of this tx.
+        let reading = crate::portable::load(&restore_path)?;
+        let summary = lib.restore(&restore_path)?;
+        let mut response = serde_json::to_value(&summary)?;
+        match reading.map(|r| r.merge(&extra, true)).transpose() {
+            Ok(counts) => response["reading"] = serde_json::to_value(counts)?,
+            Err(_) => {
+                response["reading"] = serde_json::Value::Null;
+                response["reading_error"] = serde_json::json!("阅读记录事务未写入，请检查存储空间后重试。");
+            }
+        }
+        Ok((summary, response))
+    }).await;
 
     if let Some(tmp) = temp_file {
         let _ = std::fs::remove_file(tmp);
     }
 
     match res {
-        Ok(Ok(summary)) => {
+        Ok(Ok((summary, response))) => {
             state.sse.emit(
                 "library_changed",
                 serde_json::json!({
@@ -421,7 +450,7 @@ pub async fn handle_backup_restore(
                     "updated": summary.updated_count(),
                 }),
             );
-            ok_json(&summary)
+            ok_json(&response)
         }
         Ok(Err(err)) => error_response(
             StatusCode::BAD_REQUEST,
@@ -590,14 +619,15 @@ fn inspect_backup_file(path: &Path) -> anyhow::Result<serde_json::Value> {
     if n >= 2 && magic[0] == b'P' && magic[1] == b'K' {
         let file = File::open(path)?;
         let mut archive = ZipArchive::new(file)?;
-        if let Ok(mut entry) = archive.by_name("manifest.json") {
-            let mut raw = Vec::new();
-            entry.read_to_end(&mut raw)?;
+        if archive.index_for_name("manifest.json").is_some() {
+            let raw = crate::portable::read_limited(archive.by_name("manifest.json")?, 64 * 1024 * 1024)?;
             let manifest: serde_json::Value = serde_json::from_slice(&raw)?;
+            anyhow::ensure!(manifest["format"] == "yejian-library-backup" && manifest["version"] == 1
+                && manifest["books"].is_array(), "不支持的书库备份格式或版本");
             let books = manifest
                 .get("books")
                 .and_then(|v| v.as_array())
-                .cloned()
+                .map(Vec::as_slice)
                 .unwrap_or_default();
             let sample_book_details: Vec<serde_json::Value> = books
                 .iter()
@@ -634,11 +664,8 @@ fn inspect_backup_file(path: &Path) -> anyhow::Result<serde_json::Value> {
                 .and_then(|v| v.as_object())
                 .map(|o| o.len())
                 .unwrap_or(0);
-            let links_count = manifest
-                .get("links")
-                .and_then(|v| v.as_array())
-                .map(|a| a.len())
-                .unwrap_or(0);
+            let links_count: usize = ["links", "chapter_aliases"].iter()
+                .filter_map(|name| manifest.get(*name)?.as_array().map(Vec::len)).sum();
             return Ok(serde_json::json!({
                 "valid": true,
                 "source": "native",
@@ -673,7 +700,7 @@ fn inspect_backup_file(path: &Path) -> anyhow::Result<serde_json::Value> {
         anyhow::bail!("unsupported ZIP backup: missing manifest.json");
     }
 
-    let raw = std::fs::read(path)?;
+    let raw = crate::portable::read_limited(File::open(path)?, 64 * 1024 * 1024)?;
     let parsed: serde_json::Value = serde_json::from_slice(&raw)?;
     let manga_arr = parsed.get("manga").and_then(|v| v.as_array());
     let manga_count = manga_arr.map(|a| a.len()).unwrap_or(0);

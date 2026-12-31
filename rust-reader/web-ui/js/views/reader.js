@@ -8,19 +8,31 @@
    ========================================================================== */
 
 import { api, withTokenUrl } from '../api.js';
+import { pageIssue, pageIssuePanel } from './reader-image-issue.js';
+import { canSeekEdition } from './reader-rescue.js';
+import { showSourceSheet } from './reader-source-sheet.js';
+import { canPack } from './reader-pack.js';
+import { openPackSheet } from './reader-pack-sheet.js';
 import { migrationChapter } from './migration-core.js';
 import { stageMigrationProgress, waitForMigration } from './migration-progress.js';
 import { openMigrationLibrary, switchMigrationSource } from './migration.js';
 import {
-  findReplacement, loadOnlinePages, mapReaderPage, readerCandidates, recoveryChain,
+  chapterPosition, findReplacement, loadOnlinePages, mapReaderPage, readerCandidates, recoveryChain,
+  switchLinks, switchSnapshot, validateResumePages,
 } from './reader-failover.js';
+import { confirmReplacement, previewPage } from './reader-source-preview.js';
+import { visualAnchor, locateAnchor } from './reader-visual-anchor.js';
+import { decodePage, pageUrl } from './reader-page-match.js';
 import { bridge } from '../bridge.js';
 import { sse } from '../sse.js';
 import { iconHtml } from '../icons.js';
 import { milkFrogMark, milkFrogHeadMark, updateFrogScrubberHead } from '../mugi.js';
 import { linkedChapters, openReaderNavigation } from './reader-navigation.js';
 import { syncOnlineWorkInStore } from './online-shelf.js';
-import { isBookInVault } from './library-vault.js';
+import { isBookInVault, getVaultBookIds } from './library-vault.js';
+import { findLocalPages } from './folio-offline.js';
+import { downloadTitle, downloadVisible, localPageBinding, readDownload, watchDownload } from './reader-offline.js';
+import { nextTarget, createChapterPrefetch } from './reader-prefetch.js';
 import {
   store,
   updateAppSettings,
@@ -147,10 +159,10 @@ function syncRangeFill(el, { isRtl = false } = {}) {
 // Only override the built-in direction. A person's saved Sumi choices win at every scope.
 function migratedPrefs(session, resolved) {
   const effective = resolved.effective || resolved;
-  const direction = session.migrationViewer;
-  if (!session.migrationId || !['rtl', 'ltr', 'vertical'].includes(direction)) return effective;
+  const direction = session.migrationId ? session.migrationViewer : session.viewerHint;
+  if (!['rtl', 'ltr', 'vertical', 'webtoon'].includes(direction)) return effective;
   const layer = resolved.explanations?.reading_mode?.source_layer;
-  if (layer && layer !== 'preset') return effective;
+  if ((!layer && !session.migrationId) || (layer && layer !== 'preset')) return effective;
   if (['user_default', 'source_override', 'book_override'].some(key => {
     const data = resolved.layers?.[key];
     return data?.preset || data?.reading_mode || data?.direction;
@@ -350,6 +362,40 @@ function setChapterLoadingPill(root, text) {
   root.appendChild(pill);
 }
 
+// 下载清单和截断目录不是追更快照。每次打开时核对一次，避免翻页重复遍历长目录。
+function progressCatalog(opts, chapters) {
+  if (!opts.online || opts.migrationId || !chapters.length || chapters.some(ch => ch?.localBookId)) return [];
+  const keys = Array.isArray(opts.knownChapterKeys) ? opts.knownChapterKeys : chapters.map(ch => ch?.key);
+  const unique = new Set(keys);
+  if (keys.length !== chapters.length || keys.length !== unique.size || !unique.has(opts.chapterKey)
+      || chapters.some(ch => !ch?.key || !unique.has(ch.key))) return [];
+  for (const list of [store.onlineWorks, store.onlineHistory]) {
+    const saved = list?.find(w => w.source_id === opts.sourceId && w.manga_key === opts.mangaKey);
+    if (saved?.total_chapters > keys.length || (saved?.latest_chapter_key && !unique.has(saved.latest_chapter_key))) return [];
+  }
+  return keys;
+}
+
+function canDisplayDownload(session) {
+  if (!session.download && !session.offlineOnly) return true;
+  if (session.destroyed || activeSession !== session) return false;
+  if (downloadVisible(getVaultBookIds, session)) return true;
+  revokeDownload(session);
+  return false;
+}
+
+function readerImageUrl(session, page) {
+  if (!session.offlineOnly) return pageUrl(api, session.sourceId, page);
+  return api.readerPageUrl(session.chapters[session.chapterIndex].localBookId, page.index);
+}
+
+function revokeDownload(session) {
+  if (session.destroyed || activeSession !== session) return;
+  session.checkingDownload = true;
+  closeReader({ silent: true });
+  showToast('这份下载已不可用，已保留上次阅读位置。', 'info');
+}
+
 export async function openReader(opts = {}, actions = {}) {
   const root = document.getElementById('reader-root');
   if (!root) return;
@@ -368,10 +414,10 @@ export async function openReader(opts = {}, actions = {}) {
     closeReader({ silent: true });
   }
 
-  const keepHudVisible = seamless ? Boolean(prevSession.hudVisible) : true;
+  // Only preserve an open tool bar across an in-place chapter change.
+  const keepHudVisible = seamless && Boolean(prevSession.hudVisible);
   if (!seamless) {
     root.hidden = false;
-    root.classList.add('hud-visible');
     root.innerHTML = `
       <div class="empty-state" style="margin:auto;">
         <div class="sumi-frog-loader">${typeof milkFrogMark === 'function' ? milkFrogMark('reading') : '<div class="spinner" style="width:28px;height:28px;"></div>'}</div>
@@ -379,16 +425,22 @@ export async function openReader(opts = {}, actions = {}) {
       </div>
     `;
   } else if (!opts.onlinePages) {
-    setChapterLoadingPill(root, `正在切换到 ${opts.chapterTitle || '下一话'}…`);
+    const sameChapter = opts.offlineOnly && opts.sourceId === prevSession.sourceId
+      && opts.mangaKey === prevSession.mangaKey && opts.chapterKey === prevSession.chapterKey;
+    setChapterLoadingPill(root, sameChapter ? '正在核对本话下载…' : `正在切换到 ${opts.chapterTitle || '下一话'}…`);
   }
 
   bridge.setKeepAwake(true);
   bridge.setStatusBarHidden(!keepHudVisible);
   bridge.setReaderActive?.(true);
 
+  const offlineOnly = opts.offlineOnly === true;
+  const chapters = Array.isArray(opts.chapters) ? opts.chapters : [];
   const session = {
-    online: Boolean(opts.online),
-    migrationId: opts.online ? opts.migrationId : null,
+    online: offlineOnly || Boolean(opts.online),
+    offlineOnly,
+    privateReading: Boolean(store.incognito || opts.privateReading),
+    migrationId: opts.online && !offlineOnly ? opts.migrationId : null,
     migrationChapter: opts.migrationChapter,
     migrationBinding: opts.migrationBinding || null,
     migrationSavedPosition: opts.migrationSavedPosition || null,
@@ -397,22 +449,28 @@ export async function openReader(opts = {}, actions = {}) {
     bookId: opts.bookId || '',
     sourceId: opts.sourceId || '',
     mangaKey: opts.mangaKey || '',
+    stableSourceId: opts.stableSourceId || opts.sourceId || '',
+    stableMangaKey: opts.stableMangaKey || opts.mangaKey || '',
+    sourceName: opts.sourceName || opts.sourceId,
+    sourceManga: opts.sourceManga,
+    undoSwitch: opts.undoSwitch,
     chapterKey: opts.chapterKey || '',
     workId: opts.workId || opts.mangaKey || opts.bookId || 'default',
     title: opts.title || '阅读器',
     author: opts.author || '',
     coverUrl: opts.coverUrl || '',
     chapterTitle: opts.chapterTitle || '',
-    chapters: Array.isArray(opts.chapters) ? opts.chapters : [],
-    knownChapterKeys: Array.isArray(opts.knownChapterKeys)
-      ? opts.knownChapterKeys
-      : (Array.isArray(opts.chapters) ? opts.chapters.map((c) => c?.key).filter(Boolean) : []),
+    chapters: offlineOnly ? chapters.map(ch => ({ ...ch, title: downloadTitle(ch) })) : chapters,
+    knownChapterKeys: offlineOnly ? [] : progressCatalog(opts, chapters),
     chapterIndex: Number.isInteger(opts.chapterIndex) ? opts.chapterIndex : -1,
     chapterNumber: opts.chapterNumber ?? null,
     chapterVolume: opts.chapterVolume ?? null,
-    backupCandidates: opts.online && !opts.migrationId ? readerCandidates(opts.backupCandidates, opts.sourceId, opts.mangaKey) : [],
+    backupCandidates: opts.online && !offlineOnly && !opts.migrationId ? readerCandidates(opts.backupCandidates, opts.sourceId, opts.mangaKey) : [],
     recovery: opts.recovery,
-    resumeAnchor: opts.resumeAnchor,
+    resumeAnchor: opts.resumeAnchor || (opts.expectedPageCount > 0 ? {
+      page: Number(opts.startPage) || 0, count: opts.expectedPageCount, fraction: Number(opts.pageFraction) || 0,
+    } : null),
+    restoreVisualAnchor: opts.visualAnchor,
     navigation: null,
     viewerHint: opts.viewerHint || '',
     actions,
@@ -486,6 +544,10 @@ export async function openReader(opts = {}, actions = {}) {
     activeSession = session;
   }
   if (session.online) {
+    // 目录可能已按阅读顺序反转；以真实章节键重新定位，不沿用旧下标。
+    if (session.chapterKey && !session.migrationId) {
+      session.chapterIndex = session.chapters.findIndex(ch => (ch?.key || ch?.id) === session.chapterKey);
+    }
     session.recovery ??= recoveryChain(session);
     if (!seamless) {
       const back = document.createElement('button');
@@ -496,14 +558,40 @@ export async function openReader(opts = {}, actions = {}) {
     }
   }
 
+  const owner = seamless ? prevSession : session;
+  const cancelled = () => {
+    if (owner.destroyed || activeSession !== owner) return true;
+    if (!opts.canInstall || opts.canInstall()) return false;
+    if (offlineOnly && !seamless) closeReader({ silent: true });
+    return true;
+  };
+  function watchPendingDownload() {
+    // 首开画面确认也可能停留在弹层中，此时还没有已安装画布的书库监听。
+    const stop = sse.on('library_changed', event => {
+      if (event?.action === 'online_progress' || session.pages.length) return;
+      const chapter = session.download || (session.offlineOnly && session.chapters[session.chapterIndex]);
+      if (chapter && (!event?.book_id || event.book_id === chapter.localBookId)) revokeDownload(session);
+    });
+    session.cleanups.push(stop);
+  }
+  if (offlineOnly && !seamless) watchPendingDownload();
+  if (offlineOnly && seamless) {
+    owner.navigation?.signal.addEventListener('abort', () => setChapterLoadingPill(root, ''), { once: true });
+  }
   try {
+    // Also runs when retrying a rejected preview: do not contact a source
+    // that has been disabled while the reader was open.
+    if (opts.verifyServer && !offlineOnly) {
+      await opts.verifyServer();
+      if (cancelled()) return;
+    }
     // 并行拉取页面列表、四级预设与本地 ComicInfo.xml 元数据（非阻塞）
     // 只有关联作品才需要拉取本地章节表，普通归档直接使用 ComicInfo 卷内目录。
     const local = store.books.find(book => book.id === session.bookId);
     const loadChapters = !session.online && !session.chapters.length && session.bookId
       && (!local || local.chapter_link || session.sourceId);
-    const [pagesRes, prefsRes, comicInfoRes, bmRes, localChapters] = await Promise.all([
-      session.online
+    const [initialPages, prefsRes, comicInfoRes, bmRes, localChapters] = await Promise.all([
+      offlineOnly ? null : session.online
         ? opts.onlinePages ?? loadOnlinePages(api, session.sourceId, session.mangaKey, session.chapterKey)
         : api.getReaderPages(session.bookId),
       api.getReaderPrefs({ bookId: session.bookId, sourceId: session.sourceId }, { silent: true }).catch(() => null),
@@ -516,6 +604,95 @@ export async function openReader(opts = {}, actions = {}) {
       loadChapters ? linkedChapters(session.bookId).catch(() => []) : null,
     ]);
 
+    let pagesRes = initialPages;
+    if (session.offlineOnly) {
+      if (cancelled()) return;
+      const chapter = session.chapters[session.chapterIndex];
+      if (!chapter || chapter.key !== session.chapterKey || (opts.localBookId != null && opts.localBookId !== chapter.localBookId)) throw new Error();
+      session.chapterTitle = opts.chapterTitle || chapter.title;
+      session.chapterNumber = chapter.chapter_number ?? session.chapterNumber;
+      session.chapterVolume = chapter.volume_number ?? session.chapterVolume;
+      session.download = chapter;
+    } else if (session.online && !session.migrationId) {
+      session.download = localPageBinding(session, pagesRes);
+      if (session.download && !seamless && !cancelled()) watchPendingDownload();
+    }
+    if (session.download) {
+      if (cancelled()) return;
+      const request = owner.navigation ??= new AbortController();
+      pagesRes = await readDownload(api, getVaultBookIds, session, session.download, request.signal);
+      if (request.signal.aborted || cancelled()) return;
+    }
+    if (session.online && !session.migrationId) {
+      if (opts.verifyServer) {
+        await opts.verifyServer();
+        if (cancelled()) return;
+      }
+      validateResumePages(pagesRes, session.currentPage, opts.expectedPageCount);
+      const countChanged = opts.expectedPageCount > 0 && pagesRes.length > opts.expectedPageCount;
+      if (countChanged || opts.visualAnchor) {
+        if (cancelled()) return;
+        const request = owner.navigation ??= new AbortController();
+        const { signal } = request;
+        const stale = () => signal.aborted || cancelled();
+        const urls = pagesRes.map(p => readerImageUrl(session, p));
+        const match = countChanged ? null : await locateAnchor(opts.visualAnchor, urls, session.currentPage, signal);
+        if (stale()) return;
+        if (match?.confident) {
+          session.currentPage = match.page;
+        } else {
+          if (seamless) setChapterLoadingPill(root, '');
+          const chosen = await previewPage({
+            openModal, urls, page: session.currentPage, source: session.sourceName,
+            countChanged, restoring: true, serverResume: opts.serverResume, signal,
+          });
+          if (stale()) return;
+          if (chosen == null) {
+            if (!seamless) await closeReader({ silent: true });
+            return;
+          }
+          if (opts.verifyServer) {
+            await opts.verifyServer(signal);
+            if (stale()) return;
+          }
+          session.currentPage = chosen;
+          session.pageFraction = 0;
+        }
+        if (!seamless && !session.download) session.navigation = null;
+      }
+      if (session.download) {
+        const signal = owner.navigation?.signal;
+        if (!signal || signal.aborted) return;
+        // 切章或重载不能让断图抢走现有画布。预览可能停留很久，安装前再次核对。
+        if (cancelled()) return;
+        if (!downloadVisible(getVaultBookIds, session)) throw new Error();
+        if (seamless && session.offlineOnly) {
+          await decodePage(readerImageUrl(session, pagesRes[session.currentPage]), signal);
+          if (signal.aborted || cancelled()) return;
+        }
+        if (seamless || opts.visualAnchor || countChanged) {
+          await readDownload(api, getVaultBookIds, session, session.download, signal);
+        }
+        if (signal.aborted || cancelled()) return;
+        if (!seamless) session.navigation = null;
+      }
+      // A confirmation sheet may have stayed open while another window
+      // changed the translation or position. No canvas or progress yet.
+      if (opts.verifyUpdate && !seamless) {
+        if (cancelled()) return;
+        const request = session.navigation = new AbortController();
+        try {
+          await opts.verifyUpdate(request.signal);
+        } catch {
+          if (request.signal.aborted || cancelled()) return;
+          await closeReader({ silent: true });
+          showToast('未能确认当前译组和进度，请从追更重新打开。', 'info');
+          return;
+        }
+        if (request.signal.aborted || cancelled()) return;
+        session.navigation = null;
+      }
+    }
     if (localChapters?.length) {
       const idx = localChapters.findIndex(ch => ch.book_id === session.bookId);
       if (idx >= 0) {
@@ -550,29 +727,34 @@ export async function openReader(opts = {}, actions = {}) {
     if (session.destroyed) return;
     if (seamless) {
       // 如果旧会话已关闭或被别的打开操作替代，放弃本次无缝切章
-      if (activeSession !== prevSession || prevSession.destroyed) {
+      if (activeSession !== prevSession || prevSession.destroyed || (opts.canInstall && !opts.canInstall())) {
         setChapterLoadingPill(root, '');
         return;
       }
       setChapterLoadingPill(root, '');
+      // 只在安装已确认的新画布前提交旧画布，避免撤销或快速换源吞掉防抖中的进度。
+      if (prevSession.online && !prevSession.migrationId && prevSession.saveTimer) persistProgressNow(prevSession);
+      if (session.online && session.currentPage === 0 && prevSession.nextChapter) {
+        session.firstImage = prevSession.nextChapter.takeImage(session.sourceId, session.mangaKey,
+          session.chapterKey, readerImageUrl(session, pagesRes[0]));
+      }
       disposeSessionRuntime(prevSession);
       activeSession = session;
     }
 
     if (session.online) {
+      if (session.backupCandidates.length || canSeekEdition(session, store.incognito)) session.switchPages = pagesRes;
+      if (opts.expectedPageCount || opts.visualAnchor) session.resumeAnchor = null;
       session.pages = pagesRes.map((entry, idx) => {
         const p = entry || {};
-        const data = p.base64_data?.trim?.();
-        const directUrl = data
-          ? (data.startsWith('data:') ? data : `data:image/jpeg;base64,${data}`)
-          : api.proxyImageUrl(session.sourceId, p.url?.trim?.());
+        const directUrl = readerImageUrl(session, p);
         return {
           index: Number.isInteger(p.index) ? p.index : idx,
           url: directUrl,
           rawUrl: p.url || '',
           thumb_url: directUrl,
-          width: Number(p.width) || 0,
-          height: Number(p.height) || 0,
+          width: (idx === 0 && session.firstImage?.naturalWidth) || Number(p.width) || 0,
+          height: (idx === 0 && session.firstImage?.naturalHeight) || Number(p.height) || 0,
         };
       });
     } else {
@@ -587,7 +769,12 @@ export async function openReader(opts = {}, actions = {}) {
       }));
       if (opts.startPage === undefined || opts.startPage === null) {
         session.currentPage = clamp(Number(pagesRes?.current_page) || 0, 0, Math.max(0, session.pages.length - 1));
-        session.pageFraction = clamp(Number(pagesRes?.page_fraction) || 0, 0, 0.99);
+        session.pageFraction = clamp(Number(pagesRes?.page_fraction) || 0, 0, 1);
+        if (Object.hasOwn(pagesRes || {}, 'last_read_at')) {
+          session.openedPosition = {
+            page: session.currentPage, fraction: session.pageFraction, lastRead: pagesRes.last_read_at,
+          };
+        }
       }
     }
 
@@ -599,20 +786,25 @@ export async function openReader(opts = {}, actions = {}) {
     } else {
       session.prefs = normalizePrefs({}, session.viewerHint);
     }
+    if (opts.resumeSecondHalf) session.pendingHalfPage = session.currentPage;
     if (opts.startPage == null && !pagesRes?.explicitly_unread && session.prefs.direction !== 'webtoon'
         && session.proPrefs.splitWideSpreads && splitMarker(session, 'read')) {
       session.pendingHalfPage = session.currentPage;
     }
   } catch (err) {
+    if (session.offlineOnly) {
+      if (cancelled() || (seamless && !canDisplayDownload(prevSession))) return;
+      err = new Error('无法读取这条下载，已保留原进度。请重试或返回书架核对。');
+    }
     setChapterLoadingPill(root, '');
     if (seamless) {
       showToast(`切换章节失败：${err?.message || '请稍后重试'}`, 'error', 3200);
       return;
     }
     if (session.destroyed) return;
-    if (session.online && !session.pages.length && session.backupCandidates.length) {
+    if (session.online && !opts.verifyServer && !session.pages.length && session.backupCandidates.length) {
       await tryOnlineNavigation(session);
-      if (session.destroyed) return;
+      if (session.destroyed || activeSession !== session) return;
     }
     root.innerHTML = `
       <div class="empty-state" style="margin:auto;max-width:460px;">
@@ -671,25 +863,32 @@ export async function openReader(opts = {}, actions = {}) {
     session.seenKeepPosition = savedPosition.keep_position;
   }
 
-  // 初始化沉浸式 AI 翻译控制器
-  session.translator = createTranslateController({
-    getWorkId: () => session.workId,
-    getBookId: () => (session.online ? '' : session.bookId),
-    getSourceId: () => session.sourceId,
-    getTitle: () => session.title,
-    getPageUrl: (idx) => session.pages[idx]?.rawUrl || session.pages[idx]?.url || '',
-    getTotalPages: () => session.pages.length,
-    getDirection: () => session.prefs.direction,
-    getVisiblePages: () => getVisiblePages(session),
-    getReaderRoot: () => root,
-    onStateChange: () => updateHud(session),
-    onReRenderOverlays: () => refreshVisibleOverlays(session),
-    onRequestCloseReader: () => closeReader(),
-  });
+  if (session.download) {
+    session.cleanups.push(watchDownload(session, root, {
+      api, getVaultBookIds, sse, document, revoke: () => revokeDownload(session),
+    }));
+  }
+  // 来源导航仍可用；只有明确选择离线阅读时才禁止外部功能。
+  if (!session.offlineOnly) {
+    session.translator = createTranslateController({
+      getWorkId: () => session.workId,
+      getBookId: () => (session.online ? '' : session.bookId),
+      getSourceId: () => session.sourceId,
+      getTitle: () => session.title,
+      getPageUrl: (idx) => session.pages[idx]?.rawUrl || session.pages[idx]?.url || '',
+      getTotalPages: () => session.pages.length,
+      getDirection: () => session.prefs.direction,
+      getVisiblePages: () => getVisiblePages(session),
+      getReaderRoot: () => root,
+      onStateChange: () => updateHud(session),
+      onReRenderOverlays: () => refreshVisibleOverlays(session),
+      onRequestCloseReader: () => closeReader(),
+    });
 
-  // 订阅 SSE 翻译完成/失败事件
-  session.cleanups.push(sse.on('translate_done', (p) => session.translator?.handleSseDone(p)));
-  session.cleanups.push(sse.on('translate_failed', (p) => session.translator?.handleSseFailed(p)));
+    // 订阅 SSE 翻译完成/失败事件
+    session.cleanups.push(sse.on('translate_done', (p) => session.translator?.handleSseDone(p)));
+    session.cleanups.push(sse.on('translate_failed', (p) => session.translator?.handleSseFailed(p)));
+  }
 
   // 初始化免手自动阅读控制器（条漫匀速纵滚 / 分页倒计时自动翻页）
   session.autoRead = createAutoReadController({
@@ -732,6 +931,7 @@ export async function openReader(opts = {}, actions = {}) {
     },
   });
 
+  if (session.online && !session.migrationId && session.chapters.length > 1) bindChapterPrefetch(session);
   mountReaderShell(session, root);
   const stageEl = root.querySelector('#reader-stage');
   session.loupe.attachToStage(stageEl);
@@ -755,9 +955,10 @@ export async function openReader(opts = {}, actions = {}) {
   });
 
   // 如果默认开启译文/双语模式，自动触发首屏翻译
-  if (session.translator.getMode() !== 'original') {
+  if (session.translator && session.translator.getMode() !== 'original') {
     session.translator.ensurePagesTranslated(getVisiblePages(session));
   }
+  return session;
 }
 
 export async function closeReader({ silent = false } = {}) {
@@ -891,6 +1092,15 @@ function syncEdgeBrightnessBtn(root, brightness) {
   if (label) label.textContent = `亮度 ${brightness}%`;
 }
 
+function chapterButton(session, delta) {
+  const target = session.chapters[session.chapterIndex + delta];
+  const action = delta < 0 ? 'prev-chapter' : 'next-chapter';
+  const label = session.offlineOnly ? (delta < 0 ? '上一条下载' : '下一条下载') : (delta < 0 ? '上一话' : '下一话');
+  const title = session.offlineOnly && target ? `${label}：${target.title}` : label;
+  return `<button type="button" class="btn btn-secondary btn-sm" data-rd="${action}"
+    aria-label="${esc(title)}" title="${esc(title)}" ${!target || session.chapterIndex < 0 ? 'disabled' : ''}>${label}</button>`;
+}
+
 function mountReaderShell(session, root) {
   root.innerHTML = `
     <div class="reader-warmth-tint" aria-hidden="true"></div>
@@ -912,14 +1122,15 @@ function mountReaderShell(session, root) {
         </button>
         <div class="reader-title-stack">
           <div class="reader-book-title">${esc(session.title)}</div>
-          <div class="reader-chapter-sub" id="reader-sub-text">${esc(session.chapterTitle || (session.online ? '在线阅读' : '本地离线'))}</div>
+          <div class="reader-chapter-sub" id="reader-sub-text" role="status">${esc([session.offlineOnly ? '离线' : '', session.chapterTitle || (session.online ? '在线阅读' : '本地离线'), session.backupCandidates.length ? session.sourceName : ''].filter(Boolean).join(' · '))}</div>
         </div>
       </div>
       <div class="reader-top-right">
-        <div id="reader-tr-pill-host"></div>
-        <button type="button" class="icon-btn" data-rd="tr-drawer" title="翻译与术语表抽屉" aria-label="翻译与术语表">
-          ${iconHtml('sparkles')}
-        </button>
+        ${!session.offlineOnly ? `
+          <div id="reader-tr-pill-host"></div>
+          <button type="button" class="icon-btn" data-rd="tr-drawer" title="翻译与术语表抽屉" aria-label="翻译与术语表">
+            ${iconHtml('sparkles')}
+          </button>` : ''}
         <button type="button" class="icon-btn" data-rd="aa" title="阅读设置 (Aa)" aria-label="阅读设置" aria-expanded="false">
           ${iconHtml('aa')}
         </button>
@@ -941,12 +1152,18 @@ function mountReaderShell(session, root) {
           <span class="reader-eta-label" id="reader-eta-label"></span>
         </div>
       </div>
-      <div class="reader-bottom-actions${session.migrationId ? ' migration-reader-actions' : ''}">
+      <div class="reader-bottom-actions${session.migrationId ? ' migration-reader-actions' : session.offlineOnly ? ' offline-reader-actions' : ''}">
         <div class="reader-quick-group">
           <button type="button" class="btn btn-ghost btn-sm" data-rd="toc" aria-label="目录与页面" aria-haspopup="dialog">
             ${iconHtml('list', 'icon-sm')}<span>目录</span>
           </button>
+          ${hasSourceSwitch(session) ? `
+            <button type="button" class="btn btn-ghost btn-sm" data-rd="switch-source" aria-label="换源" title="选择同作品的其他来源">
+              ${iconHtml('server', 'icon-sm')}<span>换源</span>
+            </button>
+          ` : `
           <button type="button" class="btn btn-ghost btn-sm" data-rd="quick-layout" aria-label="切换单双页"></button>
+          `}
           ${!session.online ? `
             <button type="button" class="btn btn-ghost btn-sm" data-rd="bookmarks" title="书签与摘录 (B)" aria-label="书签与摘录" aria-haspopup="dialog">
               ${iconHtml('bookmark', 'icon-sm')}<span>书签</span>
@@ -958,8 +1175,8 @@ function mountReaderShell(session, root) {
         </div>
         <div class="reader-quick-group">
           ${session.chapters.length > 1 ? `
-            <button type="button" class="btn btn-secondary btn-sm" data-rd="prev-chapter" ${session.chapterIndex <= 0 ? 'disabled' : ''}>上一话</button>
-            <button type="button" class="btn btn-secondary btn-sm" data-rd="next-chapter" ${session.chapterIndex < 0 || session.chapterIndex >= session.chapters.length - 1 ? 'disabled' : ''}>下一话</button>
+            ${chapterButton(session, -1)}
+            ${chapterButton(session, 1)}
           ` : `
             <button type="button" class="icon-btn" data-rd="prev-page" aria-label="上一页">${iconHtml('chevron-left', 'icon-sm')}</button>
             <button type="button" class="icon-btn" data-rd="next-page" aria-label="下一页">${iconHtml('chevron-right', 'icon-sm')}</button>
@@ -967,6 +1184,13 @@ function mountReaderShell(session, root) {
         </div>
       </div>
       <div class="reader-tools" id="reader-tools" role="group" aria-label="阅读工具" hidden>
+          ${canPack(session, store.incognito) ? `
+          <button type="button" class="btn btn-ghost btn-sm" data-rd="pack" aria-haspopup="dialog">
+            ${iconHtml('download', 'icon-sm')}<span>离线备读</span>
+          </button>` : ''}
+          ${hasSourceSwitch(session) ? `
+          <button type="button" class="btn btn-ghost btn-sm" data-rd="quick-layout" aria-label="切换单双页"></button>
+          ` : ''}
           <button type="button" class="btn btn-ghost btn-sm" data-rd="thumbs" title="页面缩略图 (G)">
             ${iconHtml('grid','icon-sm')}<span>缩略图</span>
           </button>
@@ -989,11 +1213,7 @@ function mountReaderShell(session, root) {
             ${iconHtml(store.appSettings.night_override ? 'sun' : 'moon', 'icon-sm')}
             <span id="reader-night-label">${store.appSettings.night_override ? '退夜读' : '夜读'}</span>
           </button>
-          ${session.online && (session.migrationId || session.backupCandidates.length > 0) ? `
-            <button type="button" class="btn btn-ghost btn-sm" data-rd="switch-source" aria-label="换源" title="选择同作品的其他来源">
-              ${iconHtml('server', 'icon-sm')}<span>换源</span>
-            </button>
-          ` : ''}
+
       </div>
     </footer>
   `;
@@ -1036,6 +1256,35 @@ function mountReaderShell(session, root) {
     } finally { button.disabled = false; }
   });
   root.querySelector('[data-rd="thumbs"]')?.addEventListener('click', () => openNavigation(session, root, 'pages'));
+  root.querySelector('[data-rd="pack"]')?.addEventListener('click', () => {
+    const current = () => activeSession === session && !session.destroyed && canPack(session, store.incognito);
+    if (!current() || !canDisplayDownload(session)) return;
+    setToolsVisible(root, false);
+    session.autoRead?.pause('navigation');
+    session.nextChapter?.clear();
+    cancelNavigation(session);
+    openPackSheet(session, current, chapters => {
+      if (!current()) return;
+      cancelNavigation(session);
+      const request = session.navigation = new AbortController();
+      const canInstall = () => current() && !request.signal.aborted;
+      openReader({
+        online:true, offlineOnly:true, seamlessTransition:true, canInstall,
+        sourceId:session.sourceId, sourceName:session.sourceName, mangaKey:session.mangaKey,
+        stableSourceId:session.stableSourceId, stableMangaKey:session.stableMangaKey,
+        title:session.title, workId:session.workId, author:session.author, coverUrl:session.coverUrl,
+        viewerHint:session.viewerHint, chapters, chapterIndex:0, knownChapterKeys:[],
+        chapterKey:session.chapterKey, chapterTitle:session.chapterTitle,
+        localBookId:chapters[0].localBookId,
+        startPage:session.currentPage, expectedPageCount:session.pages.length,
+        pageFraction:session.pageFraction, visualAnchor:visualAnchor(session),
+        resumeSecondHalf:session.splitHalf==='second',
+      },session.actions).finally(() => {
+        if (session.navigation === request) session.navigation = null;
+        if (activeSession === session) setChapterLoadingPill(root, '');
+      });
+    });
+  });
   root.querySelector('[data-rd="switch-source"]')?.addEventListener('click', () => {
     if (session.destroyed || session !== activeSession) return;
     if (!session.migrationId) return openSwitchSourceModal(session);
@@ -1399,7 +1648,7 @@ function triggerAnchorDownload(href, filename, { openNewTab = false } = {}) {
 }
 
 async function saveCurrentPageImage(session, root) {
-  if (!session || session.destroyed || session.isSavingPage || !session.pages.length) return;
+  if (!session || session.destroyed || session.isSavingPage || !session.pages.length || !canDisplayDownload(session)) return;
   const pageIdx = clamp(session.currentPage, 0, session.pages.length - 1);
   const page = session.pages[pageIdx];
   const imgUrl = page?.url;
@@ -1477,6 +1726,94 @@ async function saveCurrentPageImage(session, root) {
   }
 }
 
+function bindChapterPrefetch(session) {
+  const network = window.navigator;
+  const connection = network?.connection;
+  const cache = session.nextChapter = createChapterPrefetch({
+    api,
+    createImage: () => new Image(),
+    target: () => {
+      if (activeSession !== session || store.incognito || document.visibilityState === 'hidden') return null;
+      // 双页取已经看得见的后一页；条漫虚拟窗口里的相邻图不算阅读位置。
+      const page = session.currentPage;
+      const paired = session.prefs.direction !== 'webtoon' && hasReadablePage(session, page + 1);
+      if (session.offlineOnly && (!downloadVisible(getVaultBookIds, session)
+          || !downloadVisible(getVaultBookIds, session, getNextChapter(session)))) return null;
+      return nextTarget(session, network, paired ? page + 1 : page);
+    },
+    localPages: (source, manga, chapter, signal) => {
+      if (session.offlineOnly) {
+        const next = getNextChapter(session);
+        if (next?.key !== chapter) return null;
+        return readDownload(api, getVaultBookIds, session, next, signal).then(pages => ({ pages }));
+      }
+      if (new URLSearchParams(window.location?.search).get('classic') === '1') return null;
+      return findLocalPages(api, getVaultBookIds, source, manga, chapter, signal);
+    },
+  });
+  const refresh = () => refreshChapterPrefetch(session);
+  connection?.addEventListener?.('change', refresh);
+  window.addEventListener('offline', cache.clear);
+  window.addEventListener('online', refresh);
+  session.cleanups.push(sse.on('incognito_changed', event => {
+    if (event?.incognito) cache.clear();
+  }));
+  session.cleanups.push(() => {
+    connection?.removeEventListener?.('change', refresh);
+    window.removeEventListener('offline', cache.clear);
+    window.removeEventListener('online', refresh);
+    cache.clear();
+  });
+}
+
+function refreshChapterPrefetch(session) {
+  session.nextChapter?.update(!session.navigation && hasReadablePage(session, session.currentPage));
+}
+
+// A temporary URL is no-store. Transfer its in-flight Image exactly once
+// rather than starting a second fetch when the user turns the page.
+function adjacentImage(session, index) {
+  const page = session.pages[index];
+  return page?.rawUrl?.startsWith('yejian-page:') &&
+    (session.inflightImages?.get(page.url)?.img || session.preloadedImages?.get(page.url));
+}
+
+// The page table's URL identifies exactly one temporary image. Keep a
+// pending node across layout changes, not the bytes of a completed page.
+function trackImageRequest(session, url, img, manual) {
+  const pending = session.inflightImages ??= new Map();
+  const job = {img, manual};
+  pending.set(url, job);
+  const release = () => {
+    if (pending.get(url) === job) pending.delete(url);
+    img.removeEventListener('load', release);
+    img.removeEventListener('error', release);
+  };
+  img.addEventListener('load', release);
+  img.addEventListener('error', release);
+}
+
+// Never replay a timed-out request simply because the viewport changed.
+// An explicit reload obtains a new page table in a fresh reader session.
+function heldImageIssue(session, index) {
+  const failure = session.imageTimeouts?.get(index);
+  return failure && failure.url === session.pages[index]?.url ? failure.issue : null;
+}
+
+function mountPageImage(session, placeholder) {
+  const index = Number(placeholder.dataset.imgPage);
+  const first = index === 0 && session.firstImage;
+  const img = first || adjacentImage(session, index);
+  if (!img) return placeholder;
+  if (first) session.firstImage = null;
+  else session.preloadedImages.delete(session.pages[index].url);
+  for (const { name, value } of placeholder.attributes) {
+    if (name !== 'src') img.setAttribute(name, value);
+  }
+  placeholder.replaceWith(img);
+  return img;
+}
+
 function getNextChapter(session) {
   if (!Array.isArray(session.chapters) || session.chapters.length <= 1) return null;
   if (session.chapterIndex < 0 || session.chapterIndex >= session.chapters.length - 1) return null;
@@ -1492,7 +1829,7 @@ function hasReadablePage(session, index) {
 function isOnLastPage(session) {
   const last = session.pages.length - 1;
   if (last < 0 || !getVisiblePages(session).includes(last)) return false;
-  return !session.migrationId || (hasReadablePage(session, session.currentPage) && hasReadablePage(session, last));
+  return !session.online || (hasReadablePage(session, session.currentPage) && hasReadablePage(session, last));
 }
 
 function updateNextChapterPrompt(session, root) {
@@ -1517,9 +1854,10 @@ function updateNextChapterPrompt(session, root) {
     return;
   }
 
+  const nextAction = session.offlineOnly ? '下一条下载' : '进入下一话';
   const nextLabel = nextCh
     ? (nextCh.title || `第 ${nextCh.chapter_number ?? (session.chapterIndex + 2)} 话`)
-    : (session.chapterTitle || session.title || '本册已全部读完');
+    : session.offlineOnly ? '已到最后一条下载' : (session.chapterTitle || session.title || '本册已全部读完');
 
   slot.innerHTML = `
     <div class="reader-chapter-end-card" id="reader-chapter-end-card" role="region" aria-label="章节末尾过渡卡">
@@ -1529,8 +1867,8 @@ function updateNextChapterPrompt(session, root) {
       </div>
       <div class="reader-chapter-end-actions">
         ${nextCh ? `
-          <button type="button" class="reader-chapter-end-btn is-primary" id="reader-next-chapter-btn" aria-label="进入下一话：${esc(nextLabel)}">
-            <span>进入下一话</span>
+          <button type="button" class="reader-chapter-end-btn is-primary" id="reader-next-chapter-btn" aria-label="${nextAction}：${esc(nextLabel)}">
+            <span>${nextAction}</span>
             ${iconHtml('chevron-right', 'icon-sm')}
           </button>
         ` : ''}
@@ -1721,6 +2059,7 @@ function renderStage(session, root, { restoreAnchor = false } = {}) {
  * 单/双页分页模式渲染（支持日漫 RTL / 美漫 LTR + 智能跨页检测 + 缩放平移）
  */
 function renderPagedStage(session, root, stage, { transitionDir = 'none' } = {}) {
+  if (!canDisplayDownload(session)) return;
   const spreads = buildSpreads(session.pages, session.prefs);
   const spreadIdx = findSpreadIndexForPage(spreads, session.currentPage);
   const visiblePages = spreads[spreadIdx] || [session.currentPage];
@@ -1744,7 +2083,7 @@ function renderPagedStage(session, root, stage, { transitionDir = 'none' } = {})
   });
   if (session.pendingHalfPage !== session.currentPage) session.pendingHalfPage = null;
   if (isVirtualSplit) {
-    if (session.pendingHalfPage === activeSinglePage.index) session.splitHalf = 'second';
+    if (session.pendingHalfPage === session.currentPage) session.splitHalf = 'second';
     else if (session.splitHalf !== 'second') session.splitHalf = 'first';
     session.pendingHalfPage = null;
   } else {
@@ -1773,8 +2112,7 @@ function renderPagedStage(session, root, stage, { transitionDir = 'none' } = {})
             <div class="reader-page-slot ${splitCls}" data-page-slot="${pgIdx}">
               <div class="page-media-frame ${splitCls}" data-frame-page="${pgIdx}">
                 <img class="reader-page-img ${splitCls}"
-                     data-img-page="${pgIdx}"
-                     src="${esc(page.url)}"
+                     data-img-page="${pgIdx}" ${heldImageIssue(session, pgIdx) || (pgIdx === 0 && session.firstImage) || adjacentImage(session, pgIdx) ? '' : `src="${esc(page.url)}"`}
                      alt="第 ${pgIdx + 1} 页"
                      draggable="false"
                      style="filter:${filterCss};" />
@@ -1797,6 +2135,7 @@ function renderPagedStage(session, root, stage, { transitionDir = 'none' } = {})
 
   stage.querySelector('#reader-split-full-btn')?.addEventListener('click', (e) => {
     e.stopPropagation();
+    resetReadingAnchor(session);
     session.fullSpreadBypassPage = visiblePages[0];
     session.splitHalf = null;
     haptic('light');
@@ -1805,13 +2144,15 @@ function renderPagedStage(session, root, stage, { transitionDir = 'none' } = {})
   stage.querySelector('#reader-split-resume-btn')?.addEventListener('click', (e) => {
     e.stopPropagation();
     session.fullSpreadBypassPage = null;
+    resetReadingAnchor(session);
     session.splitHalf = 'first';
     haptic('light');
     renderPagedStage(session, root, stage);
   });
 
   // 监听图片实际尺寸，若在双页状态下发现某页实为横版宽跨页，立即自动独享整页（根治 E20）
-  stage.querySelectorAll('.reader-page-img').forEach((img, idxInSpread) => {
+  stage.querySelectorAll('.reader-page-img').forEach((placeholder, idxInSpread) => {
+    const img = mountPageImage(session, placeholder);
     const pgIdx = Number(img.dataset.imgPage);
     const frame = img.closest('.page-media-frame');
     const onImgReady = () => {
@@ -1879,7 +2220,7 @@ function preloadAdjacent(session, visiblePages) {
   if (!session.preloadedImages) session.preloadedImages = new Map();
   for (const idx of targets) {
     const url = session.pages[idx]?.url;
-    if (!url || session.preloadedImages.has(url)) continue;
+    if (!url || session.preloadedImages.has(url) || session.inflightImages?.has(url) || heldImageIssue(session, idx)) continue;
     const img = new Image();
     img.decoding = 'async';
     img.src = url;
@@ -1960,10 +2301,10 @@ function renderWebtoonStage(session, root, stage, { restoreAnchor = false } = {}
         const nextTitle = nextCh.title || `第 ${nextCh.chapter_number ?? (session.chapterIndex + 2)} 话`;
         return `
           <div class="reader-strip-next-card">
-            <div class="reader-strip-next-eyebrow">本章已读完</div>
+            <div class="reader-strip-next-eyebrow">${session.offlineOnly ? '离线阅读' : '本章已读完'}</div>
             <div class="reader-strip-next-title">${esc(nextTitle)}</div>
             <button type="button" class="btn btn-primary" id="reader-strip-next-btn">
-              <span>无缝进入下一话</span>${iconHtml('chevron-right', 'icon-sm')}
+              <span>${session.offlineOnly ? '下一条下载' : '无缝进入下一话'}</span>${iconHtml('chevron-right', 'icon-sm')}
             </button>
           </div>
         `;
@@ -2066,6 +2407,7 @@ function scrollWebtoonToAnchor(session, stage, pageIdx, fraction = 0) {
 }
 
 function updateWebtoonWindow(session, stage) {
+  if (!canDisplayDownload(session)) return;
   const minKeep = Math.max(0, session.currentPage - VIRTUAL_RADIUS);
   const maxKeep = Math.min(session.pages.length - 1, session.currentPage + VIRTUAL_RADIUS);
   const filterCss = getImageFilterCss(session);
@@ -2096,8 +2438,7 @@ function updateWebtoonWindow(session, stage) {
     slot.innerHTML = `
       <div class="page-media-frame" data-frame-page="${idx}">
         <img class="reader-page-img"
-             data-img-page="${idx}"
-             src="${esc(page.url)}"
+             data-img-page="${idx}" ${heldImageIssue(session, idx) || (idx === 0 && session.firstImage) || adjacentImage(session, idx) ? '' : `src="${esc(page.url)}"`}
              alt="第 ${idx + 1} 页"
              decoding="async"
              draggable="false"
@@ -2107,7 +2448,7 @@ function updateWebtoonWindow(session, stage) {
     session.mountedStripPages.add(idx);
 
     const frame = slot.querySelector('.page-media-frame');
-    const img = slot.querySelector('.reader-page-img');
+    const img = mountPageImage(session, slot.querySelector('.reader-page-img'));
     const onLoad = () => {
       if (session.destroyed || !img.isConnected) return;
       if (img.naturalWidth > 0 && img.naturalHeight > 0) {
@@ -2142,32 +2483,62 @@ function attachResilientImageLoader(img, frame, pageIdx, baseUrl, session) {
   let decodeFailed = false;
   let attempt = 0;
   const image = { img, src: img.src, ready: false };
-  if (session.migrationId) session.onlineImages.set(pageIdx, image);
+  const trackDecoded = session.migrationId || (session.online && session.onlineImages instanceof Map);
+  if (trackDecoded) session.onlineImages.set(pageIdx, image);
   const mounted = () => !session.destroyed && img.isConnected
-    && (!session.migrationId || (activeSession === session && session.onlineImages.get(pageIdx) === image));
+    && (!trackDecoded || (activeSession === session && session.onlineImages.get(pageIdx) === image));
   const live = () => mounted() && (decodeFailed || !img.naturalWidth);
-  const retry = () => {
+  // Avoid a blank page on slow image processors. Only a mounted, decoded
+  // image may clear the wait state and participate in progress saving.
+  const temporary = session.pages?.[pageIdx]?.rawUrl?.startsWith('yejian-page:');
+  const chapterImage = session.online && !session.offlineOnly && session.sourceId?.startsWith('mihon:')
+    && /[?&]page_image=1(?:&|$)/.test(baseUrl);
+  const monitored = temporary || chapterImage;
+  let held = monitored && heldImageIssue(session, pageIdx);
+  const transfer = temporary && session.inflightImages?.get(baseUrl);
+  if (transfer?.manual) retries = 2;
+  if (temporary && !held && !transfer && !img.complete && baseUrl) {
+    trackImageRequest(session, baseUrl, img, false);
+  }
+  let waiting;
+  if (monitored && !held && !img.naturalWidth) {
+    setTimeout(() => {
+      if (!mounted() || image.ready || waiting || frame.querySelector('.reader-img-retry-pill')) return;
+      waiting = document.createElement('span');
+      waiting.className = 'reader-page-wait';
+      waiting.setAttribute('role', 'status');
+      waiting.textContent = transfer?.manual ? `正在重试第 ${pageIdx + 1} 页…` : `正在加载第 ${pageIdx + 1} 页…`;
+      frame.appendChild(waiting);
+    }, 400);
+  }
+  const retry = (manual = false) => {
     pending = false;
     if (!live()) return;
     attempt++;
     decodeFailed = false;
     // 内联图片、blob 地址不能追加查询参数。
     const sep = baseUrl.includes('?') ? '&' : '?';
+    if (temporary) trackImageRequest(session, baseUrl, img, manual);
     img.src = /^(data|blob):/i.test(baseUrl) ? baseUrl : `${baseUrl}${sep}_r=${retries}&_t=${Date.now()}`;
     image.src = img.src;
   };
 
   const onError = () => {
-    if (session.migrationId) {
+    if (trackDecoded) {
       if (!mounted() || img.src !== image.src) return;
       attempt++;
       image.ready = false;
       decodeFailed = true;
     }
     if (!live()) return;
+    if (session.online && !session.migrationId) (session.failedPages ??= new Set()).add(pageIdx);
     frame.classList.add('is-image-error');
     if (pending || frame.querySelector('.reader-img-retry-pill')) return;
-    if (baseUrl && retries < 2) {
+    const issue = held || (monitored && !session.offlineOnly ? pageIssue(img.src) : null);
+    if (issue?.timeout && !held) {
+      (session.imageTimeouts ??= new Map()).set(pageIdx, {url:baseUrl, issue});
+    }
+    if (!issue?.timeout && !session.offlineOnly && baseUrl && retries < 2) {
       pending = true;
       retries++;
       setTimeout(retry, retries === 1 ? 450 : 1100);
@@ -2175,32 +2546,61 @@ function attachResilientImageLoader(img, frame, pageIdx, baseUrl, session) {
     }
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = 'btn btn-secondary btn-sm reader-img-retry-pill';
+    waiting?.remove();
+    btn.className = 'btn reader-img-retry-pill';
     btn.textContent = `第 ${pageIdx + 1} 页加载失败 · 点此重试`;
     btn.addEventListener('pointerdown', (e) => e.stopPropagation());
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       if (!live()) return;
       cancelNavigation(session);
-      if (!baseUrl || /^(data|blob):/i.test(baseUrl)) {
+      if (issue?.timeout && baseUrl) {
+        frame.querySelector('.reader-img-issue')?.remove();
+        // The engine still knows this exact page. Don't fetch a new chapter
+        // or request a visual match for an image that never arrived.
+        held = null;
+        session.imageTimeouts?.delete(pageIdx);
+        waiting = document.createElement('span');
+        waiting.className = 'reader-page-wait';
+        waiting.setAttribute('role', 'status');
+        waiting.textContent = `正在重试第 ${pageIdx + 1} 页…`;
+        frame.appendChild(waiting);
+        retries = 2;
+        retry(true);
+        return;
+      }
+      // Aidoku page references expire with their native engine or page list.
+      // A manual retry must renew the list, not replay a dead URL forever.
+      if (temporary || session.offlineOnly || !baseUrl || /^(data|blob):/i.test(baseUrl)) {
         if (session.online) return tryOnlineNavigation(session, { reload: true });
       }
+      frame.querySelector('.reader-img-issue')?.remove();
       btn.remove();
       retries = 0;
       retry();
     });
-    frame.appendChild(btn);
-    if (session.online && getVisiblePages(session).includes(pageIdx)) {
+    const seek = !session.migrationId && hasSourceSwitch(session)
+      ? () => openSwitchSourceModal(session, pageIdx) : null;
+    frame.appendChild(issue || seek ? pageIssuePanel(issue, btn, pageIdx + 1, live, seek) : btn);
+    if (!held && session.online && !session.offlineOnly && getVisiblePages(session).includes(pageIdx)) {
       tryOnlineNavigation(session, { failedImage: img });
     }
   };
   const showDecoded = () => {
+    waiting?.remove();
+    if (session.failedPages?.delete(pageIdx) && getVisiblePages(session).includes(pageIdx)) {
+      scheduleSaveProgress(session);
+    }
     frame.classList.remove('is-image-error');
+    if (monitored) {
+      session.imageTimeouts?.delete(pageIdx);
+      frame.querySelector('.reader-img-issue')?.remove();
+    }
     frame.querySelector('.reader-img-retry-pill')?.remove();
   };
   img.addEventListener('error', onError);
-  if (!baseUrl || (img.complete && !img.naturalWidth)) queueMicrotask(onError);
-  if (session.migrationId) {
+  if (held || !baseUrl || (img.complete && !img.naturalWidth)) queueMicrotask(onError);
+  if (trackDecoded) {
     // load 后仍可能解码失败。同一节点重试（包括同 URL 的内联图）也要作废旧回调。
     const confirm = async () => {
       if (!mounted() || img.src !== image.src || image.ready) return;
@@ -2213,6 +2613,7 @@ function attachResilientImageLoader(img, frame, pageIdx, baseUrl, session) {
         return;
       }
       if (!valid()) return;
+      if (!canDisplayDownload(session)) return;
       if (!(img.naturalWidth > 0 && img.naturalHeight > 0)) return onError();
       decodeFailed = false;
       image.ready = true;
@@ -2220,12 +2621,15 @@ function attachResilientImageLoader(img, frame, pageIdx, baseUrl, session) {
       if (pageIdx === session.currentPage || isOnLastPage(session)) {
         scheduleSaveProgress(session);
         updateHud(session);
+      } else if (session.prefs.direction !== 'webtoon') {
+        refreshChapterPrefetch(session);
       }
     };
     img.addEventListener('load', confirm);
     if (img.complete && img.naturalWidth > 0) confirm();
   } else {
     img.addEventListener('load', () => { if (mounted()) showDecoded(); });
+    if (img.complete && img.naturalWidth && mounted()) showDecoded();
   }
 }
 
@@ -2258,6 +2662,7 @@ function stepPage(session, root, delta, { fromAutoRead = false, fromHudButton = 
   // 竖屏/分屏宽跨页虚拟半页先在页内流转（first → second / second → first）
   if (session.splitHalf === 'first' && delta > 0) {
     session.migrationPassiveEntry = false;
+    resetReadingAnchor(session);
     session.splitHalf = 'second';
     haptic('light');
     renderPagedStage(session, root, stage, { transitionDir: 'next' });
@@ -2265,6 +2670,7 @@ function stepPage(session, root, delta, { fromAutoRead = false, fromHudButton = 
   }
   if (session.splitHalf === 'second' && delta < 0) {
     session.migrationPassiveEntry = false;
+    resetReadingAnchor(session);
     session.splitHalf = 'first';
     haptic('light');
     renderPagedStage(session, root, stage, { transitionDir: 'prev' });
@@ -2287,7 +2693,7 @@ function stepPage(session, root, delta, { fromAutoRead = false, fromHudButton = 
     }
   }
   if (nextSpreadIdx >= spreads.length) {
-    const completed = !session.migrationId || isOnLastPage(session);
+    const completed = isOnLastPage(session);
     if (completed) session.flowTracker?.recordChapterFinished();
     if (session.chapters.length > 1 && session.chapterIndex >= 0 && session.chapterIndex < session.chapters.length - 1) {
       switchChapter(session, 1);
@@ -2296,7 +2702,8 @@ function stepPage(session, root, delta, { fromAutoRead = false, fromHudButton = 
       persistProgressNow(session, { completed });
       haptic('light');
       triggerEdgeBump(root, delta, session.prefs.direction === 'rtl');
-      if (completed) showCompletionCelebration(session, root);
+      if (completed && session.offlineOnly) showToast('已到最后一条下载', 'info', 1500);
+      else if (completed) showCompletionCelebration(session, root);
       return false;
     }
   }
@@ -2345,6 +2752,8 @@ function jumpToPage(session, root, targetPage, { recordJumpBackFrom = null, from
 }
 
 function cancelNavigation(session) {
+  session.switchWarning?.abort();
+  session.switchWarning = null;
   session.navigation?.abort();
   session.navigation = null;
 }
@@ -2355,8 +2764,8 @@ function resetReadingAnchor(session) {
 }
 
 // 保留旧画布直到拿到目标页表。每次 await 后检查会话和本次操作，即使请求忽略 abort 也不能抢回阅读器。
-async function tryOnlineNavigation(session, { index = session.chapterIndex, manual, failedImage, reload = false } = {}) {
-  if (!session.online || activeSession !== session || session.destroyed) return;
+async function tryOnlineNavigation(session, { index = session.chapterIndex, manual, failedImage, reload = false, undo = false, page, verify = false } = {}) {
+  if (!session.online || activeSession !== session || session.destroyed || !canDisplayDownload(session)) return;
   const changing = index !== session.chapterIndex;
   const autoImage = Boolean(failedImage);
   const blocked = () => document.visibilityState === 'hidden'
@@ -2364,33 +2773,79 @@ async function tryOnlineNavigation(session, { index = session.chapterIndex, manu
     || session.aaOpen || session.loupe?.isActive();
   if (autoImage && (session.navigation || blocked() || !session.backupCandidates.length)) return;
   cancelNavigation(session);
+  if (!changing || index !== session.chapterIndex + 1) session.nextChapter?.clear();
   const request = new AbortController();
   session.navigation = request;
   const { signal } = request;
   const isCurrent = () => activeSession === session && !session.destroyed && !signal.aborted
     && (!autoImage || (failedImage.isConnected && !failedImage.naturalWidth && !blocked()
       && getVisiblePages(session).includes(Number(failedImage.dataset.imgPage))));
-  const anchor = changing ? { page: 0, count: 0, fraction: 0 } : session.resumeAnchor || {
+  let anchor = changing ? { page: 0, count: 0, fraction: 0 } : session.resumeAnchor || {
     page: session.currentPage, count: session.pages.length, fraction: session.pageFraction,
   };
+  if (manual && Number.isInteger(page) && session.pages[page]) {
+    anchor = { page, count: session.pages.length, fraction: page === session.currentPage ? session.pageFraction : 0 };
+  }
   const chain = changing ? recoveryChain(session) : session.recovery;
   const ch = session.chapters[index];
   session.autoRead?.pause('chapter_switch');
   try {
+    if (session.offlineOnly) {
+      if (!ch || manual || undo || (!changing && !reload) || session.checkingDownload) return;
+      if (changing) {
+        anchor = await chapterPosition(api, session.sourceId, session.mangaKey, ch.key, signal, { offlineOnly: true });
+        if (!isCurrent()) return;
+      }
+      return await openReader({
+        online: true, offlineOnly: true, seamlessTransition: true, canInstall: isCurrent,
+        sourceId: session.sourceId, mangaKey: session.mangaKey, chapterKey: ch.key,
+        privateReading: session.privateReading, sourceName: session.sourceName,
+        title: session.title, author: session.author, coverUrl: session.coverUrl, viewerHint: session.viewerHint,
+        workId: session.workId, chapters: session.chapters, chapterTitle: downloadTitle(ch),
+        startPage: anchor.page, pageFraction: anchor.fraction, expectedPageCount: anchor.count,
+        visualAnchor: anchor.visualAnchor, resumeSecondHalf: !changing && session.splitHalf === 'second',
+      }, session.actions);
+    }
+    if (undo) {
+      if (!session.undoSwitch) return;
+      const next = { ...session.undoSwitch };
+      next.onlinePages ??= await loadOnlinePages(api, next.sourceId, next.mangaKey, next.chapterKey, signal);
+      if (!isCurrent()) return;
+      validateResumePages(next.onlinePages, next.startPage, next.expectedPageCount);
+      if (!next.visualAnchor && !(next.onlinePages.length > next.expectedPageCount)) {
+        await decodePage(pageUrl(api, next.sourceId, next.onlinePages[next.startPage]), signal);
+      }
+      if (!isCurrent()) return;
+      return await installSwitch(session, next, isCurrent);
+    }
     if (changing || reload) {
       const chapterKey = changing ? ch.key || ch.id : session.chapterKey;
+      if (changing && !session.migrationId && api.getOnlineWorkState) {
+        anchor = await chapterPosition(api, session.sourceId, session.mangaKey, chapterKey, signal);
+        if (!isCurrent()) return;
+      }
       let onlinePages;
       try {
-        onlinePages = await loadOnlinePages(api, session.sourceId, session.mangaKey, chapterKey, signal, anchor);
+        if (changing && session.nextChapter) {
+          onlinePages = await session.nextChapter.consume(chapterKey, signal);
+          if (!isCurrent()) return;
+          if (onlinePages && (anchor.page >= onlinePages.length || anchor.count > onlinePages.length)) onlinePages = null;
+          if (!onlinePages) session.nextChapter.clear();
+        }
+        onlinePages ??= await loadOnlinePages(api, session.sourceId, session.mangaKey, chapterKey, signal, anchor);
+        if (reload && !session.migrationId) validateResumePages(onlinePages,anchor.page,anchor.count);
       } catch (err) {
         if (!isCurrent()) return;
         if (reload || !session.backupCandidates.length) throw err;
       }
       if (!isCurrent()) return;
       if (onlinePages) {
-        const startPage = mapReaderPage(anchor.page, anchor.count, onlinePages.length);
-        return openReader({
+        const startPage = changing ? anchor.page : mapReaderPage(anchor.page, anchor.count, onlinePages.length);
+        return await openReader({
+          canInstall: isCurrent, privateReading: session.privateReading,
           online: true, sourceId: session.sourceId, mangaKey: session.mangaKey, chapterKey,
+          stableSourceId: session.stableSourceId, stableMangaKey: session.stableMangaKey,
+          sourceName: session.sourceName, sourceManga: session.sourceManga, undoSwitch: session.undoSwitch,
           migrationId: session.migrationId, migrationViewer: session.migrationViewer, migrationChapter: changing ? null : session.migrationChapter,
           migrationBinding: session.migrationBinding,
           migrationSavedPosition: changing ? null : migrationSavedPositionFor(session, startPage, onlinePages),
@@ -2401,20 +2856,57 @@ async function tryOnlineNavigation(session, { index = session.chapterIndex, manu
           chapters: session.chapters, knownChapterKeys: session.knownChapterKeys, chapterIndex: index, backupCandidates: session.backupCandidates,
           chapterVolume: changing ? ch.volume_number ?? null : session.chapterVolume,
           onlinePages, recovery: chain, startPage,
+          expectedPageCount: !session.migrationId ? anchor.count : undefined,
+          visualAnchor: reload && !session.migrationId && session.onlineImages instanceof Map
+            ? visualAnchor(session) : anchor.visualAnchor,
           pageFraction: anchor.fraction,
           seamlessTransition: !session.migrationId,
         }, session.actions);
       }
     }
+    session.nextChapter?.clear();
     const next = await findReplacement(api, session, { index, manual, chain, anchor, signal, isCurrent });
     if (!next || !isCurrent()) return;
-    showToast(`${manual ? '已切换' : '已自动切换'}至「${next.sourceId}」 · 第 ${next.startPage + 1} 页`, 'info', 2200);
-    if (manual) haptic('success');
-    return openReader(next, session.actions);
+    const reference = changing ? [] : session.pages.map((p,i) => session.failedPages?.has(i) ? null : p);
+    const chosen = await confirmReplacement(api, next, reference,
+      changing ? 0 : (page ?? session.currentPage), signal, isCurrent, options => {
+        setChapterLoadingPill(document.getElementById('reader-root'), '');
+        return openModal(options);
+      }, verify);
+    if (chosen == null || !isCurrent()) return;
+    next.resumeSecondHalf = !changing && (page ?? session.currentPage) === session.currentPage
+      && chosen === next.startPage && session.splitHalf === 'second';
+    next.startPage = chosen;
+    next.resumeAnchor = null;
+    next.undoSwitch = switchSnapshot(session);
+    await installSwitch(session, next, isCurrent);
   } catch (err) {
-    if (isCurrent()) showToast(`${changing ? '切章' : reload ? '重试' : '换源'}失败：${err.message}`, 'error', 3500);
+    if (isCurrent()) {
+      if (!changing && !reload) session.switchWarning = new AbortController();
+      showToast(`${changing ? '切章' : reload ? '重试' : '换源'}失败：${err.message}`, 'error', 3500, session.switchWarning?.signal);
+    }
   } finally {
-    if (session.navigation === request) session.navigation = null;
+    if (session.navigation === request) {
+      session.navigation = null;
+      session.nextChapter?.clear();
+    }
+  }
+}
+
+async function installSwitch(session, next, isCurrent) {
+  const installed = await openReader({
+    ...next, seamlessTransition: true, canInstall: isCurrent, privateReading: session.privateReading,
+  }, session.actions);
+  if (!installed || activeSession !== installed || installed.destroyed) return;
+  haptic('success');
+  // 来源由标题栏呈现，页码只由实时 HUD 呈现，避免浮层遮挡和翻页后过时。
+  if (store.incognito || installed.privateReading) return;
+  try {
+    const { rememberSwitch } = await import('./folio-links.js');
+    if (store.incognito || installed.destroyed || activeSession !== installed) return;
+    await rememberSwitch(switchLinks(next));
+  } catch {
+    if (activeSession === installed) showToast('已换源，但未能保存来源关联', 'error', 3000);
   }
 }
 
@@ -2427,7 +2919,7 @@ async function switchChapter(session, delta) {
   if (!ch) return;
 
   if (session.online) {
-    if (!session.migrationId && session.sourceId && session.mangaKey && session.chapterKey) {
+    if (!session.offlineOnly && !session.migrationId && session.sourceId && session.mangaKey && session.chapterKey) {
       persistProgressNow(session);
     }
     await tryOnlineNavigation(session, { index: nextIdx });
@@ -2449,45 +2941,25 @@ async function switchChapter(session, delta) {
   }
 }
 
-/**
- * 阅读器内「跨源换源续读」：切至同作品其他备选源，并自动匹配相同话数无缝续读
- */
-function openSwitchSourceModal(session) {
-  if (!session.online || !session.backupCandidates.length) return;
+function hasSourceSwitch(session) {
+  return session.online && (session.migrationId || session.backupCandidates.length > 0
+    || canSeekEdition(session, store.incognito));
+}
+
+function openSwitchSourceModal(session, page = session.currentPage) {
+  if (!hasSourceSwitch(session) || session.migrationId || session !== activeSession || session.destroyed) return;
+  session.nextChapter?.clear();
   cancelNavigation(session);
   session.autoRead?.pause('chapter_switch');
-
-  openModal({
-    title: '换源续读（同作品备选源）',
-    sheet: true,
-    bodyHtml: `
-      <p class="field-hint" style="margin:0 0 12px;">
-        当前正在阅读：<strong>${esc(session.chapterTitle || session.title)}</strong> · 第 ${session.currentPage + 1} 页。无法确认同一话时请返回作品详情手动选话。
-      </p>
-      <div class="chapter-list">
-        ${session.backupCandidates.map((cand, idx) => `
-          <div class="chapter-row">
-            <div class="chapter-main" data-reader-pick-src="${idx}">
-              <div class="chapter-title">${esc(cand.source_name || cand.source_id)} ${cand.score ? `<span class="badge badge-accent">${cand.score}分</span>` : ''}</div>
-              <div class="chapter-sub"><span>${esc(cand.source_id)}</span>${cand.avg_latency_ms != null ? `<span>${cand.avg_latency_ms}ms</span>` : ''}</div>
-            </div>
-            <button type="button" class="btn btn-primary btn-sm" data-reader-pick-src="${idx}">切换</button>
-          </div>
-        `).join('')}
-      </div>
-    `,
-    onMount: (panel, close) => {
-      panel.querySelectorAll('[data-reader-pick-src]').forEach((el) => {
-        el.addEventListener('click', async () => {
-          const idx = Number(el.getAttribute('data-reader-pick-src'));
-          const cand = session.backupCandidates[idx];
-          if (!cand || session.destroyed || !panel.isConnected || panel.closest('.is-closing')) return;
-          close();
-          showToast('正在匹配同一话…', 'info', 1500);
-          await tryOnlineNavigation(session, { manual: cand });
-        });
-      });
-    },
+  const current = () => activeSession === session && !session.destroyed;
+  showSourceSheet(session, page, current, async action => {
+    const root = document.getElementById('reader-root');
+    setChapterLoadingPill(root, '正在匹配画面…');
+    try {
+      await tryOnlineNavigation(session, action);
+    } finally {
+      if (current() && !session.navigation) setChapterLoadingPill(root, '');
+    }
   });
 }
 
@@ -2511,9 +2983,10 @@ function migrationSavedPositionFor(session, page, pages) {
 }
 
 function scheduleSaveProgress(session) {
+  refreshChapterPrefetch(session);
   const isNormalOnline = Boolean(session.online && !session.migrationId && session.sourceId && session.mangaKey && session.chapterKey);
   if (session.destroyed || (session.online ? (!session.migrationId && !isNormalOnline) : !session.bookId)) return;
-  if (isNormalOnline && typeof store !== 'undefined' && store.incognito) return;
+  if (isNormalOnline && (session.privateReading || (typeof store !== 'undefined' && store.incognito))) return;
   if (session.migrationId) {
     if (session !== activeSession || (typeof store !== 'undefined' && store.incognito) || session.pageHidden || document.visibilityState === 'hidden'
       || !hasReadablePage(session, session.currentPage)) return;
@@ -2538,6 +3011,8 @@ function scheduleSaveProgress(session) {
 
 function persistProgressNow(session, extra = {}) {
   if (!session.pages.length) return;
+  if (session.download && (session.destroyed || session !== activeSession || session.checkingDownload
+      || !downloadVisible(getVaultBookIds, session))) return;
   if (session.online) {
     if (session.migrationId) {
       if (!session.seenChapter || (typeof store !== 'undefined' && store.incognito) || session.destroyed || session !== activeSession) return;
@@ -2548,8 +3023,11 @@ function persistProgressNow(session, extra = {}) {
       waitForMigration(session.migrationId);
       return;
     }
-    if ((typeof store !== 'undefined' && store.incognito) || !session.sourceId || !session.mangaKey || !session.chapterKey) return;
+    if (session.privateReading || (typeof store !== 'undefined' && store.incognito) || !session.sourceId || !session.mangaKey || !session.chapterKey) return;
     if (typeof api === 'undefined' || typeof api.saveOnlineProgress !== 'function') return;
+    // 重试、预览和退出时都不能把已知断图写成已读；加载恢复后沿用原保存逻辑。
+    if (session.failedPages?.size && getVisiblePages(session).some(i => session.failedPages.has(i))) return;
+    if (session.onlineImages instanceof Map && !hasReadablePage(session, session.currentPage)) return;
     if (session.saveTimer) {
       clearTimeout(session.saveTimer);
       session.saveTimer = null;
@@ -2557,7 +3035,7 @@ function persistProgressNow(session, extra = {}) {
     const visible = getVisiblePages(session);
     const maxVisible = visible.length ? Math.max(...visible) : session.currentPage;
     const firstHalf = session.prefs.direction !== 'webtoon' && session.splitHalf === 'first';
-    const completed = extra.completed ?? (!firstHalf && maxVisible >= session.pages.length - 1);
+    const completed = extra.completed ?? (!firstHalf && maxVisible >= session.pages.length - 1 && isOnLastPage(session));
     const key = `online:${session.chapterKey}:${session.currentPage}:${session.pageFraction.toFixed(2)}:${completed ? 1 : 0}`;
     if (key === session.lastSavedKey && !extra.completed) return;
     session.lastSavedKey = key;
@@ -2576,36 +3054,63 @@ function persistProgressNow(session, extra = {}) {
       page_count: session.pages.length,
       page_fraction: Number(session.pageFraction.toFixed(3)),
       completed: Boolean(completed),
-      total_chapters: session.chapters.length || undefined,
-      known_chapter_keys: session.knownChapterKeys?.length ? session.knownChapterKeys : undefined,
     };
+    if (session.download) payload.offline_book_id = session.download.localBookId;
+    if (!session.offlineOnly && session.knownChapterKeys?.length) {
+      payload.total_chapters = session.knownChapterKeys.length;
+      payload.known_chapter_keys = session.knownChapterKeys;
+    }
 
+    if (session.onlineImages instanceof Map) payload.visual_anchor = visualAnchor(session);
     api.saveOnlineProgress(payload).then((res) => {
       if (res?.work && typeof syncOnlineWorkInStore === 'function') syncOnlineWorkInStore(res.work);
-    }).catch(() => {
-      // 离线容错
+    }).catch(error => {
+      if (session.download && (error?.code === 'download_unavailable' || error?.status === 409)) {
+        revokeDownload(session);
+        return;
+      }
+      if (session.lastSavedKey !== key) return;
+      session.lastSavedKey = null;
+      if (!session.destroyed && activeSession === session && !store.incognito && !session.saveTimer) {
+        if (session.retryKey !== key) {
+          session.retryKey = key;
+          session.saveTimer = setTimeout(() => {
+            session.saveTimer = null;
+            if (activeSession === session && !session.destroyed) persistProgressNow(session);
+          }, 1000);
+        } else showToast('阅读进度未保存，退出时会再试一次', 'error');
+      } else if (session.destroyed && !store.incognito) showToast('进度保存失败，请检查本机存储', 'error');
     });
     return;
   }
-  if (!session.bookId) return;
+  if (!session.bookId || store.incognito) return;
   const visible = getVisiblePages(session);
   const maxVisible = visible.length ? Math.max(...visible) : session.currentPage;
   const firstHalf = session.prefs.direction !== 'webtoon' && session.splitHalf === 'first';
   const completed = extra.completed ?? (!firstHalf && maxVisible >= session.pages.length - 1);
   splitMarker(session, 'write');
-  const key = `${session.currentPage}:${session.pageFraction.toFixed(2)}:${completed ? 1 : 0}`;
+  const key = `${session.currentPage}:${session.pageFraction}:${completed ? 1 : 0}`;
   if (key === session.lastSavedKey && !extra.completed) return;
   session.lastSavedKey = key;
 
+  // The debounce can fire after another device made a choice. A passive
+  // render is only a conditional touch, even when closing or backgrounding.
+  const opened = session.openedPosition;
+  const passive = !extra.completed && opened && opened.page === session.currentPage
+    && opened.fraction === session.pageFraction;
+  if (!passive) session.openedPosition = null;
   api.saveProgress(session.bookId, {
     page: session.currentPage,
-    page_fraction: Number(session.pageFraction.toFixed(3)),
+    page_fraction: session.pageFraction,
+    ...(passive ? { passive_open: true, opened_at: opened.lastRead } : {}),
     completed: Boolean(completed),
     explicitly_unread: false,
   }).catch(() => {
     // 离线容错
   });
 
+  // A stale initial render must not replace a freshly refreshed shelf either.
+  if (passive) return;
   // 同步更新本地内存书库进度，回到书库立刻呈现最新进度
   const localBook = store.books.find((b) => b.id === session.bookId);
   if (localBook) {
@@ -2784,6 +3289,18 @@ function renderAaPopover(session, root) {
             <span class="switch-track"></span>
           </label>
         </div>
+        ${session.online && !session.migrationId ? `
+        <div class="pop-row">
+          <div class="pop-copy">
+            <label class="pop-label" for="aa-prefetch-next">${session.offlineOnly ? '预取下一条下载' : '预取下一话'}</label>
+            <div class="pop-desc">${session.offlineOnly ? '接近章末时只预读本机下载。' : '接近章末时加载下一话页表和首图。'}无痕或省流量时暂停。</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="aa-prefetch-next" ${session.proPrefs.prefetchNext ? 'checked' : ''} />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+        ` : ''}
       </div>
 
       <!-- 4. 低频高级设置折叠抽屉（零删减能力，首屏极简降噪） -->
@@ -3016,6 +3533,10 @@ function renderAaPopover(session, root) {
       commitProPrefs({ doublePageGutter: btn.dataset.gutter }, { rerenderStage: true });
     });
   });
+  pop?.querySelector('#aa-prefetch-next')?.addEventListener('change', (e) => {
+    commitProPrefs({ prefetchNext: e.target.checked }, { rerenderPop: false });
+    refreshChapterPrefetch(session);
+  });
   pop?.querySelector('#aa-splitwide-chk')?.addEventListener('change', (e) => {
     session.splitHalf = e.target.checked ? 'first' : null;
     session.fullSpreadBypassPage = null;
@@ -3105,7 +3626,7 @@ function setToolsVisible(root, visible) {
 }
 
 function openNavigation(session, root, tab) {
-  if (session.destroyed) return;
+  if (session.destroyed || !canDisplayDownload(session)) return;
   session.autoRead?.pause('navigation');
   session.aaOpen = false;
   renderAaPopover(session, root);
@@ -3315,7 +3836,10 @@ function showCompletionCelebration(session, root) {
 function bindGlobalListeners(session, root) {
   if (session.online) {
     // 点击、键盘、滚轮和拖进度条均优先于先前发出的换源/切章请求。
-    const interrupt = () => cancelNavigation(session);
+    const interrupt = event => {
+      if (event.target?.closest?.('[data-reader-preview]')) return;
+      cancelNavigation(session);
+    };
     const events = ['pointerdown', 'keydown', 'wheel', 'input', 'pagehide'];
     for (const type of events) window.addEventListener(type, interrupt, true);
     session.cleanups.push(() => {
@@ -3398,16 +3922,20 @@ function bindGlobalListeners(session, root) {
 
   const onPageHide = () => {
     session.pageHidden = true;
+    refreshChapterPrefetch(session);
     session.autoRead?.pause('hidden');
     persistProgressNow(session);
   };
   const onPageShow = () => {
     session.pageHidden = false;
+    refreshChapterPrefetch(session);
     if (session.migrationId) scheduleSaveProgress(session);
   };
 
   const onVisibilityChange = () => {
+    refreshChapterPrefetch(session);
     if (document.visibilityState === 'hidden') {
+      if (session.online) cancelNavigation(session);
       session.autoRead?.pause('hidden');
       if (session.migrationId) persistProgressNow(session);
     } else if (session.migrationId) {

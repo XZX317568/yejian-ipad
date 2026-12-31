@@ -22,11 +22,27 @@ struct Choice {
 }
 
 fn check(choice: &Choice, enabled: &[String]) -> Result<()> {
-    let id = choice.source_id.parse::<i64>()?;
-    ensure!(id != 0 && id.to_string() == choice.source_id, "bad original id");
-    ensure!(matches!(choice.format.as_str(), "Komikku" | "VeneraNext"), "unknown origin");
+    let raw = choice.source_id.as_str();
+    if choice.format == "Aidoku" {
+        ensure!((1..=256).contains(&raw.len()) && raw != "0" && raw != "local"
+            && raw.as_bytes()[0].is_ascii_alphanumeric()
+            && raw.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-')),
+            "invalid Aidoku origin");
+    } else {
+        let id = raw.parse::<i64>()?;
+        ensure!(id != 0 && id.to_string() == raw, "bad original id");
+        ensure!(matches!(choice.format.as_str(), "Komikku" | "VeneraNext"), "unknown origin");
+    }
     ensure!(choice.target.is_empty() || (choice.target.len() <= 1024 && enabled.contains(&choice.target)), "source not enabled");
     Ok(())
+}
+
+#[test]
+fn aidoku_origin_is_a_literal_id_not_a_source_url() {
+    for (source, valid) in [("en.Star_1", true), ("0",false), ("local",false), ("https://star.example/",false), ("z x",false), ("",false)] {
+        let item = Choice { format:"Aidoku".into(), source_id:source.into(), target:"".into() };
+        assert_eq!(check(&item,&[]).is_ok(),valid);
+    }
 }
 
 fn preferences(dir: &Path, change: Option<&Choice>, enabled: &[String]) -> Result<Vec<Choice>> {

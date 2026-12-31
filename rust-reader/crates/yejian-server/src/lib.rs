@@ -2,12 +2,18 @@
 //! and C-ABI launcher for the native iOS `WKWebView` shell.
 
 pub mod auth;
+pub mod continuity;
 pub mod demo;
 pub mod downloads;
+mod editions;
 pub mod extra_db;
 pub mod http_util;
 mod migration;
+mod offline;
 pub mod online_shelf;
+mod page_anchors;
+mod portable;
+mod vault;
 pub mod prefs;
 pub mod routes;
 pub mod sse;
@@ -63,6 +69,7 @@ pub struct RunningServer {
     pub port: u16,
     pub token: String,
     pub state: Arc<AppState>,
+    foreground: continuity::Foreground,
     shutdown_tx: Option<oneshot::Sender<()>>,
     server_handle: Option<JoinHandle<()>>,
     download_handle: Option<JoinHandle<()>>,
@@ -81,6 +88,7 @@ impl RunningServer {
 
     /// Gracefully stops the HTTP listener and background download worker.
     pub async fn shutdown(mut self) {
+        self.stop_positions().await;
         self.state.downloads.shutdown();
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
@@ -96,6 +104,8 @@ impl RunningServer {
 
 impl Drop for RunningServer {
     fn drop(&mut self) {
+        self.state.continuity.stop();
+        self.foreground.cancel();
         self.state.downloads.shutdown();
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
@@ -187,6 +197,7 @@ pub async fn start_server(cfg: ServerConfig) -> Result<RunningServer> {
         port,
         token,
         state,
+        foreground: continuity::Foreground::default(),
         shutdown_tx: Some(shutdown_tx),
         server_handle: Some(server_handle),
         download_handle: Some(download_handle),

@@ -22,7 +22,7 @@ body {
   overflow-x: clip;
   background: var(--bg);
   color: var(--ink);
-  font-family: var(--font-sans);
+  font-family: var(--ui-body);
   font-size: var(--text-body);
   line-height: 1.48;
   letter-spacing: var(--track-body);
@@ -164,8 +164,8 @@ img {
 }
 
 .btn-primary {
-  background: var(--cta-bg);
-  color: var(--cta-ink);
+  background: var(--ui-action);
+  color: var(--ui-on-action);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), var(--shadow-xs);
 }
 
@@ -658,6 +658,37 @@ img {
 
 .switch:active input:checked + .switch-track::after {
   transform: translateX(16px);
+}
+
+/* A distinct outlined track and expanding thumb, never the glass system's switch. */
+:root[data-ui-system="google"] .switch { width: 52px; height: 32px; }
+:root[data-ui-system="google"] .switch input { inset: -8px -4px; height: var(--ui-hit); }
+:root[data-ui-system="google"] .switch-track {
+  width: 52px; height: 32px;
+  background: var(--ui-muted);
+  box-shadow: inset 0 0 0 2px var(--ink-3);
+}
+:root[data-ui-system="google"] .switch-track::after {
+  inset: 8px auto auto 8px;
+  width: 16px; height: 16px;
+  background: var(--ink-2);
+  transition: transform var(--t-fast), width var(--t-fast), height var(--t-fast);
+  box-shadow: none;
+}
+:root[data-ui-system="google"] .switch input:checked + .switch-track {
+  background: var(--ui-action);
+  box-shadow: none;
+}
+:root[data-ui-system="google"] .switch input:checked + .switch-track::after {
+  width: 24px; height: 24px;
+  transform: translate(16px, -4px);
+  background: var(--ui-on-action);
+}
+:root[data-ui-system="google"] :is(.btn, .icon-btn) { min-height: var(--ui-hit); }
+:root[data-ui-system="google"] .icon-btn { min-width: var(--ui-hit); }
+:root[data-ui-system="google"] .btn-primary { box-shadow: none; }
+:root[data-ui-system="google"] .btn-primary:active:not(:disabled) {
+  background: var(--accent-text); transform: var(--ui-pressure);
 }
 
 .switch input:focus-visible + .switch-track {

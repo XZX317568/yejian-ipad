@@ -1,5 +1,6 @@
 // Only bundled scripts can be selected here. Installation always requires a tap.
 const available = new Map([
+  ['peppercarrot-zh', ['小辣椒与萝卜头', '简体中文 · 魔法与冒险']],
   ['xkcd', ['xkcd', '英文短篇 · 可搜索 Python']],
   ['peppercarrot', ['Pepper&Carrot', '英文连载 · 小辣椒与萝卜头']],
 ]);
@@ -7,7 +8,7 @@ const available = new Map([
 export function publicComics(sources) {
   const installed = new Set((sources || []).map(s => s.id));
   return `<div class="eco-section"><h3 class="eco-section-title">公开漫画</h3>
-    <p class="field-hint">任选一个试读，无需配置服务器。添加后会从作者网站加载英文漫画。</p>
+    <p class="field-hint">任选一个试读，无需配置服务器。添加后从作者网站读取漫画。</p>
     ${[...available].map(([key, [title, desc]]) => {
       const exists = installed.has(`js:live.${key}`);
       return `<div class="ext-item"><div class="ext-item-info"><div class="ext-item-name">${title}</div>
@@ -18,11 +19,14 @@ export function publicComics(sources) {
 
 export async function installPublicComic(key, api) {
   if (!available.has(key)) throw new Error('未知来源');
-  const res = await fetch(new URL(`../../sources/${key}.js`, import.meta.url), { cache: 'no-store' });
+  const file = key === 'peppercarrot-zh' ? 'peppercarrot' : key;
+  const res = await fetch(new URL(`../../sources/${file}.js`, import.meta.url), { cache: 'no-store' });
   if (!res.ok || !res.headers.get('content-type')?.includes('javascript')) {
     throw new Error('未找到随附的漫画来源，请检查安装包是否完整');
   }
-  await api.importJsSource({ script: await res.text(), filename: `${key}.js` });
+  let script = await res.text();
+  if (key === 'peppercarrot-zh') script = chineseEdition(script);
+  await api.importJsSource({ script, filename: `${key}.js` });
   return available.get(key)[0];
 }
 
@@ -58,4 +62,13 @@ export function extensionList(container, entries, itemHtml) {
   });
   more.addEventListener('click', next);
   next();
+}
+
+
+// The two editions have distinct stable source IDs. Only the packaged
+// adapter may be localized, never a script supplied by a repository.
+export function chineseEdition(script) {
+  const flag = 'const chinese = false;';
+  if (script.split(flag).length !== 2) throw new Error('随包中文漫画版本不匹配');
+  return script.replace(flag, 'const chinese = true;');
 }

@@ -10,7 +10,7 @@
 //! * explicit "web verification required" errors for `js`/`webview` imports.
 //!
 //! Still intentionally limited (same as the original native engine): dynamic
-//! `get_home`, dynamic `get_settings`, and `process_page_image` are not wired
+//! `get_home` and dynamic `get_settings` are not wired
 //! up; static `settings.json`/`filters.json` remain the supported path.
 
 #![allow(dead_code)]
